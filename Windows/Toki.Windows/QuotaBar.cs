@@ -7,7 +7,7 @@ internal sealed class QuotaBar : Control {
 
     internal QuotaBar() {
         AccessibleRole = AccessibleRole.ProgressBar;
-        BackColor = Theme.Track;
+        BackColor = Theme.Card;
         DoubleBuffered = true;
         Height = 10;
         ResizeRedraw = true;
@@ -27,13 +27,18 @@ internal sealed class QuotaBar : Control {
 
     protected override void OnPaint(PaintEventArgs e) {
         base.OnPaint(e);
-        e.Graphics.Clear(Theme.Track);
+        e.Graphics.Clear(BackColor);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using var track = Shapes.Rounded(new RectangleF(0, 0, Width, Height), Height / 2f);
+        using var trackBrush = new SolidBrush(Theme.Track);
+        e.Graphics.FillPath(trackBrush, track);
         var width = (int)Math.Round(Width * (_remainingPercent / 100));
         if (width <= 0 || Height <= 0) {
             return;
         }
 
         using var brush = new SolidBrush(_remainingPercent <= 20 ? Theme.Amber : Theme.Sage);
-        e.Graphics.FillRectangle(brush, 0, 0, width, Height);
+        using var fill = Shapes.Rounded(new RectangleF(0, 0, width, Height), Height / 2f);
+        e.Graphics.FillPath(brush, fill);
     }
 }

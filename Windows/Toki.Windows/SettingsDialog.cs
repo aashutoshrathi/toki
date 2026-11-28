@@ -6,11 +6,11 @@ internal sealed class SettingsDialog : Form {
     private readonly TextBox _claudeDirectoryTextBox = new();
     private readonly TextBox _codexHomeTextBox = new();
     private readonly TextBox _codexExecutableTextBox = new();
-    private readonly CheckBox _notificationsCheckBox = new();
-    private readonly CheckBox _doNotDisturbCheckBox = new();
+    private readonly CheckBox _notificationsCheckBox = new ModernToggle();
+    private readonly CheckBox _doNotDisturbCheckBox = new ModernToggle();
     private readonly Label _errorLabel = new();
-    private readonly CheckBox _privacyCheckBox = new();
-    private readonly CheckBox _startupCheckBox = new();
+    private readonly CheckBox _privacyCheckBox = new ModernToggle();
+    private readonly CheckBox _startupCheckBox = new ModernToggle();
     private readonly bool? _startupRegistered;
     private readonly Button _saveButton;
     private readonly Button _cancelButton;
@@ -19,8 +19,9 @@ internal sealed class SettingsDialog : Form {
         _startupRegistered = startupRegistered;
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
+        DoubleBuffered = true;
         BackColor = Theme.Background;
-        ClientSize = new Size(720, 550);
+        ClientSize = new Size(720, 570);
         Font = new Font("Segoe UI", 9, FontStyle.Regular, GraphicsUnit.Point);
         ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -32,7 +33,7 @@ internal sealed class SettingsDialog : Form {
         StartPosition = FormStartPosition.CenterParent;
         Text = "Toki Settings - Windows Preview";
 
-        var root = new TableLayoutPanel {
+        var root = new BufferedTable {
             BackColor = Theme.Background,
             ColumnCount = 1,
             Dock = DockStyle.Fill,
@@ -43,14 +44,14 @@ internal sealed class SettingsDialog : Form {
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 152));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 174));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
 
         root.Controls.Add(Theme.CreateLabel("Settings", 18, Theme.Text, true), 0, 0);
         root.Controls.Add(Theme.CreateLabel("Leave a path blank to use automatic discovery. Overrides must be absolute paths that exist.", 9.5f, Theme.MutedText), 0, 1);
 
-        var fields = new TableLayoutPanel {
+        var fields = new BufferedTable {
             BackColor = Theme.Background,
             ColumnCount = 3,
             Dock = DockStyle.Fill,
@@ -81,13 +82,13 @@ internal sealed class SettingsDialog : Form {
         _notificationsCheckBox.AutoSize = true;
         _notificationsCheckBox.Checked = settings.NotificationsEnabled;
         _notificationsCheckBox.ForeColor = Theme.Text;
-        _notificationsCheckBox.Margin = new Padding(0, 8, 28, 8);
+        _notificationsCheckBox.Margin = new Padding(0, 0, 28, 4);
         _notificationsCheckBox.Name = "NotificationsCheckBox";
         _notificationsCheckBox.Text = "Show &low-quota notifications";
         _doNotDisturbCheckBox.AutoSize = true;
         _doNotDisturbCheckBox.Checked = settings.DoNotDisturb;
         _doNotDisturbCheckBox.ForeColor = Theme.Text;
-        _doNotDisturbCheckBox.Margin = new Padding(0, 8, 0, 8);
+        _doNotDisturbCheckBox.Margin = new Padding(0, 0, 0, 4);
         _doNotDisturbCheckBox.Name = "DoNotDisturbCheckBox";
         _doNotDisturbCheckBox.Text = "&Do not disturb";
         options.Controls.Add(_notificationsCheckBox);
@@ -162,6 +163,7 @@ internal sealed class SettingsDialog : Form {
     }
 
     private static void ConfigureTextBox(TextBox textBox, string name, string? value) {
+        textBox.Margin = new Padding(0, 9, 0, 0);
         textBox.BackColor = Theme.Card;
         textBox.BorderStyle = BorderStyle.FixedSingle;
         textBox.Dock = DockStyle.Fill;

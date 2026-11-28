@@ -53,14 +53,15 @@ internal sealed partial class MainForm : Form {
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         BackColor = Theme.Background;
-        ClientSize = new Size(960, 720);
+        ClientSize = new Size(1040, 740);
+        DoubleBuffered = true;
         Font = new Font("Segoe UI", 9, FontStyle.Regular, GraphicsUnit.Point);
         ForeColor = Theme.Text;
         KeyPreview = true;
         MinimumSize = new Size(760, 600);
         Name = "TokiMainForm";
         StartPosition = FormStartPosition.CenterScreen;
-        Text = "Toki - Windows Preview 4.0.0-preview.4";
+        Text = "Toki - Windows Preview 4.0.0-preview.5";
 
         _brandIcon = BrandIcon.Load();
         _brandImage = _brandIcon.ToBitmap();
@@ -70,20 +71,19 @@ internal sealed partial class MainForm : Form {
         _flyout.SettingsRequested += () => SettingsButton_Click(this, EventArgs.Empty);
         _flyout.RefreshRequested += () => _ = RefreshUsageAsync();
 
-        var root = new TableLayoutPanel {
+        var root = new BufferedTable {
             BackColor = Theme.Background,
             ColumnCount = 1,
             Dock = DockStyle.Fill,
             Padding = new Padding(24),
-            RowCount = 4
+            RowCount = 3
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var header = new TableLayoutPanel {
+        var header = new BufferedTable {
             BackColor = Theme.Background,
             ColumnCount = 3,
             Dock = DockStyle.Fill,
@@ -112,7 +112,7 @@ internal sealed partial class MainForm : Form {
         };
         var title = Theme.CreateLabel("Toki", 22, Theme.Text, true);
         title.Margin = new Padding(0);
-        var subtitle = Theme.CreateLabel("Windows preview 4.0.0-preview.4", 9, Theme.MutedText);
+        var subtitle = Theme.CreateLabel("Your coding companion", 9, Theme.MutedText);
         subtitle.Margin = new Padding(0);
         titlePanel.Controls.Add(title);
         titlePanel.Controls.Add(subtitle);
@@ -136,12 +136,7 @@ internal sealed partial class MainForm : Form {
         header.Controls.Add(headerButtons, 2, 0);
         root.Controls.Add(header, 0, 0);
 
-        var previewNote = Theme.CreateLabel("Claude Code and Codex quotas, recent sessions, and read-only remote viewing. No terminal control or automatic updates.", 9, Theme.MutedText);
-        previewNote.Dock = DockStyle.Fill;
-        previewNote.TextAlign = ContentAlignment.MiddleLeft;
-        root.Controls.Add(previewNote, 0, 1);
-
-        var statusPanel = new TableLayoutPanel {
+        var statusPanel = new BufferedTable {
             BackColor = Theme.Background,
             ColumnCount = 2,
             Dock = DockStyle.Fill,
@@ -161,19 +156,19 @@ internal sealed partial class MainForm : Form {
         _lastCheckedLabel.Dock = DockStyle.Fill;
         _lastCheckedLabel.TextAlign = ContentAlignment.MiddleRight;
         statusPanel.Controls.Add(_lastCheckedLabel, 1, 0);
-        root.Controls.Add(statusPanel, 0, 2);
+        root.Controls.Add(statusPanel, 0, 1);
 
-        _cardsPanel = new TableLayoutPanel {
-            AutoScroll = true,
+        _cardsPanel = new BufferedTable {
+            AutoScroll = false,
             BackColor = Theme.Background,
             ColumnCount = 2,
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             Name = "ProviderCardsPanel",
             RowCount = 0
         };
         _cardsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         _cardsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        root.Controls.Add(CreateWorkspace(), 0, 3);
+        root.Controls.Add(CreateWorkspace(), 0, 2);
         Controls.Add(root);
 
         AddFullWidthMessage("Loading provider usage...", Theme.MutedText);
@@ -233,6 +228,11 @@ internal sealed partial class MainForm : Form {
         VisibleChanged += (_, _) => UpdateShowMenuText();
         Resize += (_, _) => UpdateShowMenuText();
         KeyDown += MainForm_KeyDown;
+        _cardsPanel.SizeChanged += (_, _) => {
+            if (_latestSnapshots.Count > 0 && _cardsPanel.ColumnCount != CardColumns()) {
+                RenderSnapshots(_latestSnapshots);
+            }
+        };
     }
 
     protected override void OnHandleCreated(EventArgs e) {
@@ -411,16 +411,26 @@ internal sealed partial class MainForm : Form {
         UpdateFlyout();
     }
 
+    private int CardColumns() => _cardsPanel.ClientSize.Width < LogicalToDeviceUnits(680) ? 1 : 2;
+
     private void RenderSnapshots(IReadOnlyList<ProviderSnapshot> snapshots) {
         _latestSnapshots = snapshots;
+        _cardsPanel.SuspendLayout();
         ClearCards();
+        var columns = CardColumns();
+        _cardsPanel.ColumnCount = columns;
+        _cardsPanel.ColumnStyles.Clear();
+        for (var column = 0; column < columns; column++) {
+            _cardsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / columns));
+        }
         if (snapshots.Count == 0) {
             AddFullWidthMessage("No provider usage is available. Check your sign-in and Settings.", Theme.MutedText);
+            _cardsPanel.ResumeLayout();
             return;
         }
 
-        _cardsPanel.SuspendLayout();
-        _cardsPanel.RowCount = (snapshots.Count + 1) / 2;
+        _cardsPanel.RowCount = (snapshots.Count + columns - 1) / columns;
+        _cardsPanel.Height = _cardsPanel.RowCount * LogicalToDeviceUnits(326);
         for (var row = 0; row < _cardsPanel.RowCount; row++) {
             _cardsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, LogicalToDeviceUnits(326)));
         }
@@ -428,7 +438,7 @@ internal sealed partial class MainForm : Form {
             var card = new ProviderCard(DisplaySnapshot(snapshots[index])) {
                 Dock = DockStyle.Fill
             };
-            _cardsPanel.Controls.Add(card, index % 2, index / 2);
+            _cardsPanel.Controls.Add(card, index % columns, index / columns);
         }
         _cardsPanel.ResumeLayout();
     }
@@ -454,7 +464,7 @@ internal sealed partial class MainForm : Form {
         _cardsPanel.RowCount = 1;
         _cardsPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _cardsPanel.Controls.Add(label, 0, 0);
-        _cardsPanel.SetColumnSpan(label, 2);
+        _cardsPanel.SetColumnSpan(label, _cardsPanel.ColumnCount);
     }
 
     private void UpdateTrayTooltip(IReadOnlyList<ProviderSnapshot> snapshots) {
@@ -633,6 +643,8 @@ internal sealed partial class MainForm : Form {
         RenderActivity();
         RenderRemote();
     }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData) => _workspaceTabs?.Navigate(keyData) == true || base.ProcessCmdKey(ref msg, keyData);
 
     private void MainForm_KeyDown(object? sender, KeyEventArgs e) {
         if (e.KeyCode == Keys.F5) {

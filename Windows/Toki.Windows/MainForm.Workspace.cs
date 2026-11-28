@@ -13,31 +13,26 @@ internal sealed partial class MainForm {
     private IReadOnlyList<LocalSession> _sessions = [];
     private readonly Label _sessionSummary = new();
     private readonly ListBox _eventList = new();
-    private readonly ListView _sessionList = new();
+    private readonly ListView _sessionList = new DarkListView();
     private readonly Label _scanStatus = new();
-    private readonly TextBox _sessionSearch = new() { PlaceholderText = "Search conversation or project", Width = 340, Name = "SessionSearch" };
-    private readonly ComboBox _sessionProvider = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140, Name = "SessionProviderFilter" };
+    private readonly TextBox _sessionSearch = new() { PlaceholderText = "Search conversation or project", Width = 260, Name = "SessionSearch" };
+    private readonly ComboBox _sessionProvider = new DarkComboBox() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140, Name = "SessionProviderFilter" };
     private bool _scanIncomplete;
-    private readonly ComboBox _reach = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly ComboBox _addresses = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly CheckBox _shareTranscripts = new() { Text = "Share recent conversation transcripts with paired devices", AutoSize = true };
+    private readonly ComboBox _reach = new DarkComboBox() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly ComboBox _addresses = new DarkComboBox() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly CheckBox _shareTranscripts = new ModernToggle() { Text = "Share recent conversation transcripts with paired devices", AutoSize = true };
     private readonly Button _remoteToggle = Theme.CreateButton("Start sharing", true);
     private readonly TextBox _connectLink = new() { ReadOnly = true };
     private readonly Label _remoteStatus = new();
     private readonly ListBox _devices = new();
     private readonly List<string> _deviceIds = new();
-    private TabControl? _workspaceTabs;
+    private WorkspaceView? _workspaceTabs;
 
-    private TabControl CreateWorkspace() {
-        var tabs = new TabControl { Dock = DockStyle.Fill, Name = "WorkspaceTabs" };
+    private WorkspaceView CreateWorkspace() {
+        var tabs = new WorkspaceView { Name = "WorkspaceTabs" };
         _workspaceTabs = tabs;
-        TabPage Page(string name) {
-            var page = new TabPage(name) { BackColor = Theme.Background, ForeColor = Theme.Text, Padding = new Padding(10) };
-            tabs.TabPages.Add(page);
-            return page;
-        }
-        Page("Usage").Controls.Add(_cardsPanel);
-        var activity = Page("Session & Events");
+        tabs.AddPage("Overview", "Usage overview", "Your remaining quota, across providers.").Controls.Add(_cardsPanel);
+        var activity = tabs.AddPage("Activity", "Session & Events", "Track a coding session and see recent changes.");
         var layout = VerticalLayout(58, 125, -1);
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true };
         var start = Theme.CreateButton("Start session");
@@ -55,9 +50,10 @@ internal sealed partial class MainForm {
         _eventList.HorizontalScrollbar = true;
         layout.Controls.Add(_eventList, 0, 2);
         activity.Controls.Add(layout);
-        var sessions = Page("Recent sessions");
-        var sessionLayout = VerticalLayout(42, 62, -1);
+        var sessions = tabs.AddPage("Conversations", "Recent conversations", "Pick up where you left off. History from this computer.");
+        var sessionLayout = VerticalLayout(44, 56, -1);
         var filters = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        _sessionSearch.BorderStyle = BorderStyle.FixedSingle;
         _sessionSearch.BackColor = Theme.Card;
         _sessionSearch.ForeColor = Theme.Text;
         _sessionSearch.AccessibleName = "Search recent conversations";
@@ -78,11 +74,16 @@ internal sealed partial class MainForm {
         _sessionList.BackColor = Theme.Card;
         _sessionList.ForeColor = Theme.Text;
         _sessionList.Columns.Add("Provider", 100);
-        _sessionList.Columns.Add("Conversation", 400);
+        _sessionList.Columns.Add("Conversation", 300);
         _sessionList.Columns.Add("Last written", 180);
+        _sessionList.SizeChanged += (_, _) => {
+            _sessionList.Columns[0].Width = LogicalToDeviceUnits(100);
+            _sessionList.Columns[2].Width = LogicalToDeviceUnits(145);
+            _sessionList.Columns[1].Width = Math.Max(LogicalToDeviceUnits(100), _sessionList.ClientSize.Width - LogicalToDeviceUnits(245) - SystemInformation.VerticalScrollBarWidth);
+        };
         sessionLayout.Controls.Add(_sessionList, 0, 2);
         sessions.Controls.Add(sessionLayout);
-        Page("Remote viewing").Controls.Add(CreateRemotePanel());
+        tabs.AddPage("Remote viewing", "Connect your phone", "Read your quota and conversations from another device.").Controls.Add(CreateRemotePanel());
         _workspaceTimer.Tick += async (_, _) => {
             RenderActivity();
             await ScanSessionsAsync();
@@ -100,7 +101,7 @@ internal sealed partial class MainForm {
     }
 
     private static TableLayoutPanel VerticalLayout(params int[] heights) {
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = heights.Length };
+        var layout = new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = heights.Length };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         foreach (var height in heights) {
             layout.RowStyles.Add(height < 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
@@ -114,19 +115,32 @@ internal sealed partial class MainForm {
         list.ForeColor = Theme.Text;
         list.BorderStyle = BorderStyle.None;
         list.IntegralHeight = false;
+        list.DrawMode = DrawMode.OwnerDrawFixed;
+        list.ItemHeight = LogicalToPixels(list, 32);
+        list.DpiChangedAfterParent += (_, _) => list.ItemHeight = LogicalToPixels(list, 32);
+        list.DrawItem += (_, e) => {
+            if (e.Index < 0) { return; }
+            using var brush = new SolidBrush((e.State & DrawItemState.Selected) != 0 ? Theme.CardHover : Theme.Card);
+            e.Graphics.FillRectangle(brush, e.Bounds);
+            TextRenderer.DrawText(e.Graphics, list.Items[e.Index]?.ToString(), list.Font, Rectangle.Inflate(e.Bounds, -10, 0), Theme.Text,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            e.DrawFocusRectangle();
+        };
     }
 
+    private static int LogicalToPixels(Control control, int value) => (int)Math.Round(value * control.DeviceDpi / 96.0);
+
     private Control CreateRemotePanel() {
-        var layout = VerticalLayout(70, 44, 40, 44, 42, 44, -1, 44);
-        var note = Theme.CreateLabel("Share quotas with your phone using a link and a rotating six-digit code. Transcript sharing is optional and includes prompts and tool output. Sharing stays off after restart. No replies or terminal control.", 9.5f, Theme.MutedText);
+        var layout = VerticalLayout(64, 44, 36, 36, 42, 44, -1, 44);
+        var note = Theme.CreateLabel("Pair with a six-digit code. Sharing is read-only and stays off after restart. Transcripts are optional and include prompts and tool output.", 9.5f, Theme.MutedText);
         note.AutoSize = false;
         note.Dock = DockStyle.Fill;
         layout.Controls.Add(note, 0, 0);
         var options = new FlowLayoutPanel { Dock = DockStyle.Fill };
         _reach.Items.AddRange(["This computer", "Local network", "Tailscale"]);
         _reach.SelectedIndex = 0;
-        _reach.Width = 160;
-        _addresses.Width = 200;
+        _reach.Width = 140;
+        _addresses.Width = 170;
         _reach.SelectedIndexChanged += (_, _) => RefreshAddresses();
         _addresses.SelectedIndexChanged += (_, _) => RenderRemote();
         _remoteToggle.Click += async (_, _) => {
@@ -158,6 +172,7 @@ internal sealed partial class MainForm {
             RenderActivity();
         };
         layout.Controls.Add(_shareTranscripts, 0, 2);
+        _connectLink.BorderStyle = BorderStyle.FixedSingle;
         _connectLink.Dock = DockStyle.Fill;
         _connectLink.BackColor = Theme.Card;
         _connectLink.ForeColor = Theme.Text;

@@ -7,6 +7,7 @@ internal sealed class ProviderCard : UserControl {
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         AccessibleName = $"{snapshot.Name} usage";
+        DoubleBuffered = true;
         BackColor = Theme.Card;
         Height = 310;
         Margin = new Padding(8);
@@ -14,7 +15,7 @@ internal sealed class ProviderCard : UserControl {
         Name = $"{snapshot.Id}ProviderCard";
         Padding = new Padding(18);
 
-        var layout = new TableLayoutPanel {
+        var layout = new BufferedTable {
             BackColor = Theme.Card,
             ColumnCount = 1,
             Dock = DockStyle.Fill,
@@ -62,6 +63,17 @@ internal sealed class ProviderCard : UserControl {
         layout.Controls.Add(checkedLabel, 0, 3);
 
         Controls.Add(layout);
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        base.OnPaint(e);
+        e.Graphics.Clear(Parent?.BackColor ?? Theme.Background);
+        e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using var path = Shapes.Rounded(new RectangleF(.5f, .5f, Width - 1, Height - 1), LogicalToDeviceUnits(14));
+        using var brush = new SolidBrush(Theme.Card);
+        using var pen = new Pen(Theme.Border);
+        e.Graphics.FillPath(brush, path);
+        e.Graphics.DrawPath(pen, path);
     }
 
     private static Control CreateWindowsPanel(IReadOnlyList<QuotaWindow> windows) {
@@ -112,6 +124,7 @@ internal sealed class QuotaWindowView : UserControl {
     internal QuotaWindowView(QuotaWindow window) {
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
+        DoubleBuffered = true;
         BackColor = Theme.Card;
         Height = 78;
         Margin = new Padding(0, 0, 0, 4);
@@ -120,7 +133,7 @@ internal sealed class QuotaWindowView : UserControl {
         var remaining = window.RemainingPercent;
         var label = string.IsNullOrWhiteSpace(window.Label) ? "Usage window" : window.Label;
 
-        var layout = new TableLayoutPanel {
+        var layout = new BufferedTable {
             BackColor = Theme.Card,
             ColumnCount = 2,
             Dock = DockStyle.Fill,

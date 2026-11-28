@@ -35,12 +35,32 @@ internal sealed partial class MainForm {
                 Require(_flyout.Visible && !_flyout.ShowInTaskbar, "Compact usage must be visible without a taskbar button.");
                 Require(Screen.FromControl(_flyout).WorkingArea.Contains(_flyout.Bounds), "Flyout must fit within the display working area.");
                 VerifyFlyoutContent();
+                var previousBars = Descendants(_flyout).OfType<QuotaBar>().ToArray();
+                UpdateFlyout();
+                Require(previousBars.SequenceEqual(Descendants(_flyout).OfType<QuotaBar>()), "Unchanged tray data should preserve controls.");
                 SaveSmokeImage(_flyout, "TOKI_SMOKE_FLYOUT_SCREENSHOT");
                 ShowDashboard();
                 break;
             case 1:
                 Require(Visible && !_flyout.Visible, "Dashboard action must switch to the full dashboard.");
                 WindowTheme.VerifySupportedAttributes(Handle);
+                var navigation = Descendants(_workspaceTabs!).OfType<Button>().Where(b => b.Name.StartsWith("WorkspaceNavigation")).ToArray();
+                Require(navigation.Length == 4, "All four workspace destinations must be present.");
+                for (var index = 0; index < navigation.Length; index++) {
+                    navigation[index].PerformClick();
+                    Require(_workspaceTabs!.SelectedIndex == index, "Sidebar navigation must select its page.");
+                    Require(navigation[index].Parent!.ClientRectangle.Contains(navigation[index].Bounds), "Sidebar destinations must fit without clipping.");
+                }
+                navigation[0].PerformClick();
+                Require(_workspaceTabs!.Navigate(Keys.Control | Keys.Tab) && _workspaceTabs.SelectedIndex == 1, "Ctrl+Tab must advance the workspace.");
+                Require(_workspaceTabs.Navigate(Keys.Control | Keys.Shift | Keys.Tab) && _workspaceTabs.SelectedIndex == 0, "Ctrl+Shift+Tab must return to the previous workspace.");
+                var previousSize = Size;
+                Size = new Size(LogicalToDeviceUnits(780), LogicalToDeviceUnits(640));
+                PerformLayout();
+                Require(_cardsPanel.ColumnCount == 1, "Narrow windows must stack provider cards.");
+                Size = previousSize;
+                PerformLayout();
+                Require(_cardsPanel.ColumnCount == 2, "Wide windows must show providers side by side.");
                 SaveSmokeImage(this, "TOKI_SMOKE_SCREENSHOT");
                 Close();
                 Require(!IsDisposed && !Visible, "Dashboard X must hide to tray rather than exit.");

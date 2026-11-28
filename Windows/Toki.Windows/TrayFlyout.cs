@@ -6,6 +6,7 @@ internal sealed class TrayFlyout : Form {
     private readonly FlowLayoutPanel _providers;
     private readonly Label _status;
     private readonly Button _refresh;
+    private IReadOnlyList<ProviderSnapshot>? _renderedSnapshots;
     private long _dismissedAt = long.MinValue;
 
     internal event Action? DashboardRequested;
@@ -16,6 +17,7 @@ internal sealed class TrayFlyout : Form {
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Segoe UI", 9, FontStyle.Regular, GraphicsUnit.Point);
+        DoubleBuffered = true;
         BackColor = Theme.Background;
         ForeColor = Theme.Text;
         ClientSize = new Size(400, 490);
@@ -28,7 +30,7 @@ internal sealed class TrayFlyout : Form {
         Text = "Toki usage";
         AccessibleName = "Toki compact usage panel";
 
-        var root = new TableLayoutPanel {
+        var root = new BufferedTable {
             Dock = DockStyle.Fill,
             Padding = new Padding(16),
             ColumnCount = 1,
@@ -39,7 +41,7 @@ internal sealed class TrayFlyout : Form {
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        var header = new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 40));
         header.Controls.Add(Theme.CreateLabel("Toki", 19, Theme.Text, true), 0, 0);
@@ -79,18 +81,22 @@ internal sealed class TrayFlyout : Form {
     internal void SetUsage(IReadOnlyList<ProviderSnapshot> snapshots, string status, bool refreshing) {
         _status.Text = status;
         _refresh.Enabled = !refreshing;
+        if (_renderedSnapshots is not null && _renderedSnapshots.SequenceEqual(snapshots)) {
+            return;
+        }
+        _renderedSnapshots = snapshots.ToArray();
         _providers.SuspendLayout();
         foreach (var control in _providers.Controls.Cast<Control>().ToArray()) {
             control.Dispose();
         }
         _providers.Controls.Clear();
         foreach (var snapshot in snapshots) {
-            var card = new Panel {
+            var card = new SurfacePanel {
                 BackColor = Theme.Card,
                 Padding = new Padding(LogicalToDeviceUnits(10)),
                 Margin = new Padding(0, 0, 0, LogicalToDeviceUnits(8))
             };
-            var rows = new TableLayoutPanel {
+            var rows = new BufferedTable {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
                 RowCount = 0,
@@ -119,7 +125,7 @@ internal sealed class TrayFlyout : Form {
     }
 
     private Control CreateQuotaRow(QuotaWindow window) {
-        var row = new TableLayoutPanel { ColumnCount = 2, RowCount = 3, Margin = Padding.Empty };
+        var row = new BufferedTable { ColumnCount = 2, RowCount = 3, Margin = Padding.Empty };
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         row.RowStyles.Add(new RowStyle(SizeType.Absolute, LogicalToDeviceUnits(22)));
