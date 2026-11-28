@@ -601,6 +601,7 @@ function setPairStatus(message, invalidField = null) {
 }
 
 let otpAutoTimer = null;
+let pairingInflight = false;
 for (const id of ["paircode", "manualhost", "manualtoken"]) {
   $("#" + id).addEventListener("input", () => {
     if ($("#" + id).getAttribute("aria-invalid") == "true") setPairStatus("");
@@ -608,9 +609,10 @@ for (const id of ["paircode", "manualhost", "manualtoken"]) {
       syncOtpCells();
       clearTimeout(otpAutoTimer);
       const digits = $("#paircode").value.replace(/\D/g, "");
-      if (digits.length === 6) {
+      if (digits.length === 6 && !pairingInflight) {
         otpAutoTimer = setTimeout(() => {
-          if ($("#paircode").value.replace(/\D/g, "").length === 6) {
+          otpAutoTimer = null;
+          if (!pairingInflight && $("#paircode").value.replace(/\D/g, "").length === 6) {
             $("#pairform").requestSubmit ? $("#pairform").requestSubmit() : $("#pairform").dispatchEvent(new Event("submit", { cancelable: true }));
           }
         }, 120);
@@ -624,11 +626,15 @@ syncOtpCells();
 
 $("#pairform").addEventListener("submit", async e => {
   e.preventDefault();
+  clearTimeout(otpAutoTimer);
+  otpAutoTimer = null;
+  if (pairingInflight) return;
   const code = $("#paircode").value.replace(/\s/g, "");
   if (!/^\d{6}$/.test(code)) {
     setPairStatus("Enter all six digits.", "paircode");
     return;
   }
+  pairingInflight = true;
   setPairStatus("Verifying\u2026");
   try {
     const r = await fetch(API_BASE + "/api/pair?token=" + encodeURIComponent(LINK_TOKEN), {
@@ -656,6 +662,8 @@ $("#pairform").addEventListener("submit", async e => {
   } catch (err) {
     feedback("error");
     setPairStatus(err.message);
+  } finally {
+    pairingInflight = false;
   }
 });
 
@@ -783,8 +791,7 @@ function sizeAgentList() {
 }
 
 function setAgentListOpen(open, focusSelection = false) {
-  const canOpen = agents.length > 0 || (typeof spawnSupported != "undefined" && spawnSupported);
-  open = open && canOpen;
+  open = !!open;
   const dd = $("#dd");
   dd.classList.toggle("open", open);
   $("#ddbtn").setAttribute("aria-expanded", String(open));
@@ -797,6 +804,12 @@ function setAgentListOpen(open, focusSelection = false) {
   if (sel) {
     if (focusSelection) sel.focus({ preventScroll: true });
     sel.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  if (focusSelection) {
+    const newWrap = $("#drawernew");
+    const fallback = (newWrap && !newWrap.hidden && $("#drawernewbtn")) || $("#home") || $("#ddclosebtn");
+    if (fallback && fallback.focus) fallback.focus({ preventScroll: true });
   }
 }
 
@@ -810,7 +823,38 @@ function handleAgentPickerKeydown(e) {
     return;
   }
   if (e.key == "Tab" && open) {
-    // Focus the trigger before hiding its options so Safari keeps a valid tab-order origin.
+    // Allow Tab / Shift-Tab to traverse every control inside the drawer (Close, New session,
+    // session rows, per-row Close buttons, and Disconnect) before returning focus to #ddbtn.
+    const drawer = $("#dddrawer");
+    if (drawer && drawer.querySelectorAll) {
+      const focusables = Array.from(drawer.querySelectorAll("button")).filter(el => {
+        if (el.hidden || el.disabled) return false;
+        if (el.id == "drawernewbtn" && $("#drawernew") && $("#drawernew").hidden) return false;
+        return true;
+      });
+      if (focusables.length) {
+        const idx = focusables.indexOf(document.activeElement);
+        if (!e.shiftKey) {
+          if (idx == -1) {
+            e.preventDefault();
+            focusables[0].focus();
+            return;
+          }
+          if (idx < focusables.length - 1) {
+            e.preventDefault();
+            focusables[idx + 1].focus();
+            return;
+          }
+        } else {
+          if (idx > 0) {
+            e.preventDefault();
+            focusables[idx - 1].focus();
+            return;
+          }
+        }
+      }
+    }
+    // Leaving the drawer: focus the trigger before hiding so Safari keeps a valid tab-order origin.
     setAgentListOpen(false);
     $("#ddbtn").focus();
     if (e.shiftKey) e.preventDefault();
@@ -846,8 +890,11 @@ function renderAgents() {
     btn.setAttribute("aria-label", "Open sessions menu");
     if (head) head.innerHTML = '<span class="t"><span class="ttl">No active agents</span></span>';
     list.innerHTML = "";
-    if (!canSpawn) setAgentListOpen(false);
-    if (focusedPID) btn.focus();
+    // Keep the drawer openable (and open if opened) so Disconnect remains reachable even with 0 agents.
+    if (focusedPID) {
+      const fallback = ($("#dd").classList.contains("open") && $("#home")) || btn;
+      fallback.focus();
+    }
     if (jump) jump.hidden = true;
     updateComposer(null);
     setDocTitle(null);
@@ -1180,7 +1227,7 @@ function openCommandMirror(agent, cmd, label) {
   if (!agent || !cmd) return;
   // Fire the command in the CLI's own TUI, then mirror whatever it draws -- a picker, /usage
   // output, /help -- and let the key footer drive it, rather than sending it as a reply.
-  send({ text: cmd });
+  send({ text: cmd }, agent.pid);
   openMirror(agent, label, "Opening " + cmd + "…", 450, true);
 }
 
@@ -1279,6 +1326,7 @@ function savePrefs(patch) {
 let spawnSupported = false;
 let spawnProbed = false;
 let spawnOptionsCache = null;
+let pendingSpawnLaunch = null;
 
 async function fetchSpawnOptions(dir = "") {
   const qs = dir ? "?dir=" + encodeURIComponent(dir) : "";
@@ -1304,7 +1352,36 @@ async function refreshAgents() {
   const prev = current;
   notifyAttention(agents);
   let switched = false;
-  if (agents.length && !agents.some(a => a.pid == prev)) {
+  // If a launch returned pid: null (e.g. iTerm/Terminal/Ghostty), wait until the newly spawned
+  // agent appears in /api/agents before switching and filling any unforwarded prompt.
+  if (pendingSpawnLaunch) {
+    if (Date.now() - pendingSpawnLaunch.at > 30000) {
+      pendingSpawnLaunch = null;
+    } else {
+      const spawned = agents.find(a =>
+        !pendingSpawnLaunch.knownPids.has(a.pid) &&
+        a.provider == pendingSpawnLaunch.provider &&
+        (!pendingSpawnLaunch.cwd || a.cwd == pendingSpawnLaunch.cwd)
+      ) || agents.find(a =>
+        !pendingSpawnLaunch.knownPids.has(a.pid) &&
+        a.provider == pendingSpawnLaunch.provider
+      );
+      if (spawned) {
+        const queuedPrompt = pendingSpawnLaunch.prompt;
+        pendingSpawnLaunch = null;
+        current = spawned.pid;
+        loadingLog = true;
+        resetTranscript();
+        clearPendingImage();
+        if (queuedPrompt) {
+          $("#msg").value = queuedPrompt;
+          resizeComposer();
+        }
+        switched = true;
+      }
+    }
+  }
+  if (!switched && agents.length && !agents.some(a => a.pid == prev)) {
     current = agents[0].pid;
     resetTranscript();
     clearPendingImage();  // Attachments are agent-scoped.
@@ -1315,8 +1392,9 @@ async function refreshAgents() {
   if (switched) refreshLog().catch(() => {});
 }
 
-// Persist picker selections across polls until the pending question changes.
+// Persist picker selections and rendered approvals across polls until the pending prompt changes.
 let answer = null;
+let approvalSig = null;
 
 // Include pid to prevent cross-agent selection leaks; JSON encoding avoids delimiter collisions.
 function questionSignature(pid, provider, qs) {
@@ -1359,6 +1437,7 @@ function renderAttention(a) {
   const panel = $("#alert");
   if (!a || !a.attention) {
     answer = null;
+    approvalSig = null;
     setAlertVisible(false);
     return;
   }
@@ -1366,6 +1445,13 @@ function renderAttention(a) {
   panel.className = a.attention.kind == "question" ? "q" : "";
   if (a.attention.kind != "question") {
     answer = null;
+    const sig = JSON.stringify([
+      a.pid, a.attention.kind || "", a.attention.prompt || "",
+      a.attention.detail || "", a.attention.diff || null, privacyMode ? 1 : 0,
+    ]);
+    // Skip DOM rewrite when the approval has not changed so inline diff scroll stays intact.
+    if (approvalSig === sig) return;
+    approvalSig = sig;
     const showDetail = a.attention.detail &&
       !(a.attention.diff && a.attention.diff.path && a.attention.detail == a.attention.diff.path);
     const detail = showDetail
@@ -1378,6 +1464,7 @@ function renderAttention(a) {
       '<button class="decision reject" data-key="esc">&#10005; Reject</button></div>';
     return;
   }
+  approvalSig = null;
   const qs = attentionQuestions(a.attention);
   const sig = questionSignature(a.pid, a.provider, qs);
   if (!answer || answer.sig != sig)
@@ -1648,9 +1735,12 @@ function renderEmptyState() {
   if (!log || log.querySelector(".m, .tool-group")) return;
   const cur = agents.find(a => a.pid == current);
   const spawnMeta = recentlySpawnedMeta && recentlySpawnedMeta.pid == current ? recentlySpawnedMeta : null;
+  const spawnWithinCap = !spawnMeta || (Date.now() - spawnMeta.at < 20000);
   const isStarting = !!(
-    (cur && cur.starting) ||
-    (recentlySpawnedPID && current == recentlySpawnedPID && (!spawnMeta || Date.now() - spawnMeta.at < 15000 || spawnMeta.hasPrompt))
+    spawnWithinCap && (
+      (cur && cur.starting) ||
+      (recentlySpawnedPID && current == recentlySpawnedPID)
+    )
   );
   if (isStarting) {
     const prov = (cur && cur.provider) || (spawnMeta && spawnMeta.provider) || "";
@@ -2196,6 +2286,7 @@ document.addEventListener("click", async e => {
   } else if (b.id == "modelrefresh") {
     if (modelMirror) refreshModelMirror();
   } else if (b.dataset.key) {
+    approvalSig = null;
     $("#alert").style.display = "none";
     document.body.classList.remove("has-alert");
     await send({ key: b.dataset.key });
@@ -2344,6 +2435,7 @@ let acReqId = 0;
 
 function hideAutocomplete() {
   clearTimeout(acTimer);
+  acReqId++;
   const menu = $("#acmenu");
   if (menu) {
     menu.hidden = true;
@@ -2542,6 +2634,15 @@ $("#modelpicker").addEventListener("click", e => {
 // --- T3-Style '+ New Session' Bottom Sheet (#newsession) ---
 let nsState = { provider: "", model: "", cwd: "", host: "", browseDir: "" };
 
+let spawningSession = false;
+
+function syncCwdInput() {
+  const input = $("#nscwd");
+  if (!input) return;
+  input.value = privacyMode ? maskText(nsState.cwd || "") : (nsState.cwd || "");
+  input.readOnly = privacyMode;
+}
+
 function closeNewSession() {
   const modal = $("#newsession");
   if (modal) modal.hidden = true;
@@ -2560,7 +2661,7 @@ function renderNewSessionForm() {
     $("#nsstart").disabled = true;
     return;
   }
-  $("#nsstart").disabled = false;
+  $("#nsstart").disabled = spawningSession;
   if (!providers.some(p => p.id == nsState.provider)) nsState.provider = providers[0].id;
   const activeProv = providers.find(p => p.id == nsState.provider) || providers[0];
 
@@ -2571,6 +2672,7 @@ function renderNewSessionForm() {
   ).join("");
   provEl.querySelectorAll(".ns-prov").forEach(btn => {
     btn.onclick = () => {
+      if (spawningSession) return;
       nsState.provider = btn.dataset.provider;
       const prefs = loadPrefs();
       nsState.model = (prefs.models && prefs.models[nsState.provider]) || "";
@@ -2591,6 +2693,7 @@ function renderNewSessionForm() {
     ).join("");
     modelsEl.querySelectorAll(".ns-chip").forEach(btn => {
       btn.onclick = () => {
+        if (spawningSession) return;
         nsState.model = btn.dataset.nsmodel;
         renderNewSessionForm();
       };
@@ -2610,8 +2713,9 @@ function renderNewSessionForm() {
   ).join("");
   recEl.querySelectorAll(".ns-proj").forEach(btn => {
     btn.onclick = () => {
+      if (spawningSession) return;
       nsState.cwd = btn.dataset.cwd;
-      $("#nscwd").value = nsState.cwd;
+      syncCwdInput();
       renderNewSessionForm();
     };
   });
@@ -2628,6 +2732,7 @@ function renderNewSessionForm() {
     ).join("");
     hostsEl.querySelectorAll(".ns-chip").forEach(btn => {
       btn.onclick = () => {
+        if (spawningSession) return;
         nsState.host = btn.dataset.host;
         renderNewSessionForm();
       };
@@ -2650,7 +2755,7 @@ async function browseFolders(dir) {
     if (!b) return;
     nsState.browseDir = b.current;
     nsState.cwd = b.current;
-    $("#nscwd").value = b.current;
+    syncCwdInput();
     pathEl.textContent = privacyMode ? maskText(b.display) : b.display;
     upBtn.disabled = !b.parent;
     upBtn.dataset.parent = b.parent || "";
@@ -2694,7 +2799,7 @@ async function openNewSession() {
       host: prefs.host || (data.hosts && data.hosts[0] && data.hosts[0].id) || "",
       browseDir: defaultCwd,
     };
-    $("#nscwd").value = nsState.cwd;
+    syncCwdInput();
     renderNewSessionForm();
   } catch (e) {
     $("#nsstatus").textContent = "Couldn\u2019t load launcher options: " + e.message;
@@ -2706,14 +2811,14 @@ $("#newsession").addEventListener("click", e => {
   if (e.target.id == "newsession") closeNewSession();
 });
 $("#nscwd").addEventListener("input", () => {
-  nsState.cwd = $("#nscwd").value.trim();
+  if (!privacyMode) nsState.cwd = $("#nscwd").value.trim();
 });
 $("#nsbrowsebtn").addEventListener("click", () => {
   const browser = $("#nsbrowser");
   if (!browser.hidden) {
     browser.hidden = true;
   } else {
-    browseFolders($("#nscwd").value.trim() || nsState.cwd || "~");
+    browseFolders((!privacyMode && $("#nscwd").value.trim()) || nsState.cwd || "~");
   }
 });
 $("#nsup").addEventListener("click", () => {
@@ -2721,7 +2826,8 @@ $("#nsup").addEventListener("click", () => {
   if (parent) browseFolders(parent);
 });
 $("#nsstart").addEventListener("click", async () => {
-  const cwd = $("#nscwd").value.trim();
+  if (spawningSession) return;
+  const cwd = (privacyMode ? nsState.cwd : $("#nscwd").value.trim()) || nsState.cwd || "";
   const prompt = $("#nsprompt").value.trim();
   if (!nsState.provider) {
     $("#nsstatus").textContent = "Choose an agent to launch.";
@@ -2733,9 +2839,11 @@ $("#nsstart").addEventListener("click", async () => {
     return;
   }
   const btn = $("#nsstart");
+  spawningSession = true;
   btn.disabled = true;
   btn.textContent = "Starting\u2026";
   $("#nsstatus").textContent = "";
+  const knownPids = new Set(agents.map(a => a.pid));
   try {
     const r = await api("/api/spawn", {
       method: "POST",
@@ -2754,25 +2862,42 @@ $("#nsstart").addEventListener("click", async () => {
     savePrefs({ provider: nsState.provider, models, host: r.host || nsState.host });
     closeNewSession();
     feedback("success");
-    setStatus("Started " + providerLabel(nsState.provider) + " via " + r.host + " \u2713", "success");
-    statusTimer = setTimeout(() => setStatus("", ""), 4000);
     if (r.pid) {
+      pendingSpawnLaunch = null;
       current = r.pid;
+      clearPendingImage();
       recentlySpawnedPID = r.pid;
       recentlySpawnedMeta = {
         pid: r.pid,
         provider: nsState.provider,
         path: cwd,
-        hasPrompt: !!prompt,
+        hasPrompt: !!(prompt && r.promptForwarded),
         at: Date.now(),
       };
       loadingLog = true;
       resetTranscript();
+      if (prompt && !r.promptForwarded) {
+        $("#msg").value = prompt;
+        resizeComposer();
+      }
+      setStatus("Started " + providerLabel(nsState.provider) + " via " + r.host + " \u2713", "success");
+    } else {
+      // Do not put an unforwarded prompt into the previous agent's composer; hold it until
+      // the newly launched session appears in /api/agents and we switch to it.
+      pendingSpawnLaunch = {
+        provider: nsState.provider,
+        cwd,
+        prompt: (prompt && !r.promptForwarded) ? prompt : "",
+        knownPids,
+        at: Date.now(),
+      };
+      setStatus(
+        "Started " + providerLabel(nsState.provider) + " via " + r.host +
+        (pendingSpawnLaunch.prompt ? " — switching once it appears…" : " \u2713"),
+        "success"
+      );
     }
-    if (prompt && !r.promptForwarded) {
-      $("#msg").value = prompt;
-      resizeComposer();
-    }
+    statusTimer = setTimeout(() => setStatus("", ""), 4000);
     await refreshAgents();
     if (current) refreshLog().catch(() => {});
   } catch (e) {
@@ -2781,7 +2906,8 @@ $("#nsstart").addEventListener("click", async () => {
     try { msg = JSON.parse(e.message).error || msg; } catch (_) {}
     $("#nsstatus").textContent = "Couldn\u2019t start session: " + msg;
   } finally {
-    btn.disabled = false;
+    spawningSession = false;
+    btn.disabled = !((spawnOptionsCache && spawnOptionsCache.providers || []).length);
     btn.textContent = "Start session";
   }
 });
@@ -2952,6 +3078,8 @@ $("#privacytoggle").addEventListener("click", () => {
   button.setAttribute("aria-label", privacyMode ? "Show agent names" : "Hide agent names");
   button.title = privacyMode ? "Show agent names" : "Hide agent names";
   renderAgents();
+  renderAttention(agents.find(x => x.pid == current));
+  syncCwdInput();
   if (lastUsage) renderUsage(lastUsage);
 });
 
@@ -3006,16 +3134,21 @@ function showDisconnectConfirm() {
 }
 
 function showCloseSessionConfirm(agent) {
+  const closeToken = agent.closeToken || null;
   $("#confirmtitle").textContent = "Close this session?";
-  $("#confirmbody").textContent = "This will stop " + plainTitle(agent.title) + " and close its terminal on your Mac.";
+  $("#confirmbody").textContent = agent.writable
+    ? "This will stop " + plainTitle(agent.title) + " and close its terminal on your Mac."
+    : "This will stop the " + plainTitle(agent.title) + " process on your Mac.";
   $("#confirmok").textContent = "Close session";
   pendingConfirmAction = async () => {
     setStatus("Closing session\u2026", "sending");
     try {
+      const payload = { pid: agent.pid };
+      if (closeToken) payload.closeToken = closeToken;
       const r = await api("/api/close", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pid: agent.pid }),
+        body: JSON.stringify(payload),
       });
       feedback("success");
       setStatus("Session closed \u2713", "success");

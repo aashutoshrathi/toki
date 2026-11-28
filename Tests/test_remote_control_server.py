@@ -1535,15 +1535,16 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             ["/bin/codex", "-m", "gpt-5.4", "--", "check tests"],
         )
         self.assertEqual(
-            toki_remote.build_provider_command("opencode", "/bin/opencode", model="ignored", prompt="hello"),
-            ["/bin/opencode", "--prompt", "hello"],
+            toki_remote.build_provider_command("opencode", "/bin/opencode", model="ignored", prompt="-hello"),
+            ["/bin/opencode", "--prompt=-hello"],
         )
 
     def test_spawn_session_rejects_unlisted_provider_bad_model_and_missing_dir(self):
-        res, err, code = toki_remote.spawn_session("bash", "/tmp")
-        self.assertIsNone(res)
-        self.assertEqual(code, 400)
-        self.assertIn("provider", err)
+        for bad_provider in ("bash", ["claude"], {"id": "claude"}, 123, None):
+            res, err, code = toki_remote.spawn_session(bad_provider, "/tmp")
+            self.assertIsNone(res)
+            self.assertEqual(code, 400)
+            self.assertIn("provider", err)
 
         with mock.patch.object(toki_remote, "find_provider_binary", return_value="/bin/claude"):
             res, err, code = toki_remote.spawn_session("claude", "/nonexistent/toki/path/xyz")
@@ -1553,6 +1554,15 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             res, err, code = toki_remote.spawn_session("claude", "/tmp", model="--evil flag")
             self.assertIsNone(res)
             self.assertEqual(code, 400)
+
+            # Long multibyte prompt exceeding tmux byte cap returns 413 without using a rate-limit slot.
+            with mock.patch.object(toki_remote, "tmux_binary", return_value="/opt/homebrew/bin/tmux"), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None):
+                res, err, code = toki_remote.spawn_session("claude", "/tmp", prompt="あ" * 4500, host="tmux")
+                self.assertIsNone(res)
+                self.assertEqual(code, 413)
+                with toki_remote.SPAWN_RATE_LOCK:
+                    self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
 
     def test_spawn_session_via_tmux_registers_overlay_and_rate_limits(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1645,6 +1655,32 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertEqual(res["pid"], 7711)
             self.assertIn("new surface configuration", scripts[0])
             self.assertIn("initial working directory", scripts[0])
+            self.assertIn("return id of t", scripts[0])
+
+            # Ghostty 1.3.1 returns terminal id (no tty property) — still succeeds cleanly with pid=None.
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
+                 mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None), \
+                 mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: True), \
+                 mock.patch.object(toki_remote.sys, "platform", "darwin"), \
+                 mock.patch.object(toki_remote, "osascript_out", return_value="8f3a-ghostty-term-id\n"):
+                res2, err2, code2 = toki_remote.spawn_session("claude", d, model="sonnet", host="ghostty")
+            self.assertIsNone(err2)
+            self.assertEqual(code2, 200)
+            self.assertIsNone(res2["pid"])
+
+            # iTerm2 wraps command via login shell positional args (no raw `cd &&`).
+            iterm_scripts = []
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
+                 mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None), \
+                 mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: p != "/Applications/Ghostty.app"), \
+                 mock.patch.object(toki_remote.sys, "platform", "darwin"), \
+                 mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (iterm_scripts.append(src), True)[1]):
+                res3, err3, code3 = toki_remote.spawn_session("claude", d, model="sonnet", host="iterm")
+            self.assertIsNone(err3)
+            self.assertEqual(code3, 200)
+            self.assertIn('cd "$1" && shift && exec "$@"' .replace('"', '\\"'), iterm_scripts[0])
 
     def test_close_session_handles_tmux_rex_readonly_process_and_rejects_thread_store(self):
         with toki_remote.CLOSED_PIDS_LOCK:
@@ -1660,12 +1696,60 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertIsNone(res)
             self.assertEqual(code, 422)
 
-        # A read-only real OS process (e.g., Codex without a scripted TTY) can be safely terminated.
-        ro_proc = {"pid": 9003, "provider": "codex", "tty": None, "host": "com.todesktop.230313mzl4w4u92"}
+        # Shared desktop app backends (.app/Contents/ and Zed external agents) cannot be closed individually.
+        codex_app = {"pid": 9004, "provider": "codex", "tty": None, "host": "com.openai.chat",
+                     "command": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server"}
+        zed_ext = {"pid": 9005, "provider": "zed", "tty": None, "host": "dev.zed.Zed",
+                   "command": "/Users/me/Library/Application Support/Zed/external_agents/claude/bin/agent"}
+        self.assertFalse(toki_remote.agent_can_close(codex_app))
+        self.assertFalse(toki_remote.agent_can_close(zed_ext))
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[codex_app]):
+            res, err, code = toki_remote.close_session(9004)
+            self.assertIsNone(res)
+            self.assertEqual(code, 422)
+
+        # Agent in tmux inside Rex: if tmux kill-pane fails, must NOT fall through to `rex block close`.
+        tmux_in_rex = {
+            "pid": 9006, "provider": "claude", "tty": "ttys006",
+            "host": toki_remote.REX_BUNDLE_ID,
+            "tmux": {"socket": "/tmp/tmux-501/default", "pane": "%7"},
+            "command": "/usr/local/bin/claude",
+        }
+        seen_tmux_rex = []
+        def fake_tmux_rex_shell(cmd, timeout=5, input_text=None):
+            seen_tmux_rex.append(cmd)
+            if "kill-pane" in cmd:
+                return None  # simulate tmux kill-pane failure
+            if cmd[0] == "/bin/ps":
+                return "/usr/local/bin/claude\n"
+            return ""
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[tmux_in_rex]), \
+             mock.patch.object(toki_remote, "tmux_binary", return_value="/opt/homebrew/bin/tmux"), \
+             mock.patch.object(toki_remote, "rex_target_for_agent") as rex_mock, \
+             mock.patch.object(toki_remote, "shell", side_effect=fake_tmux_rex_shell), \
+             mock.patch.object(toki_remote.os, "kill") as kill_mock:
+            res, err, code = toki_remote.close_session(9006)
+        self.assertIsNone(err)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["how"], "sigterm")
+        rex_mock.assert_not_called()
+        kill_mock.assert_called_once_with(9006, toki_remote.signal.SIGTERM)
+
+        # Close token mismatch (e.g., recycled PID with a different command) is rejected.
+        ro_proc = {"pid": 9003, "provider": "codex", "tty": None, "host": "com.todesktop.230313mzl4w4u92",
+                   "command": "/opt/homebrew/bin/codex"}
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[ro_proc]), \
+             mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex --different\n"):
+            res, err, code = toki_remote.close_session(9003, close_token="deadbeef0000000000000000")
+        self.assertIsNone(res)
+        self.assertEqual(code, 410)
+
+        # A read-only standalone OS process (e.g., Codex CLI in Cursor) can be safely terminated.
+        valid_token = toki_remote.close_identity(9003, "codex", "/opt/homebrew/bin/codex")
         with mock.patch.object(toki_remote, "discover_agents", return_value=[ro_proc]), \
              mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex\n"), \
              mock.patch.object(toki_remote.os, "kill") as kill_mock:
-            res, err, code = toki_remote.close_session(9003)
+            res, err, code = toki_remote.close_session(9003, close_token=valid_token)
         self.assertIsNone(err)
         self.assertEqual(code, 200)
         self.assertEqual(res["how"], "sigterm")
@@ -1710,6 +1794,15 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertIn(cid_a, path_a)
             self.assertIn(cid_b, path_b)
             self.assertNotEqual(path_a, path_b)
+
+            # When lsof resolves a cid whose transcript doesn't exist yet, return None rather than
+            # falling through to another co-located session's transcript in history.jsonl.
+            cid_new = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            with open(os.path.join(home, ".gemini", "antigravity-cli", "history.jsonl"), "w") as hf:
+                hf.write(json.dumps({"workspace": "/Users/pupa/projects/toki", "conversationId": cid_a, "timestamp": 100}) + "\n")
+            with mock.patch.object(toki_remote.os.path, "expanduser", return_value=os.path.join(home, ".gemini", "antigravity-cli")), \
+                 mock.patch.object(toki_remote, "agy_conversation_id_for_pid", return_value=cid_new):
+                self.assertIsNone(toki_remote.newest_agy_session("/Users/pupa/projects/toki", pid=99999))
 
     def test_parse_agy_transcript_extracts_tool_summaries_params_and_edit_diffs(self):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
@@ -1798,6 +1891,32 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertEqual(guarded2[0]["session"], new_file)
             self.assertEqual(guarded2[0]["title"], "Fresh Chat")
             self.assertFalse(guarded2[0].get("_starting", False))
+            # Bound is cleared immediately once the session writes its own transcript.
+            with toki_remote.SPAWNED_AGENTS_LOCK:
+                self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 0)
+
+            # A live idle spawned process keeps its bound past 5 minutes; once it exits, the bound
+            # drops immediately so a new process on a reused TTY is not affected.
+            t0 = time.time() - 600
+            toki_remote._register_spawned_agent({
+                "pid": 8282, "provider": "claude", "tty": "ttys082", "cwd": d,
+                "command": "/usr/local/bin/claude", "title": "idleproj", "spawned_at": t0,
+            })
+            idle_agent = [{"pid": 8282, "ppid": 1, "provider": "claude", "tty": "ttys082",
+                           "cwd": d, "command": "/usr/local/bin/claude", "title": "Old", "session": old_file}]
+            with mock.patch.object(toki_remote, "_pid_alive", return_value=True), \
+                 mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                res_alive = toki_remote._apply_spawned_session_guards(idle_agent, [], now=t0 + 600)
+            self.assertIsNone(res_alive[0]["session"])
+            self.assertEqual(res_alive[0]["title"], "idleproj")
+
+            reused_tty_agent = [{"pid": 8383, "ppid": 1, "provider": "claude", "tty": "ttys082",
+                                 "cwd": d, "command": "/usr/local/bin/claude", "title": "Resumed", "session": old_file}]
+            with mock.patch.object(toki_remote, "_pid_alive", return_value=False):
+                res_reused = toki_remote._apply_spawned_session_guards(reused_tty_agent, [], now=t0 + 610)
+            self.assertEqual(res_reused[0]["session"], old_file)
+            with toki_remote.SPAWNED_AGENTS_LOCK:
+                self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 0)
 
 
 if __name__ == "__main__":

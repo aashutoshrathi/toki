@@ -9,6 +9,7 @@ server on a trusted network.
 import argparse
 import base64
 import binascii
+import hashlib
 import ipaddress
 import json
 import os
@@ -39,7 +40,7 @@ SPAWNED_AGENTS = []
 SPAWNED_BOUNDS = []
 SPAWNED_AGENTS_LOCK = threading.Lock()
 SPAWNED_AGENT_TTL = 60.0
-SPAWNED_BOUND_TTL = 300.0
+MAX_TMUX_CMD_BYTES = 12000
 CLOSED_PIDS = {}
 CLOSED_PIDS_LOCK = threading.Lock()
 CLOSED_PID_TTL = 15.0
@@ -1099,9 +1100,7 @@ def newest_agy_session(cwd, pid=None):
     if pid is not None:
         cid = agy_conversation_id_for_pid(pid)
         if cid:
-            path = _agy_transcript_for_cid(base, cid)
-            if path:
-                return path
+            return _agy_transcript_for_cid(base, cid)
     if not cwd:
         return None
     latest = {}
@@ -2722,7 +2721,7 @@ def build_provider_command(provider, binary, model=None, prompt=None):
         if provider in ("claude", "codex"):
             argv.extend(["--", prompt])
         elif provider == "opencode":
-            argv.extend(["--prompt", prompt])
+            argv.append(f"--prompt={prompt}")
     return argv
 
 
@@ -2738,8 +2737,9 @@ def _check_spawn_rate_limit(now=None):
 
 
 def _register_spawned_agent(entry):
+    raw_pid = entry.get("pid")
     bound = {
-        "pid": entry.get("pid"),
+        "pid": raw_pid if (isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0) else None,
         "tty": entry.get("tty"),
         "provider": entry.get("provider"),
         "cwd": entry.get("cwd"),
@@ -2776,7 +2776,11 @@ def _session_predates(provider, session, cutoff):
 
 
 def _apply_spawned_session_guards(agents, ps_rows=None, now=None):
-    """Strip pre-existing transcripts from newly spawned sessions until their own session exists."""
+    """Strip pre-existing transcripts from newly spawned sessions until their own session exists.
+
+    A bound lives for the lifetime of its spawned process and ends as soon as either the process
+    exits or its own post-launch transcript appears.
+    """
     now = time.time() if now is None else now
     rows_by_tty = {}
     for r in ps_rows or ():
@@ -2785,41 +2789,58 @@ def _apply_spawned_session_guards(agents, ps_rows=None, now=None):
     with SPAWNED_AGENTS_LOCK:
         active_bounds = []
         for b in SPAWNED_BOUNDS:
-            if now - b.get("spawned_at", 0) > SPAWNED_BOUND_TTL:
-                continue
+            age = now - b.get("spawned_at", 0)
             tty = b.get("tty")
-            if tty and tty in rows_by_tty:
+            pid = b.get("pid")
+            if tty and tty in rows_by_tty and (pid is None or not _pid_alive(pid)):
                 for r in rows_by_tty[tty]:
                     if r.get("provider") == b.get("provider"):
-                        b["pid"] = r["pid"]
+                        if pid is None or age <= 10.0:
+                            pid = r["pid"]
+                            b["pid"] = pid
                         break
+            if pid is None:
+                if age > 30.0:
+                    continue
+            elif age > 4.0 and not _pid_alive(pid):
+                continue
             active_bounds.append(b)
         SPAWNED_BOUNDS[:] = active_bounds
         bounds_snapshot = list(active_bounds)
     if not bounds_snapshot:
         return agents
 
+    satisfied_ids = set()
     for agent in agents:
         matched = None
         for b in bounds_snapshot:
             if b.get("provider") != agent.get("provider"):
                 continue
-            if agent.get("pid") and b.get("pid") == agent.get("pid"):
-                matched = b
-                break
-            if agent.get("tty") and b.get("tty") == agent.get("tty"):
+            bpid = b.get("pid")
+            if bpid is not None:
+                if agent.get("pid") == bpid:
+                    matched = b
+                    break
+            elif agent.get("tty") and b.get("tty") == agent.get("tty"):
                 matched = b
                 break
         if not matched:
             continue
         cutoff = matched.get("spawned_at", 0) - 2.0
-        if agent.get("session") and _session_predates(agent.get("provider"), agent.get("session"), cutoff):
-            agent["session"] = None
-            agent["title"] = matched.get("title") or agent.get("title")
-            if matched.get("model") and not agent.get("_spawned_model"):
-                agent["_spawned_model"] = matched["model"]
+        if agent.get("session"):
+            if _session_predates(agent.get("provider"), agent.get("session"), cutoff):
+                agent["session"] = None
+                agent["title"] = matched.get("title") or agent.get("title")
+                if matched.get("model") and not agent.get("_spawned_model"):
+                    agent["_spawned_model"] = matched["model"]
+            else:
+                satisfied_ids.add(id(matched))
+                continue
         if not agent.get("session") and (now - matched.get("spawned_at", 0)) < 45.0:
             agent["_starting"] = True
+    if satisfied_ids:
+        with SPAWNED_AGENTS_LOCK:
+            SPAWNED_BOUNDS[:] = [b for b in SPAWNED_BOUNDS if id(b) not in satisfied_ids]
     return agents
 
 
@@ -2907,7 +2928,7 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
 
     Returns (result_dict, error_message, status_code).
     """
-    if provider not in LAUNCHABLE_PROVIDER_MAP:
+    if not isinstance(provider, str) or provider not in LAUNCHABLE_PROVIDER_MAP:
         return None, "unsupported provider", 400
     binary = find_provider_binary(provider)
     if not binary:
@@ -2937,12 +2958,18 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     if not hosts:
         return None, "no supported terminal launcher available (install tmux or Rex)", 422
     host_ids = [h["id"] for h in hosts]
-    chosen_host = host if host in host_ids else host_ids[0]
+    chosen_host = host if isinstance(host, str) and host in host_ids else host_ids[0]
+
+    argv = build_provider_command(provider, binary, model=model, prompt=prompt)
+    # Check UTF-8 encoded command size before consuming a rate-limit slot (tmux caps imsg payloads
+    # in bytes, so a long multibyte prompt would otherwise fail with 500 after taking a slot).
+    encoded_bytes = sum(len(arg.encode("utf-8")) + 1 for arg in argv) + len(resolved_cwd.encode("utf-8"))
+    if chosen_host == "tmux" and encoded_bytes > MAX_TMUX_CMD_BYTES:
+        return None, "prompt is too large in UTF-8 bytes for tmux launch", 413
 
     if not _check_spawn_rate_limit():
         return None, "too many sessions started recently; wait a moment and try again", 429
 
-    argv = build_provider_command(provider, binary, model=model, prompt=prompt)
     prompt_forwarded = bool(prompt and provider in ("claude", "codex", "opencode"))
     title = (prompt[:44] + "…" if prompt and len(prompt) > 45 else prompt) or os.path.basename(resolved_cwd.rstrip(os.sep)) or provider
     session_tag = f"toki-{provider}-{secrets.token_hex(3)}"
@@ -3047,7 +3074,9 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     elif chosen_host == "ghostty":
         sh = _login_shell()
         shell_cmd = shlex.join([sh, "-ilc", 'exec "$@"', "_", *argv])
-        tty_out = osascript_out(
+        # Ghostty 1.3.1's terminal object exposes id/name/working directory, not tty; fall back to
+        # id of t so the script succeeds cleanly after creating the tab instead of erroring 500.
+        term_out = osascript_out(
             f'tell application id "{GHOSTTY_BUNDLE_ID}"\n'
             f'  set cfg to new surface configuration\n'
             f'  set initial working directory of cfg to {applescript_str(resolved_cwd)}\n'
@@ -3059,21 +3088,28 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
             f'    set tb to new tab in front window with configuration cfg\n'
             f'    set t to focused terminal of tb\n'
             f'  end if\n'
-            f'  return tty of t\n'
+            f'  try\n'
+            f'    return tty of t\n'
+            f'  on error\n'
+            f'    return id of t\n'
+            f'  end try\n'
             f'end tell'
         )
-        if tty_out is None:
+        if term_out is None:
             return None, "could not open Ghostty tab", 500
         host_bundle = GHOSTTY_BUNDLE_ID
-        raw_tty = tty_out.strip()
-        if raw_tty and raw_tty not in ("missing value", "??", "?", "-"):
-            spawned_tty = raw_tty.replace("/dev/", "", 1) if raw_tty.startswith("/dev/") else raw_tty
+        raw_out = term_out.strip()
+        if raw_out and safe_tty(raw_out) and (raw_out.startswith("/dev/") or raw_out.startswith("tty")):
+            spawned_tty = raw_out.replace("/dev/", "", 1) if raw_out.startswith("/dev/") else raw_out
             ps_out = shell(["/bin/ps", "-t", spawned_tty, "-o", "pid="], timeout=3)
             pids = [int(p) for p in (ps_out or "").split() if p.isdigit()]
             if pids:
                 spawned_pid = pids[-1]
     elif chosen_host == "iterm":
-        shell_cmd = f"cd {shlex.quote(resolved_cwd)} && exec {shlex.join(argv)}"
+        sh = _login_shell()
+        # iTerm2 splits profile `command` into argv rather than running a shell, so wrap with the
+        # login shell and positional args just like tmux and Ghostty.
+        shell_cmd = shlex.join([sh, "-ilc", 'cd "$1" && shift && exec "$@"', "_", resolved_cwd, *argv])
         ok = osascript(
             f'tell application id "{ITERM_BUNDLE_ID}"\n'
             f'  if (count of windows) = 0 then\n'
@@ -3166,29 +3202,58 @@ def terminal_label(agent):
     return None
 
 
+def close_identity(pid, provider, command):
+    """Opaque digest of the exact process command the user confirmed closing."""
+    raw = f"{pid}\0{provider or ''}\0{(command or '').strip()}".encode("utf-8", "replace")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _is_app_managed_backend(command):
+    """True for shared desktop-app backends (Codex/ChatGPT app-server, Zed external agents)."""
+    lowered = (command or "").lower()
+    return ".app/contents/" in lowered or "/zed/external_agents/" in lowered
+
+
 def agent_can_close(agent):
-    """True for real OS agent processes (writable or read-only); false for processless thread-store rows."""
+    """True for standalone OS agent processes; false for processless threads and app-managed backends."""
     pid = agent.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
     if agent.get("process") is False:
         return False
+    if _is_app_managed_backend(agent.get("command")):
+        return False
     return True
 
 
-def close_session(pid):
-    """Safely terminate an agent process (writable or read-only) and close its pane/block/tab when possible."""
+def close_session(pid, close_token=None):
+    """Safely terminate a standalone agent process and close its pane/block/tab when possible."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None, "invalid session id", 400
+    if close_token is not None and (not isinstance(close_token, str) or not close_token):
+        return None, "invalid close token", 400
     agent = next((a for a in discover_agents() if a.get("pid") == pid), None)
     if not agent:
         return None, "agent gone", 410
     if not agent_can_close(agent):
-        return None, "this editor thread has no standalone process to close", 422
+        return None, "this session is managed by its host app and cannot be closed individually", 422
+
+    # Confirm the live process command still matches the agent (and the exact row the phone saw)
+    # before closing any pane, block, or sending SIGTERM.
+    if close_token is not None:
+        cmd_out = shell(["/bin/ps", "-p", str(pid), "-o", "command="], timeout=3)
+        live_cmd = (cmd_out or "").strip()
+        if not live_cmd or _is_app_managed_backend(live_cmd) or provider_of(live_cmd) != agent.get("provider"):
+            return None, "agent process already changed or exited", 410
+        expected_live = close_identity(pid, agent.get("provider"), live_cmd)
+        expected_agent = close_identity(pid, agent.get("provider"), agent.get("command"))
+        if not (secrets.compare_digest(expected_live, close_token) or secrets.compare_digest(expected_agent, close_token)):
+            return None, "agent process already changed or exited", 410
 
     closed = False
     how = "sigterm"
     tty = agent.get("tty")
+    explicit_tmux = bool(agent.get("tmux"))
 
     # 1. Close tmux pane cleanly when agent runs inside tmux.
     tmux, socket, pane = resolve_tmux_route(tty, tmux_route=agent.get("tmux")) if safe_tty(tty) else (None, None, None)
@@ -3197,8 +3262,9 @@ def close_session(pid):
             closed = True
             how = "tmux"
 
-    # 2. Close Rex block cleanly when agent runs inside Rex.
-    if not closed and (agent.get("host") == REX_BUNDLE_ID or agent.get("rex_block")):
+    # 2. Close Rex block cleanly when agent runs in bare Rex (never when inside an explicit tmux
+    #    route, or a failed tmux kill-pane would close the outer Rex terminal with other panes).
+    if not closed and not explicit_tmux and (agent.get("host") == REX_BUNDLE_ID or agent.get("rex_block")):
         rex, block, server = rex_target_for_agent(
             tty=tty, pid=pid, rex_block=agent.get("rex_block"), rex_server=agent.get("rex_server")
         )
@@ -3208,7 +3274,7 @@ def close_session(pid):
                 how = "rex"
 
     # 3. Close Ghostty terminal cleanly when agent runs in bare Ghostty.
-    if not closed and agent.get("host") == GHOSTTY_BUNDLE_ID and safe_tty(tty):
+    if not closed and not explicit_tmux and agent.get("host") == GHOSTTY_BUNDLE_ID and safe_tty(tty):
         dev = tty if tty.startswith("/dev/") else f"/dev/{tty}"
         ok = osascript(
             f'if application id "{GHOSTTY_BUNDLE_ID}" is running then\n'
@@ -3227,11 +3293,11 @@ def close_session(pid):
             closed = True
             how = "ghostty"
 
-    # 4. Fallback: verify PID still belongs to the same provider before sending SIGTERM.
+    # 4. Fallback: verify PID still belongs to the same standalone provider before sending SIGTERM.
     if not closed:
         cmd_out = shell(["/bin/ps", "-p", str(pid), "-o", "command="], timeout=3)
         current_cmd = (cmd_out or "").strip()
-        if not current_cmd or provider_of(current_cmd) != agent.get("provider"):
+        if not current_cmd or _is_app_managed_backend(current_cmd) or provider_of(current_cmd) != agent.get("provider"):
             return None, "agent process already changed or exited", 410
         try:
             os.kill(pid, signal.SIGTERM)
@@ -3981,6 +4047,7 @@ class Handler(BaseHTTPRequestHandler):
                     "spawn": True,
                     "terminal": terminal_label(a),
                     "close": agent_can_close(a),
+                    "closeToken": close_identity(a["pid"], a["provider"], a.get("command")) if agent_can_close(a) else None,
                     "starting": bool(a.get("_starting")),
                 })
             self._json(result)
@@ -4094,7 +4161,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "bad json"}, 400)
         if not isinstance(body, dict):
             return self._json({"error": "bad json"}, 400)
-        result, err, code = close_session(body.get("pid"))
+        result, err, code = close_session(body.get("pid"), close_token=body.get("closeToken"))
         if err:
             return self._json({"error": err}, code)
         self._json(result, 200)

@@ -290,6 +290,11 @@ assert.equal(press("Tab", true).prevented, true, "Shift-Tab returns to the trigg
 press("ArrowDown");
 run("agents = []; renderAgents()");
 assert.equal(document.activeElement, nodes["#ddbtn"]);
+// Drawer stays openable even with 0 agents and spawnSupported=false so Disconnect stays reachable.
+assert.equal(nodes["#ddbtn"].attrs["aria-expanded"], "true");
+run("setAgentListOpen(false); setAgentListOpen(true)");
+assert.equal(nodes["#ddbtn"].attrs["aria-expanded"], "true");
+run("setAgentListOpen(false)");
 assert.equal(nodes["#ddbtn"].attrs["aria-expanded"], "false");
 
 run(`agents = [{ pid: '1" onfocus="alert(1)', title: "Hostile", provider: "codex", writable: true }]; renderAgents()`);
@@ -353,6 +358,57 @@ assert.match(app, /function openNewSession/);
 assert.match(app, /function updateAutocomplete/);
 assert.match(app, /"\/api\/spawn"/);
 assert.match(app, /"\/api\/files\?pid="/);
+// Review regression contracts: pairing guard, approval sig stability, autocomplete invalidation,
+// spawn in-flight guard, pendingSpawnLaunch safety, closeToken, and drawer Tab traversal.
+assert.match(app, /let pairingInflight = false/);
+assert.match(app, /let approvalSig = null/);
+assert.match(app, /if \(approvalSig === sig\) return/);
+assert.match(app, /acReqId\+\+/);
+assert.match(app, /let spawningSession = false/);
+assert.match(app, /let pendingSpawnLaunch = null/);
+assert.match(app, /send\(\{ text: cmd \}, agent\.pid\)/);
+assert.match(app, /closeToken/);
+assert.match(app, /function syncCwdInput/);
+assert.match(app, /drawer\.querySelectorAll\("button"\)/);
+
+// Verify Tab / Shift-Tab traverses all controls inside #dddrawer (Close, New session, rows,
+// per-row Close, and Disconnect) before leaving back to #ddbtn.
+const drawerClose = node("ddclosebtn");
+const drawerNewBtn = node("drawernewbtn");
+const rowItem = node("row1");
+const rowClose = node("row1close");
+const drawerHome = node("home");
+const drawerButtons = [drawerClose, drawerNewBtn, rowItem, rowClose, drawerHome];
+nodes["#dddrawer"] = {
+  id: "dddrawer",
+  querySelectorAll(sel) { return sel == "button" ? drawerButtons : []; },
+};
+nodes["#drawernew"] = { id: "drawernew", hidden: false };
+run("setAgentListOpen(true)");
+nodes["#ddbtn"].focus();
+assert.equal(press("Tab").prevented, true);
+assert.equal(document.activeElement, drawerClose, "Tab enters drawer at Close button");
+assert.equal(press("Tab").prevented, true);
+assert.equal(document.activeElement, drawerNewBtn, "Tab reaches New session");
+assert.equal(press("Tab").prevented, true);
+assert.equal(document.activeElement, rowItem, "Tab reaches session row");
+assert.equal(press("Tab").prevented, true);
+assert.equal(document.activeElement, rowClose, "Tab reaches per-row Close button");
+assert.equal(press("Tab").prevented, true);
+assert.equal(document.activeElement, drawerHome, "Tab reaches Disconnect device");
+assert.equal(press("Tab").prevented, false, "Tab past Disconnect closes drawer and continues");
+assert.equal(document.activeElement, nodes["#ddbtn"]);
+assert.equal(nodes["#ddbtn"].attrs["aria-expanded"], "false");
+// Shift-Tab backwards from Disconnect returns to rowClose instead of prematurely closing.
+run("setAgentListOpen(true)");
+drawerHome.focus();
+assert.equal(press("Tab", true).prevented, true);
+assert.equal(document.activeElement, rowClose);
+// Shift-Tab from first control closes drawer and returns to #ddbtn.
+drawerClose.focus();
+assert.equal(press("Tab", true).prevented, true);
+assert.equal(document.activeElement, nodes["#ddbtn"]);
+assert.equal(nodes["#ddbtn"].attrs["aria-expanded"], "false");
 assert.match(app, /class="u-w-meta"/);
 assert.match(app, /class="code-copy"|closest\("\.code-copy"\)/);
 assert.match(css, /\.tool-group/);
