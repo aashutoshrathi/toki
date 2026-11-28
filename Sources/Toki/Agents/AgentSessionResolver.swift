@@ -4,7 +4,7 @@ import Foundation
 // stores.
 enum AgentSessionResolver {
     // The human/AI-assigned conversation title, if the provider records one.
-    static func chatTitle(provider: Provider, command: String, cwd: String?, startTime: Date? = nil) -> String? {
+    static func chatTitle(provider: Provider, command: String, cwd: String?, startTime: Date? = nil, pid: Int32? = nil) -> String? {
         switch provider {
         case .claudeCode, .claude, .anthropic:
             return claudeChatTitle(command: command, cwd: cwd, startTime: startTime)
@@ -19,7 +19,7 @@ enum AgentSessionResolver {
         case .fx:
             return newestFxSession(cwd: cwd)?.title
         case .antigravity:
-            return newestAntigravitySession(cwd: cwd)?.title
+            return newestAntigravitySession(cwd: cwd, pid: pid)?.title
         case .zed:
             return zedThread(cwd: cwd).map { $0.title ?? $0.displayAgentName }
         default:
@@ -60,10 +60,12 @@ enum AgentSessionResolver {
     // The transcript file backing this agent, resolved with the process start time so co-located
     // agents map to their own session. Claude is the common co-located case; other providers let
     // Remote Control keep resolving by cwd.
-    static func sessionPath(provider: Provider, command: String, cwd: String?, startTime: Date? = nil) -> String? {
+    static func sessionPath(provider: Provider, command: String, cwd: String?, startTime: Date? = nil, pid: Int32? = nil) -> String? {
         switch provider {
         case .claudeCode, .claude, .anthropic:
             return newestClaudeSession(command: command, cwd: cwd, nearStart: startTime)?.path
+        case .antigravity:
+            return newestAntigravitySession(cwd: cwd, pid: pid)?.transcriptPath
         default:
             return nil
         }
@@ -524,7 +526,7 @@ enum AgentSessionResolver {
     }
 
     // When the agent's session was last written - used to sort most-recent first.
-    static func lastActivity(provider: Provider, command: String, cwd: String?, startTime: Date? = nil) -> Date? {
+    static func lastActivity(provider: Provider, command: String, cwd: String?, startTime: Date? = nil, pid: Int32? = nil) -> Date? {
         switch provider {
         case .claudeCode, .claude, .anthropic:
             return newestClaudeSession(command: command, cwd: cwd, nearStart: startTime)?.modified
@@ -539,7 +541,7 @@ enum AgentSessionResolver {
         case .fx:
             return newestFxSession(cwd: cwd)?.lastActive
         case .antigravity:
-            return newestAntigravitySession(cwd: cwd)?.lastActive
+            return newestAntigravitySession(cwd: cwd, pid: pid)?.lastActive
         case .zed:
             return zedThread(cwd: cwd)?.updated
         default:
@@ -675,33 +677,72 @@ enum AgentSessionResolver {
         return best.map { ($0.title, $0.lastActive) }
     }
 
-    private static func newestAntigravitySession(cwd: String?) -> (title: String?, lastActive: Date?)? {
-        guard let cwd else { return nil }
+    static func parseAntigravityConversationID(fromLsofOutput output: String) -> String? {
+        let pattern = #"/\.gemini/antigravity-cli/(?:(conversations)|(brain))/([0-9a-fA-F]{8}-[0-9a-fA-F-]{27,36})(?:\.db|/|$)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        var brainMatch: String?
+        for rawLine in output.split(separator: "\n") where rawLine.hasPrefix("n") {
+            let path = String(rawLine.dropFirst())
+            let range = NSRange(path.startIndex..<path.endIndex, in: path)
+            guard let match = regex.firstMatch(in: path, range: range),
+                  let cidRange = Range(match.range(at: 3), in: path) else { continue }
+            let cid = String(path[cidRange])
+            if match.range(at: 1).location != NSNotFound {
+                return cid
+            }
+            if brainMatch == nil {
+                brainMatch = cid
+            }
+        }
+        return brainMatch
+    }
+
+    private static func antigravityConversationID(forPID pid: Int32) -> String? {
+        guard pid > 0,
+              let output = Shell.output("/usr/sbin/lsof", ["-nP", "-Fn", "-p", String(pid)]) else {
+            return nil
+        }
+        return parseAntigravityConversationID(fromLsofOutput: output)
+    }
+
+    private static func newestAntigravitySession(cwd: String?, pid: Int32? = nil) -> (title: String?, lastActive: Date?, transcriptPath: String?)? {
         let base = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.gemini/antigravity-cli"
-        guard let contents = try? String(contentsOfFile: "\(base)/history.jsonl", encoding: .utf8) else { return nil }
+        let pidConversation = pid.flatMap(antigravityConversationID(forPID:))
 
         var latestTimestamp: [String: Double] = [:]
         var renameTitle: [String: String] = [:]
-        for line in contents.split(separator: "\n") {
-            guard let data = line.data(using: .utf8),
-                  let entry = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  entry["workspace"] as? String == cwd,
-                  let conversation = entry["conversationId"] as? String else { continue }
-            let timestamp = (entry["timestamp"] as? Double) ?? 0
-            if timestamp > (latestTimestamp[conversation] ?? 0) { latestTimestamp[conversation] = timestamp }
-            if entry["type"] as? String == "slash_command",
-               let display = entry["display"] as? String, display.hasPrefix("/rename ") {
-                let name = display.dropFirst("/rename ".count).trimmingCharacters(in: .whitespaces)
-                if !name.isEmpty { renameTitle[conversation] = name }
+        if let contents = try? String(contentsOfFile: "\(base)/history.jsonl", encoding: .utf8) {
+            for line in contents.split(separator: "\n") {
+                guard let data = line.data(using: .utf8),
+                      let entry = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let conversation = entry["conversationId"] as? String else { continue }
+                let matchesWorkspace = cwd != nil && entry["workspace"] as? String == cwd
+                if matchesWorkspace || conversation == pidConversation {
+                    let timestamp = (entry["timestamp"] as? Double) ?? 0
+                    if timestamp > (latestTimestamp[conversation] ?? 0) { latestTimestamp[conversation] = timestamp }
+                    if entry["type"] as? String == "slash_command",
+                       let display = entry["display"] as? String, display.hasPrefix("/rename ") {
+                        let name = display.dropFirst("/rename ".count).trimmingCharacters(in: .whitespaces)
+                        if !name.isEmpty { renameTitle[conversation] = name }
+                    }
+                }
             }
         }
-        guard let conversation = latestTimestamp.max(by: { $0.value < $1.value })?.key else { return nil }
+
+        guard let conversation = pidConversation ?? latestTimestamp.max(by: { $0.value < $1.value })?.key else {
+            return nil
+        }
 
         let title = renameTitle[conversation] ?? antigravitySummaryTitle(conversation: conversation)
         let dbModified = (try? FileManager.default.attributesOfItem(
             atPath: "\(base)/conversations/\(conversation).db")[.modificationDate]) as? Date
         let historyActivity = latestTimestamp[conversation].flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0 / 1000) : nil }
-        return (title, dbModified ?? historyActivity)
+        let transcriptCandidates = [
+            "\(base)/brain/\(conversation)/.system_generated/logs/transcript_full.jsonl",
+            "\(base)/brain/\(conversation)/.system_generated/logs/transcript.jsonl"
+        ]
+        let transcriptPath = transcriptCandidates.first { FileManager.default.fileExists(atPath: $0) }
+        return (title, dbModified ?? historyActivity, transcriptPath)
     }
 
     private static func antigravitySummaryTitle(conversation: String) -> String? {

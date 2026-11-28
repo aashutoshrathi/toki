@@ -907,4 +907,11 @@ final class RemoteControlServerTests: XCTestCase {
         XCTAssertNil(payload[0]["rexBlock"])
         XCTAssertNil(payload[0]["rexServer"])
     }
+
+    func testParseRefreshAgentsLineMatchesOnlyExactSignal() {
+        XCTAssertTrue(RemoteControlServer.parseRefreshAgentsLine("refresh_agents=1"))
+        XCTAssertTrue(RemoteControlServer.parseRefreshAgentsLine("refresh_agents=1\n"))
+        XCTAssertFalse(RemoteControlServer.parseRefreshAgentsLine("refresh_agents=0"))
+        XCTAssertFalse(RemoteControlServer.parseRefreshAgentsLine("open=1"))
+    }
 }

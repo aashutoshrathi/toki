@@ -14,7 +14,9 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
+import signal
 import socketserver
 import sqlite3
 import subprocess
@@ -31,8 +33,23 @@ SUBMIT_DELAY = 0.15
 # Picker navigation needs time to repaint between synthetic keystrokes.
 SEQ_KEY_DELAY = 0.12
 MAX_SEQ_KEYS = 200
-NAMED_KEYS = ("enter", "esc", "up", "down", "tab")
+NAMED_KEYS = ("enter", "esc", "up", "down", "tab", "ctrl_c", "shift_tab")
 AUTO_ACCEPTED_EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+SPAWNED_AGENTS = []
+SPAWNED_BOUNDS = []
+SPAWNED_AGENTS_LOCK = threading.Lock()
+SPAWNED_AGENT_TTL = 60.0
+SPAWNED_BOUND_TTL = 300.0
+CLOSED_PIDS = {}
+CLOSED_PIDS_LOCK = threading.Lock()
+CLOSED_PID_TTL = 15.0
+SPAWN_TIMESTAMPS = []
+SPAWN_RATE_LOCK = threading.Lock()
+SPAWN_RATE_LIMIT = 5
+SPAWN_RATE_WINDOW = 60.0
+SAFE_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,127}$")
+MAX_DIFF_CHARS = 2000
+MAX_DIFF_LINES = 40
 CANONICAL_AGENTS = None
 CANONICAL_AGENTS_AT = 0.0
 CANONICAL_AGENTS_LOCK = threading.Lock()
@@ -303,7 +320,7 @@ def discover_agents():
         fresh = time.time() - CANONICAL_AGENTS_AT <= CANONICAL_MAX_AGE
         canonical = list(CANONICAL_AGENTS) if CANONICAL_AGENTS is not None and fresh else None
     if canonical is not None:
-        return agents_from_snapshot(rows, canonical)
+        return merge_spawned_agents(agents_from_snapshot(rows, canonical), rows)
 
     pids = {r["pid"] for r in rows}
     roots = [r for r in rows if r["ppid"] not in pids]
@@ -320,10 +337,10 @@ def discover_agents():
         elif r["provider"] == "fx":
             r["session"] = newest_fx_session(r["cwd"])
         elif r["provider"] == "antigravity":
-            r["session"] = newest_agy_session(r["cwd"])
+            r["session"] = newest_agy_session(r["cwd"], pid=r["pid"])
         else:
             r["session"] = None
-    return dedupe_agents(roots)
+    return merge_spawned_agents(dedupe_agents(roots), rows)
 
 
 def sanitised_t3(raw):
@@ -374,6 +391,8 @@ def agents_from_snapshot(processes, snapshot):
         agent["cwd"] = item.get("cwd")
         agent["tty"] = item.get("tty")
         agent["host"] = item.get("host")
+        agent["host_name"] = item.get("hostName")
+        agent["process"] = item.get("process", True)
         agent["title"] = item.get("title")
         agent["t3"] = sanitised_t3(item.get("t3"))
         tmux = sanitised_tmux(item.get("tmux"))
@@ -398,7 +417,7 @@ def agents_from_snapshot(processes, snapshot):
         elif agent["provider"] == "fx":
             agent["session"] = newest_fx_session(agent["cwd"])
         elif agent["provider"] == "antigravity":
-            agent["session"] = newest_agy_session(agent["cwd"])
+            agent["session"] = newest_agy_session(agent["cwd"], pid=agent["pid"])
         else:
             agent["session"] = None
         result.append(agent)
@@ -642,25 +661,40 @@ def parse_claude_transcript(path, offset=0):
                                 "ts": j.get("timestamp"),
                                 "failed": bool(block.get("is_error")),
                             })
+                ts = j.get("timestamp")
                 for t in texts:
                     cleaned = clean_user_text(t)
                     if cleaned:
-                        entries.append({"role": "user", "text": cleaned})
+                        item = {"role": "user", "text": cleaned}
+                        if isinstance(ts, str) and ts:
+                            item["ts"] = ts
+                        entries.append(item)
             elif entry_type == "assistant" and isinstance(content, list):
+                ts = j.get("timestamp")
                 for block in content:
                     btype = block.get("type")
                     if btype == "text" and block.get("text", "").strip():
-                        entries.append({"role": "assistant", "text": block["text"]})
+                        item = {"role": "assistant", "text": block["text"]}
+                        if isinstance(ts, str) and ts:
+                            item["ts"] = ts
+                        entries.append(item)
                     elif btype == "tool_use":
                         name = block.get("name", "?")
                         inp = block.get("input") or {}
-                        entries.append({
+                        tool_entry = {
                             "role": "tool", "tool": name, "id": block.get("id"),
                             "text": claude_tool_summary(name, inp),
                             "detail": claude_tool_detail(name, inp),
-                            "ts": j.get("timestamp"),
+                            "ts": ts,
                             "questions": extract_questions(name, inp),
-                        })
+                        }
+                        diff = claude_tool_diff(name, inp)
+                        if diff:
+                            tool_entry["diff"] = diff
+                        params = _format_tool_params(inp, skip=("old_string", "new_string", "content"))
+                        if params:
+                            tool_entry["params"] = params
+                        entries.append(tool_entry)
         if "permissionMode" in j:
             entries.append({"role": "meta", "mode": j["permissionMode"]})
     return entries, offset + consumed
@@ -686,6 +720,43 @@ _TOOL_DETAIL_KEYS = {
     "WebSearch": ("query",),
     "Task": ("subagent_type",),
 }
+
+
+def _clip_diff_text(text):
+    if not isinstance(text, str) or not text:
+        return ""
+    lines = text.splitlines()
+    clipped = "\n".join(lines[:MAX_DIFF_LINES])
+    if len(clipped) > MAX_DIFF_CHARS:
+        clipped = clipped[:MAX_DIFF_CHARS]
+    if len(lines) > MAX_DIFF_LINES or len(text) > len(clipped):
+        clipped += "\n…"
+    return clipped
+
+
+def claude_tool_diff(name, inp):
+    if not isinstance(inp, dict):
+        return None
+    if name == "Edit":
+        path = inp.get("file_path")
+        old = inp.get("old_string")
+        new = inp.get("new_string")
+        if isinstance(path, str) and (isinstance(old, str) or isinstance(new, str)):
+            return {
+                "path": display_path(path),
+                "old": _clip_diff_text(old or ""),
+                "new": _clip_diff_text(new or ""),
+            }
+    elif name == "Write":
+        path = inp.get("file_path")
+        content = inp.get("content")
+        if isinstance(path, str) and isinstance(content, str):
+            return {
+                "path": display_path(path),
+                "old": "",
+                "new": _clip_diff_text(content),
+            }
+    return None
 
 
 def claude_tool_detail(name, inp):
@@ -776,7 +847,13 @@ def claude_attention(path):
         return None
     if mode == "acceptEdits" and name in AUTO_ACCEPTED_EDITS:
         return None
-    return {"kind": "permission", "prompt": f"Allow {name}?", "options": []}
+    att = {"kind": "permission", "prompt": f"Allow {name}?", "options": []}
+    summary = last.get("text") or last.get("detail")
+    if summary:
+        att["detail"] = summary
+    if last.get("diff"):
+        att["diff"] = last["diff"]
+    return att
 
 
 def quiet_enough(path):
@@ -922,6 +999,7 @@ def parse_codex_transcript(path, offset=0):
             ptype = payload.get("type")
             if ptype == "message":
                 role = payload.get("role")
+                ts = j.get("timestamp")
                 for block in payload.get("content") or []:
                     text = (block.get("text") or "").strip() if isinstance(block, dict) else ""
                     if not text:
@@ -929,9 +1007,15 @@ def parse_codex_transcript(path, offset=0):
                     if role == "user":
                         cleaned = clean_user_text(text)
                         if cleaned:
-                            entries.append({"role": "user", "text": cleaned})
+                            item = {"role": "user", "text": cleaned}
+                            if isinstance(ts, str) and ts:
+                                item["ts"] = ts
+                            entries.append(item)
                     elif role == "assistant":
-                        entries.append({"role": "assistant", "text": text})
+                        item = {"role": "assistant", "text": text}
+                        if isinstance(ts, str) and ts:
+                            item["ts"] = ts
+                        entries.append(item)
             elif ptype in ("function_call", "local_shell_call", "custom_tool_call"):
                 name, summary = codex_call_summary(payload)
                 questions = sarvam_questions(payload) if name == "request_user_input" else None
@@ -967,10 +1051,59 @@ def newest_fx_session(cwd):
     return path if os.path.exists(path) else None
 
 
-def newest_agy_session(cwd):
+AGY_CID_RE = re.compile(
+    r"/\.gemini/antigravity-cli/(?:(conversations)|(brain))/([0-9a-fA-F]{8}-[0-9a-fA-F-]{27,36})(?:\.db|/|$)"
+)
+
+
+def parse_agy_conversation_id(lsof_output):
+    """Extract an Antigravity process's active conversation UUID from `lsof -nP -Fn` output.
+
+    Prefers an open `conversations/<uuid>.db` handle over `brain/<uuid>` directory handles.
+    """
+    if not lsof_output:
+        return None
+    brain_cid = None
+    for line in lsof_output.splitlines():
+        if not line.startswith("n"):
+            continue
+        m = AGY_CID_RE.search(line[1:])
+        if not m:
+            continue
+        if m.group(1):
+            return m.group(3)
+        if brain_cid is None:
+            brain_cid = m.group(3)
+    return brain_cid
+
+
+def agy_conversation_id_for_pid(pid):
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    out = shell(["/usr/sbin/lsof", "-nP", "-Fn", "-p", str(pid)], timeout=3)
+    return parse_agy_conversation_id(out)
+
+
+def _agy_transcript_for_cid(base, cid):
+    if not cid:
+        return None
+    for name in ("transcript_full.jsonl", "transcript.jsonl"):
+        path = os.path.join(base, "brain", cid, ".system_generated", "logs", name)
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def newest_agy_session(cwd, pid=None):
+    base = os.path.expanduser("~/.gemini/antigravity-cli")
+    if pid is not None:
+        cid = agy_conversation_id_for_pid(pid)
+        if cid:
+            path = _agy_transcript_for_cid(base, cid)
+            if path:
+                return path
     if not cwd:
         return None
-    base = os.path.expanduser("~/.gemini/antigravity-cli")
     latest = {}
     try:
         for line in open(os.path.join(base, "history.jsonl")):
@@ -991,11 +1124,7 @@ def newest_agy_session(cwd):
     if not latest:
         return None
     cid = max(latest, key=latest.get)
-    for name in ("transcript_full.jsonl", "transcript.jsonl"):
-        path = os.path.join(base, "brain", cid, ".system_generated", "logs", name)
-        if os.path.exists(path):
-            return path
-    return None
+    return _agy_transcript_for_cid(base, cid)
 
 
 def jsonl_lines(path, offset):
@@ -1046,6 +1175,80 @@ def parse_fx_transcript(path, offset=0):
 USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 
 
+def _format_tool_params(inp, skip=()):
+    if not isinstance(inp, dict):
+        return []
+    rows = []
+    skip_set = set(skip)
+    for k, v in inp.items():
+        if k in skip_set or v in (None, "", [], {}):
+            continue
+        if isinstance(v, (dict, list)):
+            continue
+        val = str(v)
+        if len(val) > 600:
+            val = val[:600] + "…"
+        rows.append([str(k), val])
+        if len(rows) >= 8:
+            break
+    return rows
+
+
+def agy_tool_summary(name, args):
+    if not isinstance(args, dict):
+        return ""
+    for key in ("toolSummary", "toolAction", "Path", "CommandLine", "query", "Prompt", "Description", "file_path", "command", "pattern", "url"):
+        v = args.get(key)
+        if isinstance(v, str) and v.strip():
+            first = v.strip().splitlines()[0]
+            if key in ("Path", "file_path") and first.startswith("/"):
+                first = display_path(first)
+            return first[:160]
+    return ""
+
+
+def agy_tool_detail(name, args):
+    if not isinstance(args, dict):
+        return ""
+    if name == "run_command" and isinstance(args.get("CommandLine"), str):
+        return args["CommandLine"].strip()[:600]
+    if name in ("read_file", "edit_file", "write_file") and isinstance(args.get("Path"), str):
+        p = display_path(args["Path"])
+        start, end = args.get("StartLine"), args.get("EndLine")
+        if isinstance(start, int) and isinstance(end, int):
+            return f"{p} (L{start}–{end})"
+        if isinstance(start, int):
+            return f"{p} (from L{start})"
+        return p
+    if name == "search_web" and isinstance(args.get("query"), str):
+        return args["query"].strip()[:300]
+    return ""
+
+
+def agy_tool_diff(name, args):
+    if not isinstance(args, dict):
+        return None
+    if name == "edit_file":
+        path = args.get("Path")
+        old, new = args.get("Target"), args.get("Replacement")
+        if isinstance(path, str) and (isinstance(old, str) or isinstance(new, str)):
+            return {
+                "path": display_path(path),
+                "old": _clip_diff_text(old or ""),
+                "new": _clip_diff_text(new or ""),
+            }
+    elif name == "write_file":
+        path = args.get("Path")
+        content = args.get("Content")
+        if isinstance(path, str) and isinstance(content, str):
+            return {
+                "path": display_path(path),
+                "old": "",
+                "new": _clip_diff_text(content),
+            }
+    return None
+
+
 def parse_agy_transcript(path, offset=0):
     records, new_offset = jsonl_lines(path, offset)
     if records is None:
@@ -1053,24 +1256,49 @@ def parse_agy_transcript(path, offset=0):
     entries = []
     for j in records:
         jtype = j.get("type")
+        ts = j.get("created_at") if isinstance(j.get("created_at"), str) else None
         if jtype == "USER_INPUT":
             content = j.get("content")
             if isinstance(content, str):
                 m = USER_REQUEST_RE.search(content)
                 cleaned = clean_user_text((m.group(1) if m else content).strip())
                 if cleaned:
-                    entries.append({"role": "user", "text": cleaned})
+                    item = {"role": "user", "text": cleaned}
+                    if ts:
+                        item["ts"] = ts
+                    entries.append(item)
         elif jtype == "PLANNER_RESPONSE":
             content = j.get("content")
             if isinstance(content, str) and content.strip():
-                entries.append({"role": "assistant", "text": content.strip()})
+                item = {"role": "assistant", "text": content.strip()}
+                if ts:
+                    item["ts"] = ts
+                entries.append(item)
         for call in (j.get("tool_calls") or []):
             if isinstance(call, dict):
+                name = call.get("name") or "tool"
                 args = call.get("args") or {}
-                summary = args.get("toolAction") if isinstance(args, dict) else ""
-                entries.append({"role": "tool", "tool": call.get("name") or "tool",
-                                "id": call.get("id") or call.get("tool_call_id"),
-                                "text": summary or "", "questions": None})
+                summary = agy_tool_summary(name, args)
+                detail = agy_tool_detail(name, args)
+                diff = agy_tool_diff(name, args)
+                params = _format_tool_params(
+                    args,
+                    skip=("WaitMsBeforeAsync", "NotificationTimeoutSeconds", "Target", "Replacement", "Content", "ArtifactMetadata"),
+                )
+                tool_entry = {
+                    "role": "tool", "tool": name,
+                    "id": call.get("id") or call.get("tool_call_id"),
+                    "text": summary,
+                    "detail": detail,
+                    "questions": None,
+                }
+                if ts:
+                    tool_entry["ts"] = ts
+                if params:
+                    tool_entry["params"] = params
+                if diff:
+                    tool_entry["diff"] = diff
+                entries.append(tool_entry)
     return entries, new_offset
 
 
@@ -1575,17 +1803,31 @@ def chat_title(provider, path, cwd):
 
 
 SYS_EVENTS_KEYCODES = {"enter": 36, "esc": 53, "up": 126, "down": 125, "tab": 48}
-TMUX_KEYS = {"enter": "Enter", "esc": "Escape", "up": "Up", "down": "Down", "tab": "Tab"}
+SYS_EVENTS_MODIFIED_KEYS = {
+    "ctrl_c": "key code 8 using control down",
+    "shift_tab": "key code 48 using shift down",
+}
+TMUX_KEYS = {
+    "enter": "Enter", "esc": "Escape", "up": "Up", "down": "Down", "tab": "Tab",
+    "ctrl_c": "C-c", "shift_tab": "BTab",
+}
 ITERM_KEYS = {
     "enter": '(character id 13)', "esc": '(character id 27)',
     "up": '((character id 27) & "[A")', "down": '((character id 27) & "[B")',
     "tab": '(character id 9)',
+    "ctrl_c": '(character id 3)',
+    "shift_tab": '((character id 27) & "[Z")',
 }
 GHOSTTY_KEYS = {
     "enter": "enter", "esc": "escape", "up": "arrowUp", "down": "arrowDown", "tab": "tab",
 }
+GHOSTTY_RAW_KEYS = {
+    "ctrl_c": "(character id 3)",
+    "shift_tab": '((character id 27) & "[Z")',
+}
 REX_KEYS = {
     "enter": "enter", "esc": "escape", "up": "up", "down": "down", "tab": "tab",
+    "ctrl_c": "ctrl+c", "shift_tab": "shift+tab",
 }
 ITERM_BUNDLE_ID = "com.googlecode.iterm2"
 GHOSTTY_BUNDLE_ID = "com.mitchellh.ghostty"
@@ -1892,7 +2134,10 @@ def ghostty_write(tty, text=None, key=None):
     """Send text or one named key to the exact Ghostty surface for `tty`."""
     dev = tty if tty.startswith("/dev/") else f"/dev/{tty}"
     if key:
-        operation = f'send key "{GHOSTTY_KEYS[key]}" to t'
+        if key in GHOSTTY_RAW_KEYS:
+            operation = f"input text {GHOSTTY_RAW_KEYS[key]} to t"
+        else:
+            operation = f'send key "{GHOSTTY_KEYS[key]}" to t'
     else:
         operation = f"input text {applescript_str(text)} to t"
     return osascript(f'''
@@ -2130,6 +2375,8 @@ def send_terminal_input(tty, text, key, raw):
         return None
     time.sleep(0.3)
     if key:
+        if key in SYS_EVENTS_MODIFIED_KEYS:
+            return osascript(f'tell application "System Events" to {SYS_EVENTS_MODIFIED_KEYS[key]}')
         return osascript(f'tell application "System Events" to key code {SYS_EVENTS_KEYCODES[key]}')
     ok = osascript(f'tell application "System Events" to keystroke {applescript_str(text)}')
     if raw:
@@ -2177,6 +2424,889 @@ def send_input(tty, text=None, key=None, raw=False, route=None, host=None, pid=N
         if result is not None:
             return result, name
     return False, NO_TERMINAL_ROUTE
+
+
+LAUNCHABLE_PROVIDERS = (
+    {"id": "claude", "label": "Claude Code", "binaries": ("claude",), "supportsModel": True,
+     "directModelSwitch": True, "defaultModels": ("sonnet", "opus", "haiku")},
+    {"id": "codex", "label": "Codex", "binaries": ("codex",), "supportsModel": True,
+     "directModelSwitch": False, "defaultModels": ("gpt-5.4", "o3", "codex-mini")},
+    {"id": "opencode", "label": "OpenCode", "binaries": ("opencode",), "supportsModel": False,
+     "directModelSwitch": False, "defaultModels": ()},
+    {"id": "antigravity", "label": "Antigravity", "binaries": ("agy",), "supportsModel": False,
+     "directModelSwitch": False, "defaultModels": ()},
+    {"id": "sarvam", "label": "Sarvam Code", "binaries": ("sarvam-code",), "supportsModel": False,
+     "directModelSwitch": False, "defaultModels": ()},
+    {"id": "fx", "label": "fx", "binaries": ("fx",), "supportsModel": False,
+     "directModelSwitch": False, "defaultModels": ()},
+)
+LAUNCHABLE_PROVIDER_MAP = {p["id"]: p for p in LAUNCHABLE_PROVIDERS}
+
+EXTRA_BIN_DIRS = (
+    os.path.join(HOME, ".local", "bin"),
+    os.path.join(HOME, ".opencode", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    os.path.join(HOME, ".bun", "bin"),
+    os.path.join(HOME, ".npm-global", "bin"),
+    os.path.join(HOME, ".cargo", "bin"),
+)
+
+
+def find_provider_binary(provider):
+    """Locate an allowlisted provider CLI executable on disk without invoking a shell."""
+    spec = LAUNCHABLE_PROVIDER_MAP.get(provider)
+    if not spec:
+        return None
+    for name in spec["binaries"]:
+        found = shutil.which(name)
+        if found and os.access(found, os.X_OK):
+            return found
+        for directory in EXTRA_BIN_DIRS:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def git_branch_of(cwd):
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    out = shell(["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=2) if False else None
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            stderr=subprocess.DEVNULL, cwd=cwd, text=True, timeout=2,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def discover_provider_models(active_agents=None):
+    """Collect recently used models per provider on this Mac plus sensible defaults."""
+    seen = {p["id"]: [] for p in LAUNCHABLE_PROVIDERS}
+
+    def add(provider, model):
+        if provider not in seen or not isinstance(model, str):
+            return
+        m = model.strip()
+        if not m or m == "<synthetic>" or len(m) > 128 or m in seen[provider]:
+            return
+        if len(seen[provider]) < 10:
+            seen[provider].append(m)
+
+    for a in active_agents or ():
+        add(a.get("provider"), model_of(a))
+
+    # Recent Codex session models
+    for path in codex_recent_files(limit=12):
+        add("codex", jsonl_model(path, _codex_model))
+
+    # Recent OpenCode session models
+    for (raw,) in opencode_query("SELECT DISTINCT model FROM session WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 8"):
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+            val = obj.get("id") or obj.get("model") if isinstance(obj, dict) else raw
+        except (ValueError, TypeError):
+            val = raw
+        add("opencode", val)
+
+    # Recent Claude session models
+    claude_projects = os.path.join(HOME, ".claude", "projects")
+    if os.path.isdir(claude_projects):
+        try:
+            candidates = []
+            for d in os.listdir(claude_projects):
+                full = os.path.join(claude_projects, d)
+                if not os.path.isdir(full):
+                    continue
+                try:
+                    for f in os.listdir(full):
+                        if f.endswith(".jsonl"):
+                            fp = os.path.join(full, f)
+                            candidates.append((os.path.getmtime(fp), fp))
+                except OSError:
+                    continue
+            candidates.sort(reverse=True)
+            for _, fp in candidates[:8]:
+                add("claude", jsonl_model(fp, _claude_model))
+        except OSError:
+            pass
+
+    for p in LAUNCHABLE_PROVIDERS:
+        for default_model in p["defaultModels"]:
+            add(p["id"], default_model)
+    return seen
+
+
+def discover_launchable_providers(active_agents=None):
+    models_by_provider = discover_provider_models(active_agents)
+    out = []
+    for spec in LAUNCHABLE_PROVIDERS:
+        binary = find_provider_binary(spec["id"])
+        if not binary:
+            continue
+        out.append({
+            "id": spec["id"],
+            "label": spec["label"],
+            "supportsModel": spec["supportsModel"],
+            "directModelSwitch": spec["directModelSwitch"],
+            "models": models_by_provider.get(spec["id"], []),
+        })
+    return out
+
+
+def discover_launch_hosts():
+    """Return available terminal launch backends ordered by reliability and zero focus-stealing."""
+    hosts = []
+    if tmux_binary():
+        hosts.append({"id": "tmux", "label": "tmux (background)", "background": True})
+    if rex_binary():
+        hosts.append({"id": "rex", "label": "Rex", "background": True})
+    if sys.platform == "darwin":
+        if os.path.isdir("/Applications/Ghostty.app"):
+            hosts.append({"id": "ghostty", "label": "Ghostty", "background": False})
+        if os.path.isdir("/Applications/iTerm.app"):
+            hosts.append({"id": "iterm", "label": "iTerm2", "background": False})
+        if os.path.isdir("/System/Applications/Utilities/Terminal.app"):
+            hosts.append({"id": "terminal", "label": "Terminal", "background": False})
+    return hosts
+
+
+def _claude_session_cwd(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for _ in range(15):
+                line = f.readline()
+                if not line:
+                    break
+                try:
+                    j = json.loads(line)
+                except ValueError:
+                    continue
+                cwd = j.get("cwd")
+                if isinstance(cwd, str) and cwd.startswith("/"):
+                    return cwd
+    except OSError:
+        return None
+    return None
+
+
+def discover_recent_projects(active_agents=None, limit=12):
+    """Collect deduplicated existing project directories ordered by recency."""
+    ordered = []
+    seen = set()
+
+    def add(raw_path):
+        if not isinstance(raw_path, str) or not raw_path:
+            return
+        try:
+            real = os.path.realpath(os.path.expanduser(raw_path))
+        except OSError:
+            return
+        if real in seen or not os.path.isdir(real):
+            return
+        seen.add(real)
+        ordered.append(real)
+
+    for a in active_agents or ():
+        add(a.get("cwd"))
+
+    for path in codex_recent_files(limit=24):
+        add(codex_session_cwd(path))
+        if len(ordered) >= limit:
+            break
+
+    if len(ordered) < limit:
+        claude_projects = os.path.join(HOME, ".claude", "projects")
+        if os.path.isdir(claude_projects):
+            try:
+                subdirs = []
+                for name in os.listdir(claude_projects):
+                    full = os.path.join(claude_projects, name)
+                    if os.path.isdir(full):
+                        try:
+                            subdirs.append((os.path.getmtime(full), full))
+                        except OSError:
+                            continue
+                subdirs.sort(reverse=True)
+                for _, full in subdirs[:20]:
+                    try:
+                        files = [os.path.join(full, f) for f in os.listdir(full) if f.endswith(".jsonl")]
+                        if not files:
+                            continue
+                        newest = max(files, key=os.path.getmtime)
+                        add(_claude_session_cwd(newest))
+                    except OSError:
+                        continue
+                    if len(ordered) >= limit:
+                        break
+            except OSError:
+                pass
+
+    if len(ordered) < limit:
+        for (directory,) in opencode_query(
+            "SELECT DISTINCT directory FROM session WHERE directory IS NOT NULL ORDER BY time_updated DESC LIMIT 12"
+        ):
+            add(directory)
+            if len(ordered) >= limit:
+                break
+
+    if not ordered and os.path.isdir(HOME):
+        add(HOME)
+
+    projects = []
+    for p in ordered[:limit]:
+        projects.append({
+            "path": p,
+            "display": display_path(p),
+            "name": os.path.basename(p.rstrip(os.sep)) or p,
+            "branch": git_branch_of(p),
+        })
+    return projects
+
+
+def list_subdirectories(raw_path, limit=60):
+    """Safely browse existing subdirectories on disk for the mobile folder picker."""
+    if not isinstance(raw_path, str) or any(ord(c) < 32 for c in raw_path):
+        return None
+    target = raw_path.strip() or HOME
+    try:
+        resolved = os.path.realpath(os.path.expanduser(target))
+    except OSError:
+        return None
+    if not os.path.isdir(resolved):
+        return None
+    dirs = []
+    try:
+        for entry in sorted(os.scandir(resolved), key=lambda e: e.name.lower()):
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir():
+                    dirs.append({"name": entry.name, "path": entry.path})
+            except OSError:
+                continue
+            if len(dirs) >= limit:
+                break
+    except OSError:
+        return None
+    parent = os.path.dirname(resolved)
+    return {
+        "current": resolved,
+        "display": display_path(resolved),
+        "parent": parent if parent != resolved else None,
+        "dirs": dirs,
+    }
+
+
+def _login_shell():
+    candidate = os.environ.get("SHELL", "/bin/zsh")
+    if candidate in ("/bin/zsh", "/bin/bash", "/usr/bin/zsh", "/usr/bin/bash", "/opt/homebrew/bin/zsh", "/opt/homebrew/bin/bash") and os.path.isfile(candidate):
+        return candidate
+    return "/bin/zsh" if os.path.isfile("/bin/zsh") else "/bin/sh"
+
+
+def build_provider_command(provider, binary, model=None, prompt=None):
+    """Build a strictly structured argv list for launching an interactive CLI session."""
+    argv = [binary]
+    if model:
+        if provider == "claude":
+            argv.extend(["--model", model])
+        elif provider == "codex":
+            argv.extend(["-m", model])
+    if prompt:
+        if provider in ("claude", "codex"):
+            argv.extend(["--", prompt])
+        elif provider == "opencode":
+            argv.extend(["--prompt", prompt])
+    return argv
+
+
+def _check_spawn_rate_limit(now=None):
+    now = time.time() if now is None else now
+    with SPAWN_RATE_LOCK:
+        cutoff = now - SPAWN_RATE_WINDOW
+        SPAWN_TIMESTAMPS[:] = [t for t in SPAWN_TIMESTAMPS if t > cutoff]
+        if len(SPAWN_TIMESTAMPS) >= SPAWN_RATE_LIMIT:
+            return False
+        SPAWN_TIMESTAMPS.append(now)
+        return True
+
+
+def _register_spawned_agent(entry):
+    bound = {
+        "pid": entry.get("pid"),
+        "tty": entry.get("tty"),
+        "provider": entry.get("provider"),
+        "cwd": entry.get("cwd"),
+        "title": entry.get("title") or os.path.basename((entry.get("cwd") or "").rstrip(os.sep)) or entry.get("provider"),
+        "model": entry.get("model"),
+        "spawned_at": entry.get("spawned_at", time.time()),
+    }
+    with SPAWNED_AGENTS_LOCK:
+        SPAWNED_AGENTS.append(entry)
+        SPAWNED_BOUNDS.append(bound)
+
+
+def _session_predates(provider, session, cutoff):
+    """True when `session` was created strictly before `cutoff` (epoch seconds).
+
+    Prevents a newly spawned session from temporarily inheriting a pre-existing transcript file
+    from the same workspace before the CLI writes its own session file.
+    """
+    if not session:
+        return False
+    if provider == "opencode":
+        rows = opencode_query("SELECT time_created FROM session WHERE id=?", (session,))
+        if not rows or not rows[0][0]:
+            return False
+        return (rows[0][0] / 1000.0) < cutoff
+    try:
+        st = os.stat(session)
+    except OSError:
+        return False
+    created = getattr(st, "st_birthtime", None)
+    if created is None or created <= 0:
+        created = st.st_mtime
+    return created < cutoff
+
+
+def _apply_spawned_session_guards(agents, ps_rows=None, now=None):
+    """Strip pre-existing transcripts from newly spawned sessions until their own session exists."""
+    now = time.time() if now is None else now
+    rows_by_tty = {}
+    for r in ps_rows or ():
+        if r.get("tty"):
+            rows_by_tty.setdefault(r["tty"], []).append(r)
+    with SPAWNED_AGENTS_LOCK:
+        active_bounds = []
+        for b in SPAWNED_BOUNDS:
+            if now - b.get("spawned_at", 0) > SPAWNED_BOUND_TTL:
+                continue
+            tty = b.get("tty")
+            if tty and tty in rows_by_tty:
+                for r in rows_by_tty[tty]:
+                    if r.get("provider") == b.get("provider"):
+                        b["pid"] = r["pid"]
+                        break
+            active_bounds.append(b)
+        SPAWNED_BOUNDS[:] = active_bounds
+        bounds_snapshot = list(active_bounds)
+    if not bounds_snapshot:
+        return agents
+
+    for agent in agents:
+        matched = None
+        for b in bounds_snapshot:
+            if b.get("provider") != agent.get("provider"):
+                continue
+            if agent.get("pid") and b.get("pid") == agent.get("pid"):
+                matched = b
+                break
+            if agent.get("tty") and b.get("tty") == agent.get("tty"):
+                matched = b
+                break
+        if not matched:
+            continue
+        cutoff = matched.get("spawned_at", 0) - 2.0
+        if agent.get("session") and _session_predates(agent.get("provider"), agent.get("session"), cutoff):
+            agent["session"] = None
+            agent["title"] = matched.get("title") or agent.get("title")
+            if matched.get("model") and not agent.get("_spawned_model"):
+                agent["_spawned_model"] = matched["model"]
+        if not agent.get("session") and (now - matched.get("spawned_at", 0)) < 45.0:
+            agent["_starting"] = True
+    return agents
+
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def merge_spawned_agents(agents, ps_rows=None):
+    """Include recently spawned agents immediately and suppress recently closed PIDs."""
+    now = time.time()
+    with CLOSED_PIDS_LOCK:
+        for pid, ts in list(CLOSED_PIDS.items()):
+            if now - ts > CLOSED_PID_TTL:
+                del CLOSED_PIDS[pid]
+        closed = set(CLOSED_PIDS.keys())
+    if closed:
+        agents = [a for a in agents if a.get("pid") not in closed]
+    present_pids = {a.get("pid") for a in agents}
+    present_ttys = {a.get("tty") for a in agents if a.get("tty")}
+    rows_by_tty = {}
+    for r in ps_rows or ():
+        if r.get("tty"):
+            rows_by_tty.setdefault(r["tty"], []).append(r)
+
+    additions = []
+    with SPAWNED_AGENTS_LOCK:
+        survivors = []
+        for entry in SPAWNED_AGENTS:
+            age = now - entry.get("spawned_at", 0)
+            if age > SPAWNED_AGENT_TTL:
+                continue
+            tty = entry.get("tty")
+            pid = entry.get("pid")
+            # Match a real provider process spawned on the same tty if its PID differs from pane_pid.
+            if tty and tty in rows_by_tty:
+                for r in rows_by_tty[tty]:
+                    if r.get("provider") == entry.get("provider"):
+                        pid = r["pid"]
+                        entry["pid"] = pid
+                        break
+            if pid in present_pids or (tty and tty in present_ttys):
+                continue
+            if age > 4.0 and pid and pid > 0 and not _pid_alive(pid):
+                continue
+            survivors.append(entry)
+            agent = {
+                "pid": pid,
+                "ppid": 0,
+                "provider": entry["provider"],
+                "tty": tty,
+                "cwd": entry["cwd"],
+                "command": entry.get("command", ""),
+                "title": entry.get("title") or os.path.basename(entry["cwd"].rstrip(os.sep)) or entry["provider"],
+                "session": None,
+                "host": entry.get("host"),
+                "tmux": entry.get("tmux"),
+                "rex_block": entry.get("rex_block"),
+                "rex_server": entry.get("rex_server"),
+                "etime": "00:01",
+                "_spawned_model": entry.get("model"),
+            }
+            if agent["provider"] == "claude":
+                agent["session"] = newest_claude_session(agent["command"], agent["cwd"])
+            elif agent["provider"] == "codex":
+                agent["session"] = newest_codex_session(agent["command"], agent["cwd"])
+            elif agent["provider"] == "opencode":
+                agent["session"] = newest_opencode_session(agent["command"], agent["cwd"])
+            additions.append(agent)
+        SPAWNED_AGENTS[:] = survivors
+    return _apply_spawned_session_guards(agents + additions, ps_rows=ps_rows, now=now)
+
+
+def spawn_session(provider, cwd, model=None, prompt=None, host=None):
+    """Launch an allowlisted coding agent session in a validated directory.
+
+    Returns (result_dict, error_message, status_code).
+    """
+    if provider not in LAUNCHABLE_PROVIDER_MAP:
+        return None, "unsupported provider", 400
+    binary = find_provider_binary(provider)
+    if not binary:
+        return None, f"{LAUNCHABLE_PROVIDER_MAP[provider]['label']} is not installed on this Mac", 422
+    if not isinstance(cwd, str) or not cwd.strip() or any(ord(c) < 32 for c in cwd):
+        return None, "invalid directory", 400
+    try:
+        resolved_cwd = os.path.realpath(os.path.expanduser(cwd.strip()))
+    except OSError:
+        return None, "invalid directory", 400
+    if not os.path.isdir(resolved_cwd):
+        return None, "directory does not exist", 400
+    if model is not None:
+        if not isinstance(model, str):
+            return None, "invalid model", 400
+        model = model.strip() or None
+        if model and not SAFE_MODEL_RE.fullmatch(model):
+            return None, "invalid model name", 400
+    if prompt is not None:
+        if not isinstance(prompt, str):
+            return None, "invalid prompt", 400
+        prompt = prompt.strip() or None
+        if prompt and len(prompt) > MAX_SEND_CHARS:
+            return None, "prompt too long", 413
+
+    hosts = discover_launch_hosts()
+    if not hosts:
+        return None, "no supported terminal launcher available (install tmux or Rex)", 422
+    host_ids = [h["id"] for h in hosts]
+    chosen_host = host if host in host_ids else host_ids[0]
+
+    if not _check_spawn_rate_limit():
+        return None, "too many sessions started recently; wait a moment and try again", 429
+
+    argv = build_provider_command(provider, binary, model=model, prompt=prompt)
+    prompt_forwarded = bool(prompt and provider in ("claude", "codex", "opencode"))
+    title = (prompt[:44] + "…" if prompt and len(prompt) > 45 else prompt) or os.path.basename(resolved_cwd.rstrip(os.sep)) or provider
+    session_tag = f"toki-{provider}-{secrets.token_hex(3)}"
+
+    spawned_pid = None
+    spawned_tty = None
+    tmux_meta = None
+    rex_block = None
+    host_bundle = None
+
+    if chosen_host == "tmux":
+        tmux = tmux_binary()
+        if not tmux:
+            return None, "tmux not found", 422
+        sh = _login_shell()
+        cmd = [
+            tmux, "new-session", "-d", "-P",
+            "-F", "#{pane_id}\t#{pane_tty}\t#{pane_pid}\t#{socket_path}",
+            "-s", session_tag, "-c", resolved_cwd,
+            "--", sh, "-ilc", 'exec "$@"', "_", *argv,
+        ]
+        out = shell(cmd, timeout=8)
+        if not out:
+            return None, "could not start tmux session", 500
+        cols = out.strip().splitlines()[0].split("\t")
+        if len(cols) >= 3:
+            pane_id = cols[0].strip()
+            raw_tty = cols[1].strip()
+            spawned_tty = raw_tty.replace("/dev/", "", 1) if raw_tty.startswith("/dev/") else raw_tty
+            try:
+                spawned_pid = int(cols[2].strip())
+            except ValueError:
+                spawned_pid = None
+            sock = cols[3].strip() if len(cols) >= 4 else ""
+            if sock.startswith("/") and re.fullmatch(r"%[0-9]+", pane_id):
+                tmux_meta = {"socket": sock, "pane": pane_id}
+    elif chosen_host == "rex":
+        rex = rex_binary()
+        if not rex:
+            return None, "Rex not found", 422
+        # Prefer `rex run` so the new agent opens as a window in the user's active Rex session
+        # (visible in Rex and directly addressable via `-b <block>`). Fall back to `rex new`
+        # only when no Rex session exists yet.
+        run_cmd = [rex, "run", "-c", resolved_cwd, "--interactive", "--focus=false",
+                   "--label", session_tag, "--json", "--", *argv]
+        out = shell(run_cmd, timeout=10)
+        if not out:
+            new_cmd = [rex, "new", session_tag, "-c", resolved_cwd, "--interactive", "--json", "--", *argv]
+            out = shell(new_cmd, timeout=10)
+        if not out:
+            return None, "could not start Rex session", 500
+        host_bundle = REX_BUNDLE_ID
+        rex_session = None
+        try:
+            parsed = json.loads(out)
+            if isinstance(parsed, dict):
+                rex_session = parsed.get("session_id")
+                blk = None
+                block_ids = parsed.get("block_ids")
+                if isinstance(block_ids, list) and block_ids:
+                    blk = block_ids[0]
+                if not blk:
+                    wins = parsed.get("initial_windows")
+                    if isinstance(wins, list) and wins and isinstance(wins[0], dict):
+                        wblocks = wins[0].get("block_ids")
+                        if isinstance(wblocks, list) and wblocks:
+                            blk = wblocks[0]
+                if not blk:
+                    blk = parsed.get("block_id") or parsed.get("block")
+                if isinstance(blk, str) and safe_rex_block(blk):
+                    rex_block = blk
+        except ValueError:
+            pass
+        if rex_block:
+            base = rex_base_cmd(rex)
+            call_args = ["block", "call"]
+            if isinstance(rex_session, str) and rex_session:
+                call_args.extend(["-s", rex_session])
+            call_args.extend(["-b", rex_block, "process"])
+            for attempt in range(4):
+                proc_out = shell(base + call_args, timeout=5)
+                if proc_out:
+                    try:
+                        proc = json.loads(proc_out)
+                        if isinstance(proc, dict):
+                            for key in ("foreground", "child"):
+                                ent = proc.get(key)
+                                if isinstance(ent, dict) and isinstance(ent.get("pid"), int) and ent["pid"] > 0:
+                                    spawned_pid = ent["pid"]
+                                    break
+                    except ValueError:
+                        pass
+                if spawned_pid:
+                    break
+                if attempt < 3:
+                    time.sleep(0.15)
+            if spawned_pid:
+                tty_out = shell(["/bin/ps", "-p", str(spawned_pid), "-o", "tty="], timeout=3)
+                raw_tty = (tty_out or "").strip()
+                if raw_tty and raw_tty not in ("??", "?", "-"):
+                    spawned_tty = raw_tty.replace("/dev/", "", 1) if raw_tty.startswith("/dev/") else raw_tty
+    elif chosen_host == "ghostty":
+        sh = _login_shell()
+        shell_cmd = shlex.join([sh, "-ilc", 'exec "$@"', "_", *argv])
+        tty_out = osascript_out(
+            f'tell application id "{GHOSTTY_BUNDLE_ID}"\n'
+            f'  set cfg to new surface configuration\n'
+            f'  set initial working directory of cfg to {applescript_str(resolved_cwd)}\n'
+            f'  set command of cfg to {applescript_str(shell_cmd)}\n'
+            f'  if (count of windows) = 0 then\n'
+            f'    set w to new window with configuration cfg\n'
+            f'    set t to focused terminal of selected tab of w\n'
+            f'  else\n'
+            f'    set tb to new tab in front window with configuration cfg\n'
+            f'    set t to focused terminal of tb\n'
+            f'  end if\n'
+            f'  return tty of t\n'
+            f'end tell'
+        )
+        if tty_out is None:
+            return None, "could not open Ghostty tab", 500
+        host_bundle = GHOSTTY_BUNDLE_ID
+        raw_tty = tty_out.strip()
+        if raw_tty and raw_tty not in ("missing value", "??", "?", "-"):
+            spawned_tty = raw_tty.replace("/dev/", "", 1) if raw_tty.startswith("/dev/") else raw_tty
+            ps_out = shell(["/bin/ps", "-t", spawned_tty, "-o", "pid="], timeout=3)
+            pids = [int(p) for p in (ps_out or "").split() if p.isdigit()]
+            if pids:
+                spawned_pid = pids[-1]
+    elif chosen_host == "iterm":
+        shell_cmd = f"cd {shlex.quote(resolved_cwd)} && exec {shlex.join(argv)}"
+        ok = osascript(
+            f'tell application id "{ITERM_BUNDLE_ID}"\n'
+            f'  if (count of windows) = 0 then\n'
+            f'    create window with default profile command {applescript_str(shell_cmd)}\n'
+            f'  else\n'
+            f'    tell current window to create tab with default profile command {applescript_str(shell_cmd)}\n'
+            f'  end if\n'
+            f'end tell'
+        )
+        if not ok:
+            return None, "could not open iTerm2 tab", 500
+        host_bundle = ITERM_BUNDLE_ID
+    elif chosen_host == "terminal":
+        shell_cmd = f"cd {shlex.quote(resolved_cwd)} && exec {shlex.join(argv)}"
+        ok = osascript(
+            f'tell application id "{TERMINAL_BUNDLE_ID}"\n'
+            f'  do script {applescript_str(shell_cmd)}\n'
+            f'end tell'
+        )
+        if not ok:
+            return None, "could not open Terminal window", 500
+        host_bundle = TERMINAL_BUNDLE_ID
+
+    if spawned_pid or spawned_tty:
+        _register_spawned_agent({
+            "pid": spawned_pid or -int(secrets.randbelow(899999) + 100000),
+            "provider": provider,
+            "cwd": resolved_cwd,
+            "tty": spawned_tty,
+            "host": host_bundle,
+            "tmux": tmux_meta,
+            "rex_block": rex_block,
+            "rex_server": None,
+            "title": title,
+            "command": " ".join(argv),
+            "model": model,
+            "spawned_at": time.time(),
+        })
+
+    print("refresh_agents=1", flush=True)
+    return {
+        "ok": True,
+        "pid": spawned_pid,
+        "provider": provider,
+        "cwd": resolved_cwd,
+        "display": display_path(resolved_cwd),
+        "host": chosen_host,
+        "model": model,
+        "promptForwarded": prompt_forwarded,
+    }, None, 200
+
+
+HOST_DISPLAY_NAMES = {
+    ITERM_BUNDLE_ID: "iTerm",
+    GHOSTTY_BUNDLE_ID: "Ghostty",
+    REX_BUNDLE_ID: "Rex",
+    TERMINAL_BUNDLE_ID: "Terminal",
+    "dev.zed.Zed": "Zed",
+    "com.t3tools.t3code": "T3 Code",
+    "com.microsoft.VSCode": "VS Code",
+    "com.microsoft.VSCodeInsiders": "VS Code Insiders",
+    "com.todesktop.230313mzl4w4u92": "Cursor",
+    "com.github.wez.wezterm": "WezTerm",
+    "net.kovidgoyal.kitty": "kitty",
+    "org.alacritty": "Alacritty",
+    "dev.warp.Warp-Stable": "Warp",
+    "com.openai.chat": "ChatGPT",
+    "com.openai.codex": "Codex app",
+    "com.anthropic.claudefordesktop": "Claude app",
+}
+
+
+def terminal_label(agent):
+    """Short human-readable terminal/host label for the mobile session drawer."""
+    host_name = agent.get("host_name") or HOST_DISPLAY_NAMES.get(agent.get("host"))
+    if agent.get("tmux"):
+        return f"tmux · {host_name}" if host_name else "tmux"
+    if host_name:
+        return host_name
+    if agent.get("t3"):
+        return "T3 Code"
+    if agent.get("rex_block"):
+        return "Rex"
+    tty = agent.get("tty")
+    if safe_tty(tty):
+        if tmux_pane_for_tty(tty)[1]:
+            return "tmux"
+        if rex_env_for_pid(agent.get("pid"))[0]:
+            return "Rex"
+    return None
+
+
+def agent_can_close(agent):
+    """True for real OS agent processes (writable or read-only); false for processless thread-store rows."""
+    pid = agent.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if agent.get("process") is False:
+        return False
+    return True
+
+
+def close_session(pid):
+    """Safely terminate an agent process (writable or read-only) and close its pane/block/tab when possible."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None, "invalid session id", 400
+    agent = next((a for a in discover_agents() if a.get("pid") == pid), None)
+    if not agent:
+        return None, "agent gone", 410
+    if not agent_can_close(agent):
+        return None, "this editor thread has no standalone process to close", 422
+
+    closed = False
+    how = "sigterm"
+    tty = agent.get("tty")
+
+    # 1. Close tmux pane cleanly when agent runs inside tmux.
+    tmux, socket, pane = resolve_tmux_route(tty, tmux_route=agent.get("tmux")) if safe_tty(tty) else (None, None, None)
+    if tmux and pane:
+        if shell(tmux_cmd(tmux, socket, "kill-pane", "-t", pane), timeout=5) is not None:
+            closed = True
+            how = "tmux"
+
+    # 2. Close Rex block cleanly when agent runs inside Rex.
+    if not closed and (agent.get("host") == REX_BUNDLE_ID or agent.get("rex_block")):
+        rex, block, server = rex_target_for_agent(
+            tty=tty, pid=pid, rex_block=agent.get("rex_block"), rex_server=agent.get("rex_server")
+        )
+        if rex and block:
+            if shell(rex_base_cmd(rex, server) + ["block", "close", "-b", block], timeout=6) is not None:
+                closed = True
+                how = "rex"
+
+    # 3. Close Ghostty terminal cleanly when agent runs in bare Ghostty.
+    if not closed and agent.get("host") == GHOSTTY_BUNDLE_ID and safe_tty(tty):
+        dev = tty if tty.startswith("/dev/") else f"/dev/{tty}"
+        ok = osascript(
+            f'if application id "{GHOSTTY_BUNDLE_ID}" is running then\n'
+            f'  tell application id "{GHOSTTY_BUNDLE_ID}"\n'
+            f'    repeat with t in terminals\n'
+            f'      if tty of t is "{dev}" then\n'
+            f'        close t\n'
+            f'        return\n'
+            f'      end if\n'
+            f'    end repeat\n'
+            f'  end tell\n'
+            f'end if\n'
+            f'error "tty not found"'
+        )
+        if ok:
+            closed = True
+            how = "ghostty"
+
+    # 4. Fallback: verify PID still belongs to the same provider before sending SIGTERM.
+    if not closed:
+        cmd_out = shell(["/bin/ps", "-p", str(pid), "-o", "command="], timeout=3)
+        current_cmd = (cmd_out or "").strip()
+        if not current_cmd or provider_of(current_cmd) != agent.get("provider"):
+            return None, "agent process already changed or exited", 410
+        try:
+            os.kill(pid, signal.SIGTERM)
+            closed = True
+            how = "sigterm"
+        except ProcessLookupError:
+            closed = True
+            how = "gone"
+        except OSError as exc:
+            return None, f"could not stop session: {exc}", 500
+
+    with SPAWNED_AGENTS_LOCK:
+        SPAWNED_AGENTS[:] = [e for e in SPAWNED_AGENTS if e.get("pid") != pid]
+        SPAWNED_BOUNDS[:] = [b for b in SPAWNED_BOUNDS if b.get("pid") != pid]
+    with CLOSED_PIDS_LOCK:
+        CLOSED_PIDS[pid] = time.time()
+    print("refresh_agents=1", flush=True)
+    return {"ok": True, "pid": pid, "how": how}, None, 200
+
+
+_IGNORE_WALK_DIRS = {".git", "node_modules", ".build", "dist", "build", "__pycache__", ".venv", "venv", ".next", "DerivedData"}
+
+
+def workspace_files(cwd, query="", limit=20):
+    """Return up to `limit` relative workspace paths matching `query` for @file autocomplete."""
+    if not cwd or not os.path.isdir(cwd):
+        return []
+    files = []
+    try:
+        out = subprocess.check_output(
+            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+            stderr=subprocess.DEVNULL, cwd=cwd, text=True, timeout=3,
+        )
+        files = [line for line in out.splitlines() if line]
+    except Exception:
+        base_depth = cwd.rstrip(os.sep).count(os.sep)
+        for root_dir, dirs, filenames in os.walk(cwd):
+            dirs[:] = [d for d in sorted(dirs) if d not in _IGNORE_WALK_DIRS and not d.startswith(".")]
+            depth = root_dir.rstrip(os.sep).count(os.sep) - base_depth
+            if depth >= 3:
+                dirs[:] = []
+            rel_dir = os.path.relpath(root_dir, cwd)
+            for fn in sorted(filenames):
+                if fn.startswith("."):
+                    continue
+                files.append(fn if rel_dir == "." else os.path.join(rel_dir, fn))
+                if len(files) >= 500:
+                    break
+            if len(files) >= 500:
+                break
+
+    q = (query or "").strip().lower()
+    if not q:
+        return files[:limit]
+
+    scored = []
+    for path in files:
+        low = path.lower()
+        base = os.path.basename(low)
+        if base.startswith(q):
+            rank = (0, len(base), len(path))
+        elif q in base:
+            rank = (1, base.index(q), len(path))
+        elif q in low:
+            rank = (2, low.index(q), len(path))
+        else:
+            # Subsequence match (e.g. "appjs" -> "webui/app.js")
+            it = iter(low)
+            if all(ch in it for ch in q):
+                rank = (3, len(path), len(base))
+            else:
+                continue
+        scored.append((rank, path))
+    scored.sort(key=lambda item: item[0])
+    return [path for _, path in scored[:limit]]
 
 
 def send_sequence(tty, items, host=None, pid=None, rex_block=None, rex_server=None, tmux_route=None):
@@ -2838,7 +3968,7 @@ class Handler(BaseHTTPRequestHandler):
                     "provider": a["provider"],
                     "title": a.get("title") or chat_title(a["provider"], a["session"], a["cwd"]),
                     "attention": att,
-                    "model": model_of(a),
+                    "model": model_of(a) or a.get("_spawned_model"),
                     "writable": a["_writable"],
                     "machine": machine_name(),
                     "t3": a.get("t3"),
@@ -2846,8 +3976,37 @@ class Handler(BaseHTTPRequestHandler):
                     "uploads": True,
                     # Signals /api/screen support so older servers do not expose model control.
                     "screen": True,
+                    "keys": list(NAMED_KEYS),
+                    "files": True,
+                    "spawn": True,
+                    "terminal": terminal_label(a),
+                    "close": agent_can_close(a),
+                    "starting": bool(a.get("_starting")),
                 })
             self._json(result)
+        elif url.path == "/api/spawn/options":
+            active = discover_agents()
+            resp = {
+                "providers": discover_launchable_providers(active),
+                "hosts": discover_launch_hosts(),
+                "projects": discover_recent_projects(active),
+                "home": HOME,
+                "homeDisplay": display_path(HOME),
+            }
+            dir_param = (q.get("dir") or [""])[0]
+            if dir_param:
+                listing = list_subdirectories(dir_param)
+                if listing is None:
+                    return self._json({"error": "directory not found"}, 404)
+                resp["browse"] = listing
+            self._json(resp)
+        elif url.path == "/api/files":
+            pid = int_param(q, "pid")
+            query = (q.get("q") or [""])[0][:120]
+            agent = next((a for a in discover_agents() if a["pid"] == pid), None)
+            if not agent or not agent.get("cwd"):
+                return self._json({"files": []})
+            self._json({"files": workspace_files(agent["cwd"], query)})
         elif url.path == "/api/screen":
             pid = int_param(q, "pid")
             agent = next((a for a in discover_agents() if a["pid"] == pid), None)
@@ -2925,6 +4084,42 @@ class Handler(BaseHTTPRequestHandler):
         print(f"open={pid}", flush=True)
         self._json({"ok": True})
 
+    def _close(self):
+        raw = self._read_body()
+        if raw is None:
+            return self._json({"error": "request too large"}, 413)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return self._json({"error": "bad json"}, 400)
+        if not isinstance(body, dict):
+            return self._json({"error": "bad json"}, 400)
+        result, err, code = close_session(body.get("pid"))
+        if err:
+            return self._json({"error": err}, code)
+        self._json(result, 200)
+
+    def _spawn(self):
+        raw = self._read_body()
+        if raw is None:
+            return self._json({"error": "request too large"}, 413)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return self._json({"error": "bad json"}, 400)
+        if not isinstance(body, dict):
+            return self._json({"error": "bad json"}, 400)
+        result, err, code = spawn_session(
+            provider=body.get("provider"),
+            cwd=body.get("cwd"),
+            model=body.get("model"),
+            prompt=body.get("prompt"),
+            host=body.get("host"),
+        )
+        if err:
+            return self._json({"error": err}, code)
+        self._json(result, 200)
+
     def _upload(self):
         """Save an attached image on the Mac and hand its path back, for a reply to reference so the
         agent can read the picture. Only a paired device reaches here, and only bytes that sniff as a
@@ -2963,7 +4158,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._pair(q)
         if not self._authed(q):
             return self._json({"error": "bad token"}, 403)
-        if url.path not in ("/api/send", "/api/upload", "/api/reset", "/api/open"):
+        if url.path not in ("/api/send", "/api/upload", "/api/reset", "/api/open", "/api/spawn", "/api/close"):
             return self._json({"error": "not found"}, 404)
         # Simple POSTs skip CORS preflight; still bind state changes to an allowed origin.
         if not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
@@ -2974,6 +4169,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._reset()
         if url.path == "/api/open":
             return self._open()
+        if url.path == "/api/spawn":
+            return self._spawn()
+        if url.path == "/api/close":
+            return self._close()
         raw = self._read_body()
         if raw is None:
             return self._json({"error": "request too large"}, 413)

@@ -255,6 +255,97 @@ function usageClass(remaining) {
   return "";
 }
 
+const USAGE_PROVIDER_MATCHES = {
+  claude: ["claudeCode", "claude", "anthropic"],
+  codex: ["codex", "chatgpt", "openai"],
+  opencode: ["openCode", "opencode"],
+  antigravity: ["antigravity"],
+  sarvam: ["sarvamCode", "sarvam"],
+  fx: ["fx"],
+  zed: ["zed"],
+};
+
+function usageAccountForAgent(accounts, agent) {
+  if (!Array.isArray(accounts) || !accounts.length) return null;
+  const pickLowest = list => {
+    const withRatio = list.filter(a => typeof a.remaining == "number");
+    return withRatio.length
+      ? withRatio.reduce((a, b) => (a.remaining <= b.remaining ? a : b))
+      : list[0];
+  };
+  const prefs = agent && agent.provider ? USAGE_PROVIDER_MATCHES[agent.provider] : null;
+  if (prefs) {
+    for (const p of prefs) {
+      const matches = accounts.filter(a => a && a.provider == p && !a.error);
+      if (matches.length) return pickLowest(matches);
+    }
+    for (const p of prefs) {
+      const matches = accounts.filter(a => a && a.provider == p);
+      if (matches.length) return pickLowest(matches);
+    }
+  }
+  return pickLowest(accounts);
+}
+
+function usagePillWindows(account, agent) {
+  const windows = account && Array.isArray(account.windows) ? account.windows : [];
+  const valid = windows.filter(w => w && typeof w.left == "number" && w.label);
+  if (!valid.length) return [];
+
+  const clamp = v => Math.max(0, Math.min(100, Math.round(v)));
+  const direct5 = valid.find(w => /^5h$/i.test(String(w.label).trim()));
+  const direct7 = valid.find(w => /^7d$/i.test(String(w.label).trim()));
+  if (direct5 || direct7) {
+    const out = [];
+    if (direct5) out.push({ tag: "5h", left: clamp(direct5.left) });
+    if (direct7) out.push({ tag: "7d", left: clamp(direct7.left) });
+    return out;
+  }
+
+  // Model-grouped windows (e.g. Antigravity: "Gemini Models 5h", "Gemini Models 7d").
+  const groups = new Map();
+  for (const w of valid) {
+    const m = String(w.label).trim().match(/^(.*?)\s+(5h|7d)$/i);
+    if (!m) continue;
+    const gname = m[1].trim();
+    const slot = m[2].toLowerCase();
+    if (!groups.has(gname)) groups.set(gname, { name: gname, w5: null, w7: null });
+    const g = groups.get(gname);
+    if (slot == "5h" && g.w5 == null) g.w5 = clamp(w.left);
+    if (slot == "7d" && g.w7 == null) g.w7 = clamp(w.left);
+  }
+  if (groups.size) {
+    const list = [...groups.values()];
+    const modelStr = agent && agent.model ? String(agent.model).toLowerCase() : "";
+    const tokens = modelStr.split(/[^a-z0-9]+/).filter(t => t.length >= 3 && /[a-z]/.test(t));
+    let chosen = null;
+    if (tokens.length) {
+      let bestScore = 0;
+      for (const g of list) {
+        const lower = g.name.toLowerCase();
+        const score = tokens.reduce((s, t) => s + (lower.includes(t) ? 1 : 0), 0);
+        if (score > bestScore) {
+          bestScore = score;
+          chosen = g;
+        }
+      }
+    }
+    if (!chosen) {
+      const bottleneck = g => Math.min(
+        g.w5 != null ? g.w5 : 100,
+        g.w7 != null ? g.w7 : 100
+      );
+      chosen = list.reduce((a, b) => (bottleneck(b) > bottleneck(a) ? b : a));
+    }
+    const out = [];
+    if (chosen.w5 != null) out.push({ tag: "5h", left: chosen.w5 });
+    if (chosen.w7 != null) out.push({ tag: "7d", left: chosen.w7 });
+    if (out.length) return out;
+  }
+
+  return [];
+}
+
 function resetExpiryLabel(iso) {
   const when = Date.parse(iso || "");
   if (!when) return "";
@@ -337,10 +428,14 @@ function usageWindow(w) {
   }
   const pace = typeof w.deviation == "number" ? usagePaceText(w.deviation) : "";
   const detail = [w.label, left + "% left", pace, w.reset].filter(Boolean).join(" · ");
+  const meta = (pace || w.reset)
+    ? '<div class="u-w-meta"><span class="u-w-pace-txt' + (w.deviation > 0 ? " over" : "") + '">' +
+      esc(pace) + '</span><span class="u-w-reset">' + esc(w.reset || "") + "</span></div>"
+    : "";
   return '<div class="u-w" title="' + escAttr(detail) + '" aria-label="' + escAttr(detail) + '">' +
     '<div class="u-w-track"><span class="u-w-fill ' + usageWindowTint(used) + '" style="width:' + (100 - left) + '%"></span>' +
     markers + '</div><span class="u-w-label">' + esc(w.label) + '</span><span class="u-w-value">' +
-    left + '% left</span></div>';
+    left + '% left</span>' + meta + "</div>";
 }
 
 function renderUsage(data) {
@@ -354,37 +449,72 @@ function renderUsage(data) {
     return;
   }
   toggle.hidden = false;
+  const cur = (typeof agents != "undefined" && Array.isArray(agents))
+    ? agents.find(a => a.pid == current)
+    : null;
   const withRatio = accounts.filter(a => typeof a.remaining == "number");
   const lowest = withRatio.length
     ? withRatio.reduce((a, b) => (a.remaining <= b.remaining ? a : b))
     : accounts[0];
-  const lowestValue = typeof lowest.remaining == "number"
-    ? Math.round(lowest.remaining * 100) + "% left"
-    : (lowest.value || lowest.primary || "");
+  const focus = (typeof usageAccountForAgent == "function" && usageAccountForAgent(accounts, cur)) || lowest;
+  const pillWins = typeof usagePillWindows == "function" ? usagePillWindows(focus, cur) : [];
+  const focusValue = pillWins.length
+    ? pillWins.map(w => w.tag + " " + w.left + "%").join(" · ")
+    : (typeof focus.remaining == "number"
+      ? Math.round(focus.remaining * 100) + "% left"
+      : (focus.value || focus.primary || ""));
   const summary = accounts.length > 1
-    ? plainTitle(lowest.name) + " " + lowestValue + " · " + accounts.length + " accounts"
-    : plainTitle(lowest.name) + " " + lowestValue;
+    ? plainTitle(focus.name) + " " + focusValue + " · " + accounts.length + " accounts"
+    : plainTitle(focus.name) + " " + focusValue;
   const stale = !!(data && data.stale);
   $("#usagesummary").textContent = "Account quota · " + summary + (stale ? " · may be out of date" : "");
+  toggle.title = plainTitle(focus.name) + (focusValue ? " · " + focusValue : "");
+  const pill = $("#usagepill");
+  if (pill) {
+    if (pillWins.length) {
+      pill.classList.toggle("stacked", pillWins.length > 1);
+      pill.innerHTML = pillWins.map(w => {
+        const cls = usageClass(w.left / 100);
+        return '<span class="u-p-row' + (cls ? " " + cls : "") + '">' +
+          '<span class="u-p-k">' + esc(w.tag) + '</span>' +
+          '<span class="u-p-v">' + w.left + "%</span></span>";
+      }).join("");
+    } else {
+      pill.classList.remove("stacked");
+      pill.textContent = typeof focus.remaining == "number"
+        ? Math.round(focus.remaining * 100) + "%"
+        : (focus.value || "Quota");
+    }
+  }
+  const effectiveRatio = pillWins.length
+    ? Math.min(...pillWins.map(w => w.left / 100))
+    : (typeof focus.remaining == "number" ? focus.remaining : null);
+  const band = effectiveRatio != null ? usageClass(effectiveRatio) : "";
+  toggle.classList.toggle("warn", band == "warn");
+  toggle.classList.toggle("low", band == "low");
   toggle.classList.toggle("stale", stale);
   toggle.setAttribute("aria-expanded", usageOpen ? "true" : "false");
   panel.hidden = !usageOpen;
   if (!usageOpen) return;
 
-  panel.innerHTML = '<p class="u-scope">Provider account usage, shared across sessions.</p>' + accounts.map(a => {
+  const ordered = focus && accounts.length > 1
+    ? [focus, ...accounts.filter(a => a !== focus)]
+    : accounts;
+  panel.innerHTML = '<p class="u-scope">Provider account usage, shared across sessions.</p>' + ordered.map(a => {
+    const activeCls = (focus && a === focus && cur && accounts.length > 1) ? " active" : "";
     if (Array.isArray(a.windows) && a.windows.length) {
-      return '<div class="u-windows' + (a.error ? " err" : "") + '" data-testid="UsageWindows"><div class="u-w-name">' +
+      return '<div class="u-windows' + (a.error ? " err" : "") + activeCls + '" data-testid="UsageWindows"><div class="u-w-name">' +
         '<span class="u-provider-title">' + dispTitle(a.name) + "</span>" + resetRow(a) + "</div>" +
         a.windows.map(usageWindow).join("") + "</div>";
     }
     const name = '<span class="u-name">' + dispTitle(a.name) + "</span>";
     if (typeof a.remaining != "number") {
-      return '<div class="u-row' + (a.error ? " err" : "") + '">' + name + resetRow(a) +
+      return '<div class="u-row' + (a.error ? " err" : "") + activeCls + '">' + name + resetRow(a) +
         '<span class="u-track"></span><span class="u-value">' +
         esc(a.value || a.primary || "") + "</span></div>";
     }
     const pct = Math.max(0, Math.min(100, Math.round(a.remaining * 100)));
-    return '<div class="u-row' + (a.error ? " err" : "") + '">' + name + resetRow(a) +
+    return '<div class="u-row' + (a.error ? " err" : "") + activeCls + '">' + name + resetRow(a) +
       '<span class="u-track"><span class="u-fill ' + usageClass(a.remaining) +
       '" style="width:' + pct + '%"></span></span>' +
       '<span class="u-value">' + pct + "% left</span></div>";
@@ -444,19 +574,53 @@ document.addEventListener("visibilitychange", () => {
   pollUsage();
 });
 
+function syncOtpCells() {
+  const wrap = $("#otpwrap");
+  const input = $("#paircode");
+  if (!wrap || !input) return;
+  const digits = input.value.replace(/\D/g, "").slice(0, 6);
+  const formatted = digits.length > 3 ? digits.slice(0, 3) + " " + digits.slice(3) : digits;
+  if (input.value !== formatted) input.value = formatted;
+  const focused = document.activeElement === input;
+  const activeIdx = focused ? Math.min(digits.length, 5) : -1;
+  wrap.querySelectorAll(".otp-cell").forEach((cell, i) => {
+    cell.textContent = digits[i] || "";
+    cell.classList.toggle("filled", i < digits.length);
+    cell.classList.toggle("active", i === activeIdx);
+  });
+}
+
 function setPairStatus(message, invalidField = null) {
   $("#pairstatus").textContent = message;
   for (const id of ["paircode", "manualhost", "manualtoken"]) {
     $("#" + id).setAttribute("aria-invalid", String(id == invalidField));
   }
+  const wrap = $("#otpwrap");
+  if (wrap) wrap.classList.toggle("invalid", invalidField == "paircode");
   if (invalidField) $("#" + invalidField).focus();
 }
 
+let otpAutoTimer = null;
 for (const id of ["paircode", "manualhost", "manualtoken"]) {
   $("#" + id).addEventListener("input", () => {
     if ($("#" + id).getAttribute("aria-invalid") == "true") setPairStatus("");
+    if (id == "paircode") {
+      syncOtpCells();
+      clearTimeout(otpAutoTimer);
+      const digits = $("#paircode").value.replace(/\D/g, "");
+      if (digits.length === 6) {
+        otpAutoTimer = setTimeout(() => {
+          if ($("#paircode").value.replace(/\D/g, "").length === 6) {
+            $("#pairform").requestSubmit ? $("#pairform").requestSubmit() : $("#pairform").dispatchEvent(new Event("submit", { cancelable: true }));
+          }
+        }, 120);
+      }
+    }
   });
 }
+$("#paircode").addEventListener("focus", syncOtpCells);
+$("#paircode").addEventListener("blur", syncOtpCells);
+syncOtpCells();
 
 $("#pairform").addEventListener("submit", async e => {
   e.preventDefault();
@@ -547,7 +711,15 @@ function shortModel(m) {
   return String(m).split("/").pop().replace(/^claude-/, "");
 }
 
-function agentRow(a) {
+function agentStatusKind(a) {
+  if (!a) return "readonly";
+  if (a.attention) return "attention";
+  if (!a.writable) return "readonly";
+  if (a.pid == current && (awaitingReply || Object.keys(toolNodes).length > 0)) return "working";
+  return "ready";
+}
+
+function agentRow(a, opts = {}) {
   let path = dispPath(a.path);
   if (a.worktree && a.branch) {
     if (a.worktree !== a.path) {
@@ -559,17 +731,29 @@ function agentRow(a) {
     path += " (" + esc(a.branch) + ")";
   }
   const model = a.model ? '<span class="tm">' + esc(shortModel(a.model)) + "</span>" : "";
-  const dot = a.attention ? '<span class="dot">\u25cf</span>' : "";
-  return providerLogo(a.provider) +
+  const statusKind = agentStatusKind(a);
+  const statusDot = '<span class="astatus ' + statusKind + '" aria-hidden="true"></span>';
+  const attChip = opts.inList && a.attention
+    ? '<span class="att-chip' + (a.attention.kind == "question" ? " q" : "") + '">' +
+      (a.attention.kind == "question" ? "Asking" : "Approve") + "</span>"
+    : "";
+  const term = a.terminal ? '<span class="tterm">' + esc(a.terminal) + "</span>" : "";
+  const topBadges = opts.inList ? model : term;
+  const subRow = opts.inList
+    ? ((term || path) ? '<span class="tp-row">' + term + (path ? '<span class="tp">' + path + "</span>" : "") + "</span>" : "")
+    : (path ? '<span class="tp">' + path + "</span>" : "");
+  return statusDot + providerLogo(a.provider) +
     '<span class="t">' +
-    '<span class="tl">' + dot + '<span class="ttl">' + dispTitle(a.title) + "</span>" + model + "</span>" +
-    (path ? '<span class="tp">' + path + "</span>" : "") +
-    "</span>";
+    '<span class="tl"><span class="ttl">' + dispTitle(a.title) + "</span>" + topBadges + "</span>" +
+    subRow +
+    "</span>" + attChip;
 }
 
 const DEFAULT_TITLE = "Toki Remote Control";
 
 function setDocTitle(agent) {
+  const pill = $("#machinepill");
+  if (pill) pill.textContent = agent && agent.machine ? agent.machine : "";
   if (!agent) {
     document.title = DEFAULT_TITLE;
     return;
@@ -594,10 +778,13 @@ function sizeAgentList() {
 }
 
 function setAgentListOpen(open, focusSelection = false) {
-  open = open && agents.length > 0;
+  const canOpen = agents.length > 0 || (typeof spawnSupported != "undefined" && spawnSupported);
+  open = open && canOpen;
   const dd = $("#dd");
   dd.classList.toggle("open", open);
   $("#ddbtn").setAttribute("aria-expanded", String(open));
+  const bd = $("#ddbackdrop");
+  if (bd) bd.hidden = !open;
   if (!open) return;
   sizeAgentList();
   // With many agents the current one can start out below the fold.
@@ -640,30 +827,65 @@ function handleAgentPickerKeydown(e) {
 }
 
 function renderAgents() {
+  const ham = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>';
   const btn = $("#ddbtn");
+  const head = $("#sessionhead");
   const list = $("#ddlist");
+  const jump = $("#attentionjump");
+  const newWrap = $("#drawernew");
   const focusedPID = list.contains(document.activeElement) ? document.activeElement.dataset.pid : null;
+  const canSpawn = typeof spawnSupported != "undefined" && spawnSupported;
+  if (newWrap) newWrap.hidden = !canSpawn;
   if (!agents.length) {
-    btn.innerHTML = '<span class="t">no agents found</span>';
-    btn.setAttribute("aria-label", "No active agents");
+    btn.innerHTML = ham;
+    btn.setAttribute("aria-label", "Open sessions menu");
+    if (head) head.innerHTML = '<span class="t"><span class="ttl">No active agents</span></span>';
     list.innerHTML = "";
-    setAgentListOpen(false);
+    if (!canSpawn) setAgentListOpen(false);
     if (focusedPID) btn.focus();
+    if (jump) jump.hidden = true;
     updateComposer(null);
     setDocTitle(null);
+    if (typeof renderEmptyState == "function") renderEmptyState();
     return;
   }
   const cur = agents.find(a => a.pid == current) || agents[0];
-  btn.innerHTML = agentRow(cur) + '<span class="caret">\u25be</span>';
-  btn.setAttribute("aria-label", "Choose agent: " + plainTitle(cur.title));
+  const otherWaiting = agents.filter(a => a.pid != cur.pid && a.attention);
+  const attBadge = otherWaiting.length
+    ? '<span class="att-badge" aria-label="' + otherWaiting.length + ' waiting">' + otherWaiting.length + "</span>"
+    : "";
+  btn.innerHTML = ham + attBadge;
+  btn.setAttribute("aria-label", otherWaiting.length ? "Open sessions (" + otherWaiting.length + " waiting)" : "Open sessions");
+  if (head) head.innerHTML = agentRow(cur);
+  if (jump) {
+    if (otherWaiting.length) {
+      const next = otherWaiting[0];
+      const why = next.attention.kind == "question" ? "is asking a question" : "needs approval";
+      const more = otherWaiting.length > 1 ? " (+" + (otherWaiting.length - 1) + " more)" : "";
+      jump.hidden = false;
+      jump.dataset.pid = String(next.pid);
+      jump.innerHTML = '<span>' + dispTitle(next.title) + " " + why + more + '</span><span class="aj-cta">Jump</span>';
+    } else {
+      jump.hidden = true;
+    }
+  }
   updateComposer(cur);
   setDocTitle(cur);
+  if (typeof renderUsage == "function" && typeof lastUsage != "undefined" && lastUsage) renderUsage(lastUsage);
   // The server sorts writable agents first, making read-only agents one contiguous group.
   list.innerHTML = agents.map((a, i) => {
     const startsReadOnly = !a.writable && (i == 0 || agents[i - 1].writable);
+    const needs = a.attention ? " needs" : "";
+    const sel = a.pid == current ? " sel" : "";
+    const closeBtn = a.close
+      ? '<button type="button" class="ddclose" data-close-pid="' + escAttr(a.pid) +
+        '" aria-label="Close session: ' + escAttr(plainTitle(a.title)) + '" title="Close session">&#10005;</button>'
+      : "";
     return (startsReadOnly ? '<div class="ddgroup">Read-only</div>' : "") +
+      '<div class="ddrow' + sel + needs + '">' +
       '<button type="button" role="option" tabindex="-1" aria-selected="' + (a.pid == current) +
-      '" class="dditem' + (a.pid == current ? " sel" : "") + '" data-pid="' + escAttr(a.pid) + '">' + agentRow(a) + "</button>";
+      '" class="dditem' + sel + '" data-pid="' + escAttr(a.pid) + '">' +
+      agentRow(a, { inList: true }) + "</button>" + closeBtn + "</div>";
   }).join("");
   list.querySelectorAll(".dditem").forEach(el => el.onclick = ev => {
     ev.stopPropagation();
@@ -673,10 +895,12 @@ function renderAgents() {
       return;
     }
     current = +el.dataset.pid;
+    if (typeof loadingLog != "undefined") loadingLog = true;
     resetTranscript();
     clearPendingImage();  // Attachments are agent-scoped.
     setAgentListOpen(false);
     renderAgents();
+    if (typeof renderAttention == "function") renderAttention(agents.find(x => x.pid == current));
     btn.focus();
     refreshLog();
   });
@@ -757,10 +981,20 @@ function updateComposer(agent) {
   const canMirror = writable && agent && agent.screen;
   $("#model").hidden = !(canMirror && MODEL_COMMANDS[agent.provider]);
   $("#screen").hidden = !canMirror;
+  const modelLabel = $("#modellabel");
+  if (modelLabel) {
+    modelLabel.textContent = agent && agent.model ? shortModel(agent.model) : "Model";
+  }
+  const supportedKeys = Array.isArray(agent && agent.keys) ? agent.keys : [];
+  const ctrlc = $("#keyctrlc");
+  if (ctrlc) ctrlc.hidden = !supportedKeys.includes("ctrl_c");
+  const shifttab = $("#keyshifttab");
+  if (shifttab) shifttab.hidden = !supportedKeys.includes("shift_tab");
   if (!writable || (modelMirror && (!agent || modelMirror.pid != agent.pid))) closeModelMirror();
   document.querySelectorAll("footer button,footer input,footer textarea").forEach(el => {
-    // Layout and mirror dismissal do not deliver terminal input and remain available during a send.
-    if (["terminaltoggle", "expand", "modelclose"].includes(el.id)) el.disabled = false;
+    // Layout and mirror toggling do not deliver terminal input and remain available during a send.
+    if (["terminaltoggle", "expand", "modelrefresh"].includes(el.id)) el.disabled = false;
+    else if (el.id == "screen") el.disabled = !(canMirror || modelMirror);
     else el.disabled = !enabled;
   });
   // The avatar names who the reply is going to, which the placeholder alone never did once
@@ -792,15 +1026,16 @@ function setClearArmed(on) {
   const b = $("#clear");
   b.classList.toggle("armed", on);
   b.setAttribute("aria-label", on ? "Tap again to clear the agent\u2019s context" : "Clear the agent\u2019s context");
-  b.title = on ? "Tap again to clear" : "Clear the agent\u2019s context (/clear)";
+  b.title = on ? "Tap again to clear" : "Clear context (/clear)";
   clearTimeout(clearTimer);
   if (on) clearTimer = setTimeout(() => setClearArmed(false), 5000);
+  else if ($("#status") && $("#status").classList.contains("dismissible")) setStatus("", "");
 }
 
 function clearContext() {
   if (!clearArmed) {
     setClearArmed(true);
-    setStatus("Tap again to clear this agent\u2019s context.", "");
+    setStatus("Tap again to clear this agent\u2019s context.", "", () => setClearArmed(false));
     statusTimer = setTimeout(() => setStatus("", ""), 5000);
     return;
   }
@@ -914,21 +1149,26 @@ async function refreshModelMirror() {
   }
 }
 
-function openMirror(agent, label, opening, delay) {
+function openMirror(agent, label, opening, delay, showKeys = true) {
   if (!agent) return;
   closeModelMirror();
-  modelMirror = { pid: agent.pid, inflight: false };
+  const openedKeys = !!(showKeys && $("#terminalkeys").hidden);
+  modelMirror = { pid: agent.pid, inflight: false, openedKeys };
   $("#mmlabel").textContent = label;
   $("#modelmirror").hidden = false;
   $("#modelscreen").textContent = opening;
-  setTerminalControlsOpen(true);
+  const screen = $("#screen");
+  if (screen) screen.setAttribute("aria-pressed", "true");
+  const msg = $("#msg");
+  if (msg && msg.blur) msg.blur();
+  if (showKeys) setTerminalControlsOpen(true);
   modelMirror.timer = setTimeout(refreshModelMirror, delay);
 }
 
-// Mirror whatever the agent's terminal is already showing, for any app -- no command sent, so the
-// phone can watch and drive an arbitrary picker or prompt with the key footer.
+// Mirror whatever the agent's terminal is already showing, without forcing the terminal keypad
+// open (users can tap the keypad icon in the toolbar whenever they want to send navigation keys).
 function openScreenMirror(agent) {
-  openMirror(agent, "Live terminal: drive it with the keys below", "Reading the screen…", 250);
+  openMirror(agent, "Live terminal", "Reading the screen…", 250, false);
 }
 
 function openCommandMirror(agent, cmd, label) {
@@ -936,7 +1176,7 @@ function openCommandMirror(agent, cmd, label) {
   // Fire the command in the CLI's own TUI, then mirror whatever it draws -- a picker, /usage
   // output, /help -- and let the key footer drive it, rather than sending it as a reply.
   send({ text: cmd });
-  openMirror(agent, label, "Opening " + cmd + "…", 450);
+  openMirror(agent, label, "Opening " + cmd + "…", 450, true);
 }
 
 function openModelMirror(agent) {
@@ -947,9 +1187,13 @@ function openModelMirror(agent) {
 
 function closeModelMirror() {
   if (!modelMirror) return;
+  const shouldCloseKeys = modelMirror.openedKeys;
   clearTimeout(modelMirror.timer);
   modelMirror = null;
   $("#modelmirror").hidden = true;
+  const screen = $("#screen");
+  if (screen) screen.setAttribute("aria-pressed", "false");
+  if (shouldCloseKeys) setTerminalControlsOpen(false);
 }
 
 function setTerminalControlsOpen(open) {
@@ -1011,17 +1255,59 @@ function updateAlertsButton() {
   $("#enablealerts").hidden = !("Notification" in window) || Notification.permission != "default" || !TOKEN;
 }
 
+const PREFS_KEY = "toki-rc-prefs";
+function loadPrefs() {
+  try {
+    return JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") || {};
+  } catch (e) {
+    return {};
+  }
+}
+function savePrefs(patch) {
+  const next = Object.assign(loadPrefs(), patch);
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+  } catch (e) {}
+  return next;
+}
+
+let spawnSupported = false;
+let spawnProbed = false;
+let spawnOptionsCache = null;
+
+async function fetchSpawnOptions(dir = "") {
+  const qs = dir ? "?dir=" + encodeURIComponent(dir) : "";
+  const data = await api("/api/spawn/options" + qs);
+  spawnSupported = true;
+  if (!dir) spawnOptionsCache = data;
+  return data;
+}
+
+async function probeSpawnSupport() {
+  if (spawnSupported || spawnProbed) return;
+  spawnProbed = true;
+  try {
+    await fetchSpawnOptions();
+    renderAgents();
+  } catch (e) {}
+}
+
 async function refreshAgents() {
   agents = await api("/api/agents");
+  if (agents.some(a => a.spawn)) spawnSupported = true;
+  else if (!agents.length && !spawnProbed) probeSpawnSupport();
   const prev = current;
   notifyAttention(agents);
+  let switched = false;
   if (agents.length && !agents.some(a => a.pid == prev)) {
     current = agents[0].pid;
     resetTranscript();
     clearPendingImage();  // Attachments are agent-scoped.
+    switched = true;
   }
   renderAgents();
   renderAttention(agents.find(x => x.pid == current));
+  if (switched) refreshLog().catch(() => {});
 }
 
 // Persist picker selections across polls until the pending question changes.
@@ -1044,19 +1330,45 @@ function attentionQuestions(att) {
   }));
 }
 
+function setAlertVisible(visible) {
+  const panel = $("#alert");
+  panel.style.display = visible ? "block" : "none";
+  document.body.classList.toggle("has-alert", visible);
+}
+
+function renderDiffHTML(diff, expanded = false) {
+  if (!diff || (!diff.old && !diff.new)) return "";
+  const lines = [];
+  if (diff.old) {
+    diff.old.split("\n").forEach(l => lines.push('<span class="diff-ln del">- ' + esc(l) + "</span>"));
+  }
+  if (diff.new) {
+    diff.new.split("\n").forEach(l => lines.push('<span class="diff-ln add">+ ' + esc(l) + "</span>"));
+  }
+  const head = diff.path ? '<div class="diff-path">' + dispPath(diff.path) + "</div>" : "";
+  return '<div class="tool-diff"' + (expanded ? "" : " hidden") + ">" + head +
+    '<div class="diff-lines">' + lines.join("") + "</div></div>";
+}
+
 function renderAttention(a) {
   const panel = $("#alert");
   if (!a || !a.attention) {
     answer = null;
-    panel.style.display = "none";
+    setAlertVisible(false);
     return;
   }
-  panel.style.display = "block";
+  setAlertVisible(true);
   panel.className = a.attention.kind == "question" ? "q" : "";
   if (a.attention.kind != "question") {
     answer = null;
-    panel.innerHTML = '<div class="ahead">Needs your approval</div>' +
-      '<div class="qq">' + md(a.attention.prompt || "") + "</div>" +
+    const showDetail = a.attention.detail &&
+      !(a.attention.diff && a.attention.diff.path && a.attention.detail == a.attention.diff.path);
+    const detail = showDetail
+      ? '<div class="alert-detail">' + dispLinked(a.attention.detail) + "</div>"
+      : "";
+    const diff = a.attention.diff ? renderDiffHTML(a.attention.diff, true) : "";
+    panel.innerHTML = '<div class="ahead"><span class="ahead-l">Needs your approval</span></div>' +
+      '<div class="qq">' + md(a.attention.prompt || "") + "</div>" + detail + diff +
       '<div class="decision-row"><button class="decision approve" data-key="enter">&#10003; Approve</button>' +
       '<button class="decision reject" data-key="esc">&#10005; Reject</button></div>';
     return;
@@ -1078,7 +1390,11 @@ function answerComplete(qs, sel) {
 
 function renderQuestions() {
   const { questions: qs, sel } = answer;
-  let html = '<div class="ahead">Agent is asking</div>';
+  const answeredCount = sel.filter((s, i) => !(qs[i].options || []).length || s.size > 0).length;
+  const prog = qs.length > 1
+    ? '<span class="ahead-prog">' + answeredCount + " of " + qs.length + " answered</span>"
+    : "";
+  let html = '<div class="ahead"><span class="ahead-l">Agent is asking</span>' + prog + "</div>";
   qs.forEach((q, qi) => {
     if (q.header)
       html += '<div class="qhdr">' + esc(q.header) +
@@ -1172,26 +1488,56 @@ async function submitAnswer() {
   if (ok) {
     answer = null;
     $("#alert").style.display = "none";
+    document.body.classList.remove("has-alert");
   } else {
     renderQuestions();
   }
 }
+
+let unreadCount = 0;
 
 function nearBottom() {
   const el = $("#log");
   return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
 }
 
+function updateScrollButton() {
+  const el = $("#log");
+  const btn = $("#tolatest");
+  if (!el || !btn) return;
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  if (dist < 140) {
+    unreadCount = 0;
+    btn.hidden = true;
+    btn.classList.remove("unread");
+    return;
+  }
+  if (unreadCount > 0) {
+    btn.hidden = false;
+    btn.classList.add("unread");
+    btn.textContent = "\u2193 " + unreadCount + " new";
+  } else if (dist > 220) {
+    btn.hidden = false;
+    btn.classList.remove("unread");
+    btn.textContent = "\u2193 Latest";
+  } else {
+    btn.hidden = true;
+  }
+}
+
 function scrollToLatest() {
   const el = $("#log");
   el.scrollTop = el.scrollHeight;
+  unreadCount = 0;
   $("#tolatest").hidden = true;
+  $("#tolatest").classList.remove("unread");
 }
 
 let awaitingReply = false;
 let pendingEcho = null;
 
 function addEcho(text) {
+  clearEmptyState();
   if (pendingEcho) pendingEcho.node.classList.remove("pending");
   const d = document.createElement("div");
   d.className = "m user pending";
@@ -1262,6 +1608,76 @@ let logQueued = false;
 // Tool results resolve earlier rows by tool-use id.
 let toolNodes = {};
 
+let lastMsgRole = null;
+let lastMsgTs = 0;
+let recentlySpawnedPID = null;
+let recentlySpawnedMeta = null;
+let loadingLog = false;
+
+function clearEmptyState() {
+  const el = $("#log").querySelector(".empty-state, .shimmer-wrap");
+  if (el) el.remove();
+}
+
+function shimmerMarkup(opts = {}) {
+  const head = opts.title
+    ? '<div class="shimmer-head">' + (opts.logo || "") +
+      '<div class="shimmer-head-txt"><span class="shimmer-title">' + esc(opts.title) + '</span>' +
+      (opts.sub ? '<span class="shimmer-sub">' + opts.sub + "</span>" : "") + "</div></div>"
+    : "";
+  const userRow = opts.hasPrompt
+    ? '<div class="shimmer-bubble user"><span class="shimmer-line w-70"></span><span class="shimmer-line w-45"></span></div>'
+    : "";
+  const watch = opts.watch
+    ? '<div class="shimmer-actions"><button type="button" class="empty-cta secondary empty-mirror">Watch live terminal</button></div>'
+    : "";
+  return '<div class="shimmer-wrap' + (opts.compact ? " compact" : "") + '" role="status" aria-live="polite">' +
+    head + userRow +
+    '<div class="shimmer-bubble"><span class="shimmer-line w-85"></span><span class="shimmer-line w-65"></span><span class="shimmer-line w-40"></span></div>' +
+    '<div class="shimmer-bubble short"><span class="shimmer-line w-55"></span></div>' +
+    watch + "</div>";
+}
+
+function renderEmptyState() {
+  const log = $("#log");
+  if (!log || log.querySelector(".m, .tool-group")) return;
+  const cur = agents.find(a => a.pid == current);
+  const spawnMeta = recentlySpawnedMeta && recentlySpawnedMeta.pid == current ? recentlySpawnedMeta : null;
+  const isStarting = !!(
+    (cur && cur.starting) ||
+    (recentlySpawnedPID && current == recentlySpawnedPID && (!spawnMeta || Date.now() - spawnMeta.at < 15000 || spawnMeta.hasPrompt))
+  );
+  if (isStarting) {
+    const prov = (cur && cur.provider) || (spawnMeta && spawnMeta.provider) || "";
+    const path = (cur && (cur.path || cur.cwd)) || (spawnMeta && spawnMeta.path) || "";
+    log.innerHTML = shimmerMarkup({
+      logo: prov ? providerLogo(prov) : "",
+      title: "Starting " + (providerLabel(prov) || "session") + "\u2026",
+      sub: path ? dispPath(path) : "Waiting for the CLI to initialize",
+      hasPrompt: !!(spawnMeta && spawnMeta.hasPrompt),
+      watch: !!(cur && cur.screen),
+    });
+    return;
+  }
+  if (!cur) {
+    const cta = spawnSupported
+      ? '<button type="button" class="empty-cta empty-new">+ Start a new session</button>'
+      : "";
+    log.innerHTML = '<div class="empty-state">' +
+      '<svg width="42" height="42" aria-hidden="true"><use href="#toki-mark"/></svg>' +
+      '<h3>No active agents</h3>' +
+      '<p>Start a coding agent on your Mac or launch one right from here.</p>' + cta + "</div>";
+    return;
+  }
+  if (loadingLog) {
+    log.innerHTML = shimmerMarkup({ compact: true });
+    return;
+  }
+  log.innerHTML = '<div class="empty-state">' + providerLogo(cur.provider) +
+    '<h3>' + dispTitle(cur.title) + '</h3>' +
+    '<p>' + (cur.writable ? "Ready — send a message below to get started." : "Waiting for activity from this read-only session.") + "</p></div>";
+}
+
 function resetTranscript() {
   logEpoch++;
   logSession = null;
@@ -1269,8 +1685,12 @@ function resetTranscript() {
   logQueued = false;
   offset = 0;
   toolNodes = {};
+  unreadCount = 0;
+  lastMsgRole = null;
+  lastMsgTs = 0;
   $("#log").innerHTML = "";
   clearPending();
+  renderEmptyState();
 }
 
 function shortDuration(ms) {
@@ -1281,12 +1701,113 @@ function shortDuration(ms) {
   return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
 }
 
+function formatMsgTime(iso) {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  } catch (e) {
+    return "";
+  }
+}
+
 function toolRow(e) {
-  const detail = e.detail && e.detail != e.text
-    ? '<span class="tool-detail">' + dispLinked(e.detail) + "</span>"
-    : "";
-  return '<span class="tool-state" aria-hidden="true"></span>&#128295; <b>' + esc(e.tool) + "</b> " +
-    dispLinked(e.text || "") + detail;
+  const hasDetail = !!(e.detail && e.detail != e.text);
+  const params = Array.isArray(e.params) && e.params.length ? e.params : null;
+  const hasDiff = !!(e.diff && (e.diff.old || e.diff.new));
+  const expandable = hasDetail || !!params || hasDiff || (e.text && e.text.length > 52);
+
+  let extra = "";
+  if (hasDetail) {
+    extra += '<div class="tool-detail">' + dispLinked(e.detail) + "</div>";
+  }
+  if (params) {
+    extra += '<div class="tool-kv">' + params.map(([k, v]) => {
+      const shown = privacyMode ? maskText(v) : linkify(v);
+      return '<div class="tool-kv-row"><span class="tool-k">' + esc(k) +
+        '</span><span class="tool-v">' + shown + "</span></div>";
+    }).join("") + "</div>";
+  }
+  if (hasDiff) {
+    extra += renderDiffHTML(e.diff, true);
+  }
+  if (!extra && expandable && e.text) {
+    extra = '<div class="tool-detail">' + dispLinked(e.text) + "</div>";
+  }
+
+  const chev = expandable ? '<span class="tool-chev" aria-hidden="true"></span>' : "";
+  const head = '<span class="tool-line"><span class="tool-state" aria-hidden="true"></span><b>' +
+    esc(e.tool) + '</b><span class="tool-text">' + dispLinked(e.text || "") + "</span>" + chev + "</span>";
+  if (!expandable) return head;
+  return '<button type="button" class="tool-head-btn" aria-expanded="false">' + head +
+    '</button><div class="tool-extra" hidden>' + extra + "</div>";
+}
+
+function updateToolGroupHeader(group) {
+  const body = group.querySelector(".tg-body");
+  if (!body) return;
+  const rows = Array.from(body.querySelectorAll(":scope > .m.tool"));
+  const names = [];
+  let totalSec = 0;
+  rows.forEach(r => {
+    const n = r.dataset.tool || "";
+    if (n && !names.includes(n)) names.push(n);
+    totalSec += Number(r.dataset.durSec || 0);
+  });
+  const preview = names.slice(0, 3).join(", ") + (names.length > 3 ? " +" + (names.length - 3) : "");
+  const dur = totalSec >= 1 ? shortDuration(totalSec * 1000) : "";
+  const summary = group.querySelector(".tg-summary");
+  const durEl = group.querySelector(".tg-dur");
+  if (summary) summary.innerHTML = "<b>" + rows.length + " tools</b>" + (preview ? " · " + esc(preview) : "");
+  if (durEl) durEl.textContent = dur;
+}
+
+function isCollapsibleTool(el) {
+  return !!(el && el.classList && el.classList.contains("m") && el.classList.contains("tool") &&
+    !el.classList.contains("running") && !el.classList.contains("failed"));
+}
+
+function collapseCompletedTools() {
+  const log = $("#log");
+  if (!log) return;
+  let node = log.firstElementChild;
+  while (node) {
+    // Absorb a single completed tool right after an existing tool-group.
+    if (node.classList.contains("tool-group") && isCollapsibleTool(node.nextElementSibling)) {
+      const body = node.querySelector(".tg-body");
+      while (isCollapsibleTool(node.nextElementSibling)) {
+        body.appendChild(node.nextElementSibling);
+      }
+      updateToolGroupHeader(node);
+      node = node.nextElementSibling;
+      continue;
+    }
+    if (!isCollapsibleTool(node)) {
+      node = node.nextElementSibling;
+      continue;
+    }
+    const run = [node];
+    let cur = node.nextElementSibling;
+    while (isCollapsibleTool(cur)) {
+      run.push(cur);
+      cur = cur.nextElementSibling;
+    }
+    if (run.length >= 2) {
+      const group = document.createElement("div");
+      group.className = "tool-group";
+      group.innerHTML = '<button type="button" class="tg-btn" aria-expanded="false">' +
+        '<span class="tg-chev" aria-hidden="true"></span><span class="tg-summary"></span>' +
+        '<span class="tg-dur"></span></button><div class="tg-body"></div>';
+      const body = group.querySelector(".tg-body");
+      log.insertBefore(group, run[0]);
+      run.forEach(r => body.appendChild(r));
+      updateToolGroupHeader(group);
+      node = group.nextElementSibling;
+    } else {
+      node = cur;
+    }
+  }
 }
 
 function resolveToolNode(entry) {
@@ -1297,13 +1818,17 @@ function resolveToolNode(entry) {
   node.el.classList.add(entry.failed ? "failed" : "ok");
   const started = Date.parse(node.ts || "");
   const ended = Date.parse(entry.ts || "");
-  const took = shortDuration(ended - started);
+  const durMs = ended - started;
+  const took = shortDuration(durMs);
   if (took) {
+    node.el.dataset.durSec = String(Math.round(durMs / 1000));
     const stamp = document.createElement("span");
     stamp.className = "tool-took";
     stamp.textContent = took;
-    node.el.appendChild(stamp);
+    const line = node.el.querySelector(".tool-line") || node.el;
+    line.appendChild(stamp);
   }
+  collapseCompletedTools();
 }
 
 async function refreshLog() {
@@ -1320,7 +1845,10 @@ async function refreshLog() {
   try {
     r = await api(`/api/transcript?pid=${current}&offset=${reqOffset}`);
   } finally {
-    if (epoch == logEpoch) logInflight = false;
+    if (epoch == logEpoch) {
+      logInflight = false;
+      loadingLog = false;
+    }
   }
   if (epoch != logEpoch) return;
   if (reqOffset != offset) return;
@@ -1346,6 +1874,11 @@ async function refreshLog() {
       continue;
     }
     if (e.role == "meta") continue;
+    clearEmptyState();
+    if (recentlySpawnedPID == current) {
+      recentlySpawnedPID = null;
+      recentlySpawnedMeta = null;
+    }
     if (e.role == "user" && pendingEcho && e.text.trim() == pendingEcho.text) {
       pendingEcho.node.remove();
       pendingEcho = null;
@@ -1358,8 +1891,10 @@ async function refreshLog() {
     }
     if (!added) hideTyping();
     const d = document.createElement("div");
-    d.className = "m " + e.role;
+    const isCont = (e.role == "user" || e.role == "assistant") && e.role == lastMsgRole;
+    d.className = "m " + e.role + (isCont ? " cont" : "");
     if (e.role == "tool") {
+      d.dataset.tool = e.tool || "";
       d.innerHTML = toolRow(e);
       // OpenCode tools lack completion ids, so they cannot safely show an in-flight state.
       if (e.id) {
@@ -1369,13 +1904,29 @@ async function refreshLog() {
     }
     else if (e.role == "assistant") d.innerHTML = md(e.text);
     else d.innerHTML = linkify(e.text);
+    if ((e.role == "user" || e.role == "assistant") && e.ts) {
+      const ms = Date.parse(e.ts);
+      if (Number.isFinite(ms) && Math.abs(ms - lastMsgTs) > 180000) {
+        const tsEl = document.createElement("span");
+        tsEl.className = "m-ts";
+        tsEl.textContent = formatMsgTime(e.ts);
+        d.appendChild(tsEl);
+        lastMsgTs = ms;
+      }
+    }
+    lastMsgRole = e.role;
     $("#log").appendChild(d);
     added++;
   }
+  if (added) collapseCompletedTools();
+  if (!$("#log").querySelector(".m, .tool-group")) renderEmptyState();
   if (awaitingReply) showTyping();
   if (added) {
     if (stick) scrollToLatest();
-    else $("#tolatest").hidden = false;
+    else {
+      unreadCount += added;
+      updateScrollButton();
+    }
   }
   if (logQueued) {
     logQueued = false;
@@ -1394,10 +1945,29 @@ function setUploading(on) {
   updateComposer(agents.find(a => a.pid == current) || null);
 }
 
-function setStatus(message, kind) {
+function setStatus(message, kind, onDismiss = null) {
   clearTimeout(statusTimer);
-  $("#status").textContent = message;
-  $("#status").className = kind || "";
+  const el = $("#status");
+  el.className = (kind || "") + (onDismiss && message ? " dismissible" : "");
+  if (!message) {
+    el.textContent = "";
+    return;
+  }
+  if (onDismiss) {
+    el.innerHTML = '<span class="status-txt">' + esc(message) + '</span>' +
+      '<button type="button" class="status-x" aria-label="Cancel clear context" title="Cancel">&#10005;</button>';
+    const x = el.querySelector(".status-x");
+    if (x) {
+      x.onclick = e => {
+        e.stopPropagation();
+        feedback("tap");
+        setStatus("", "");
+        onDismiss();
+      };
+    }
+  } else {
+    el.textContent = message;
+  }
 }
 
 // Callers that await first pass their captured pid to prevent cross-agent delivery.
@@ -1605,6 +2175,7 @@ document.addEventListener("click", async e => {
   if (uploading && (b.id == "send" || b.id == "clear" || b.id == "model" || b.id == "screen" ||
       b.dataset.key || b.dataset.opt || b.dataset.submit || b.dataset.text)) return;
   if (b.id == "send") {
+    hideAutocomplete();
     submitComposer();
   } else if (b.id == "attach") {
     $("#fileinput").click();
@@ -1613,13 +2184,15 @@ document.addEventListener("click", async e => {
   } else if (b.id == "clear") {
     clearContext();
   } else if (b.id == "model") {
-    openModelMirror(agents.find(a => a.pid == current));
+    openModelPicker(agents.find(a => a.pid == current));
   } else if (b.id == "screen") {
-    openScreenMirror(agents.find(a => a.pid == current));
-  } else if (b.id == "modelclose") {
-    closeModelMirror();
+    if (modelMirror) closeModelMirror();
+    else openScreenMirror(agents.find(a => a.pid == current));
+  } else if (b.id == "modelrefresh") {
+    if (modelMirror) refreshModelMirror();
   } else if (b.dataset.key) {
     $("#alert").style.display = "none";
+    document.body.classList.remove("has-alert");
     await send({ key: b.dataset.key });
     if (modelMirror) refreshModelMirror();
   } else if (b.dataset.opt) {
@@ -1632,8 +2205,85 @@ document.addEventListener("click", async e => {
   }
 });
 
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {}
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) {}
+  ta.remove();
+  return ok;
+}
+
 $("#log").addEventListener("click", e => {
   if (e.target.closest("a")) return;
+  const copyBtn = e.target.closest(".code-copy");
+  if (copyBtn) {
+    const code = copyBtn.closest(".code-block") && copyBtn.closest(".code-block").querySelector("code");
+    if (code) {
+      copyText(code.textContent).then(ok => {
+        feedback(ok ? "success" : "error");
+        copyBtn.textContent = ok ? "Copied \u2713" : "Failed";
+        copyBtn.classList.toggle("copied", ok);
+        setTimeout(() => {
+          copyBtn.textContent = "Copy";
+          copyBtn.classList.remove("copied");
+        }, 1800);
+      });
+    }
+    return;
+  }
+  const tgBtn = e.target.closest(".tg-btn");
+  if (tgBtn) {
+    const group = tgBtn.closest(".tool-group");
+    const open = group.classList.toggle("open");
+    tgBtn.setAttribute("aria-expanded", String(open));
+    feedback("tap");
+    return;
+  }
+  const toolBtn = e.target.closest(".tool-head-btn");
+  if (toolBtn) {
+    const card = toolBtn.closest(".m.tool");
+    const extra = card && card.querySelector(".tool-extra");
+    if (extra) {
+      const open = extra.hidden;
+      extra.hidden = !open;
+      card.classList.toggle("expanded", open);
+      toolBtn.setAttribute("aria-expanded", String(open));
+      feedback("tap");
+    }
+    return;
+  }
+  const diffBtn = e.target.closest(".diff-toggle");
+  if (diffBtn) {
+    const diff = diffBtn.nextElementSibling;
+    if (diff && diff.classList.contains("tool-diff")) {
+      const open = diff.hidden;
+      diff.hidden = !open;
+      diffBtn.setAttribute("aria-expanded", String(open));
+      diffBtn.textContent = open ? "Hide diff" : "View diff";
+      feedback("tap");
+    }
+    return;
+  }
+  if (e.target.closest(".empty-new")) {
+    openNewSession();
+    return;
+  }
+  if (e.target.closest(".empty-mirror")) {
+    const cur = agents.find(a => a.pid == current);
+    if (cur) openScreenMirror(cur);
+    return;
+  }
   if (uploading) return;
   const f = e.target.closest(".m.user.failed");
   if (!f) return;
@@ -1657,11 +2307,477 @@ function resizeComposer() {
 
 $("#expand").addEventListener("click", toggleComposerExpanded);
 $("#terminaltoggle").addEventListener("click", () => setTerminalControlsOpen($("#terminalkeys").hidden));
-$("#msg").addEventListener("input", resizeComposer);
+$("#msg").addEventListener("input", () => {
+  resizeComposer();
+  updateAutocomplete();
+});
 $("#msg").addEventListener("keydown", e => {
+  if (e.key == "Escape" && !$("#acmenu").hidden) {
+    e.preventDefault();
+    hideAutocomplete();
+    return;
+  }
   if (e.key == "Enter" && !e.isComposing && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
     $("#send").click();
+  }
+});
+
+// --- Contextual '/' Slash Commands & '@' Workspace File Autocomplete ---
+const SLASH_SUGGESTIONS = [
+  { cmd: "/model", desc: "Switch model", forProviders: ["claude", "codex", "sarvam", "fx", "antigravity"] },
+  { cmd: "/models", desc: "Switch model", forProviders: ["opencode"] },
+  { cmd: "/compact", desc: "Compact conversation context" },
+  { cmd: "/usage", desc: "Inspect CLI usage" },
+  { cmd: "/status", desc: "Show session status" },
+  { cmd: "/help", desc: "Show CLI commands" },
+  { cmd: "/clear", desc: "Clear context" },
+];
+
+let acTimer = null;
+let acReqId = 0;
+
+function hideAutocomplete() {
+  clearTimeout(acTimer);
+  const menu = $("#acmenu");
+  if (menu) {
+    menu.hidden = true;
+    menu.innerHTML = "";
+  }
+}
+
+function renderAutocomplete(items, onPick) {
+  const menu = $("#acmenu");
+  if (!menu) return;
+  if (!items.length) {
+    hideAutocomplete();
+    return;
+  }
+  menu.innerHTML = items.map((item, idx) =>
+    '<button type="button" class="ac-item" role="option" data-ac="' + idx + '">' +
+    '<span class="ac-main">' + esc(item.label) + "</span>" +
+    (item.desc ? '<span class="ac-desc">' + esc(item.desc) + "</span>" : "") + "</button>"
+  ).join("");
+  menu.hidden = false;
+  menu.querySelectorAll(".ac-item").forEach(btn => {
+    btn.onclick = () => {
+      const picked = items[Number(btn.dataset.ac)];
+      hideAutocomplete();
+      if (picked) onPick(picked);
+    };
+  });
+}
+
+function updateAutocomplete() {
+  const input = $("#msg");
+  const agent = agents.find(a => a.pid == current);
+  if (!input || !agent || !agent.writable) {
+    hideAutocomplete();
+    return;
+  }
+  const val = input.value;
+  // Slash command mode: leading "/" with no spaces or newlines yet (matches exact "/model" too).
+  if (/^\/[a-zA-Z0-9_-]*$/.test(val)) {
+    const q = val.toLowerCase();
+    const matches = SLASH_SUGGESTIONS.filter(s =>
+      (!s.forProviders || s.forProviders.includes(agent.provider)) &&
+      s.cmd.startsWith(q)
+    );
+    renderAutocomplete(matches.map(s => ({ label: s.cmd, desc: s.desc, cmd: s.cmd })), picked => {
+      input.value = "";
+      resizeComposer();
+      if (picked.cmd == "/clear") {
+        clearContext();
+      } else if (picked.cmd == "/model" || picked.cmd == "/models") {
+        openModelPicker(agent);
+      } else if (agent.screen) {
+        openCommandMirror(agent, picked.cmd, "Running " + picked.cmd + ": drive it with the keys below");
+      } else {
+        sendText(picked.cmd);
+      }
+    });
+    return;
+  }
+  // @file workspace autocomplete mode
+  if (!agent.files) {
+    hideAutocomplete();
+    return;
+  }
+  const caret = typeof input.selectionStart == "number" ? input.selectionStart : val.length;
+  const before = val.slice(0, caret);
+  const m = before.match(/(^|\s)@([^\s@]{0,60})$/);
+  if (!m) {
+    hideAutocomplete();
+    return;
+  }
+  const query = m[2];
+  const replaceStart = caret - query.length - 1;
+  const pid = agent.pid;
+  clearTimeout(acTimer);
+  const reqId = ++acReqId;
+  acTimer = setTimeout(async () => {
+    try {
+      const r = await api("/api/files?pid=" + encodeURIComponent(pid) + "&q=" + encodeURIComponent(query));
+      if (reqId != acReqId || current != pid) return;
+      const files = Array.isArray(r.files) ? r.files : [];
+      renderAutocomplete(files.slice(0, 12).map(f => ({ label: "@" + f, path: f })), picked => {
+        const curVal = input.value;
+        const nextVal = curVal.slice(0, replaceStart) + "@" + picked.path + " " + curVal.slice(caret);
+        input.value = nextVal;
+        const nextCaret = replaceStart + picked.path.length + 2;
+        try { input.setSelectionRange(nextCaret, nextCaret); } catch (e) {}
+        resizeComposer();
+        input.focus();
+      });
+    } catch (e) {
+      if (reqId == acReqId) hideAutocomplete();
+    }
+  }, 150);
+}
+
+// --- T3-Style Native Model Switcher Sheet (#modelpicker) ---
+let mpAgent = null;
+
+function closeModelPicker() {
+  const modal = $("#modelpicker");
+  if (modal) modal.hidden = true;
+  mpAgent = null;
+}
+
+function renderModelPickerList() {
+  const list = $("#mplist");
+  if (!list || !mpAgent) return;
+  const q = ($("#mpsearch").value || "").trim().toLowerCase();
+  const providers = (spawnOptionsCache && spawnOptionsCache.providers) || [];
+  const spec = providers.find(p => p.id == mpAgent.provider);
+  const canDirect = !!(spec ? spec.directModelSwitch : mpAgent.provider == "claude");
+  const models = [];
+  const pushUnique = m => {
+    if (m && !models.includes(m)) models.push(m);
+  };
+  if (mpAgent.model) pushUnique(mpAgent.model);
+  if (spec && Array.isArray(spec.models)) spec.models.forEach(pushUnique);
+  if (mpAgent.provider == "claude") ["sonnet", "opus", "haiku"].forEach(pushUnique);
+
+  const filtered = q ? models.filter(m => m.toLowerCase().includes(q)) : models;
+  const rows = [];
+  filtered.forEach(m => {
+    const isCurrent = mpAgent.model && (m == mpAgent.model || shortModel(mpAgent.model) == shortModel(m));
+    rows.push({
+      model: m,
+      label: shortModel(m),
+      tag: isCurrent ? "Current \u2713" : (canDirect ? "Switch" : "Via TUI"),
+      active: !!isCurrent,
+    });
+  });
+  if (canDirect && q && !models.some(m => m.toLowerCase() == q)) {
+    rows.push({ model: $("#mpsearch").value.trim(), label: $("#mpsearch").value.trim(), tag: "Use custom", active: false });
+  }
+  if (!rows.length) {
+    list.innerHTML = '<div class="sheet-sub" style="padding:10px 4px">Use the live terminal picker below to browse all models for ' +
+      esc(providerLabel(mpAgent.provider)) + ".</div>";
+    return;
+  }
+  list.innerHTML = rows.map(r =>
+    '<button type="button" class="mp-item' + (r.active ? " active" : "") + '" role="option" data-model="' +
+    escAttr(r.model) + '"><span class="mp-name">' + esc(r.label) +
+    '</span><span class="mp-tag">' + esc(r.tag) + "</span></button>"
+  ).join("");
+  list.querySelectorAll(".mp-item").forEach(btn => {
+    btn.onclick = async () => {
+      const chosen = btn.dataset.model;
+      const target = mpAgent;
+      closeModelPicker();
+      if (!target) return;
+      if (canDirect) {
+        const prefs = loadPrefs();
+        const savedModels = Object.assign({}, prefs.models, { [target.provider]: chosen });
+        savePrefs({ models: savedModels });
+        const ok = await send({ text: "/model " + chosen }, target.pid);
+        if (ok) setStatus("Switched model to " + shortModel(chosen) + " \u2713", "success");
+      } else {
+        openModelMirror(target);
+      }
+    };
+  });
+}
+
+async function openModelPicker(agent) {
+  if (!agent) return;
+  // Older servers without /api/spawn/options go straight to the live TUI mirror.
+  if (!agent.spawn && !spawnSupported && agent.provider != "claude") {
+    openModelMirror(agent);
+    return;
+  }
+  mpAgent = agent;
+  const sub = $("#mpsub");
+  if (sub) {
+    sub.textContent = providerLabel(agent.provider) +
+      (agent.model ? " · Current: " + shortModel(agent.model) : "");
+  }
+  $("#mpsearch").value = "";
+  $("#modelpicker").hidden = false;
+  renderModelPickerList();
+  if (!spawnOptionsCache && (agent.spawn || spawnSupported)) {
+    fetchSpawnOptions().then(() => { if (mpAgent) renderModelPickerList(); }).catch(() => {});
+  }
+}
+
+$("#mpclose").addEventListener("click", closeModelPicker);
+$("#mpsearch").addEventListener("input", renderModelPickerList);
+$("#mptui").addEventListener("click", () => {
+  const target = mpAgent;
+  closeModelPicker();
+  if (target) openModelMirror(target);
+});
+$("#modelpicker").addEventListener("click", e => {
+  if (e.target.id == "modelpicker") closeModelPicker();
+});
+
+// --- T3-Style '+ New Session' Bottom Sheet (#newsession) ---
+let nsState = { provider: "", model: "", cwd: "", host: "", browseDir: "" };
+
+function closeNewSession() {
+  const modal = $("#newsession");
+  if (modal) modal.hidden = true;
+}
+
+function renderNewSessionForm() {
+  const opts = spawnOptionsCache;
+  if (!opts) return;
+  const providers = opts.providers || [];
+  const hosts = opts.hosts || [];
+  const projects = opts.projects || [];
+
+  const provEl = $("#nsproviders");
+  if (!providers.length) {
+    provEl.innerHTML = '<p class="sheet-sub">No supported agent CLIs were found on this Mac.</p>';
+    $("#nsstart").disabled = true;
+    return;
+  }
+  $("#nsstart").disabled = false;
+  if (!providers.some(p => p.id == nsState.provider)) nsState.provider = providers[0].id;
+  const activeProv = providers.find(p => p.id == nsState.provider) || providers[0];
+
+  provEl.innerHTML = providers.map(p =>
+    '<button type="button" class="ns-prov' + (p.id == nsState.provider ? " on" : "") +
+    '" data-provider="' + escAttr(p.id) + '">' + providerLogo(p.id) +
+    "<span>" + esc(p.label) + "</span></button>"
+  ).join("");
+  provEl.querySelectorAll(".ns-prov").forEach(btn => {
+    btn.onclick = () => {
+      nsState.provider = btn.dataset.provider;
+      const prefs = loadPrefs();
+      nsState.model = (prefs.models && prefs.models[nsState.provider]) || "";
+      renderNewSessionForm();
+    };
+  });
+
+  // Models for selected provider
+  const modelSec = $("#nsmodelsec");
+  const modelsEl = $("#nsmodels");
+  if (activeProv.supportsModel) {
+    modelSec.hidden = false;
+    const list = [""].concat(activeProv.models || []);
+    if (nsState.model && !list.includes(nsState.model)) list.push(nsState.model);
+    modelsEl.innerHTML = list.map(m =>
+      '<button type="button" class="ns-chip' + (m == nsState.model ? " on" : "") +
+      '" data-nsmodel="' + escAttr(m) + '">' + esc(m ? shortModel(m) : "Default") + "</button>"
+    ).join("");
+    modelsEl.querySelectorAll(".ns-chip").forEach(btn => {
+      btn.onclick = () => {
+        nsState.model = btn.dataset.nsmodel;
+        renderNewSessionForm();
+      };
+    });
+  } else {
+    modelSec.hidden = true;
+    nsState.model = "";
+  }
+
+  // Recent projects (active agent's folder pre-selected on open)
+  const recEl = $("#nsrecent");
+  recEl.innerHTML = projects.map(p =>
+    '<button type="button" class="ns-proj' + (p.path == nsState.cwd ? " on" : "") +
+    '" data-cwd="' + escAttr(p.path) + '">' +
+    '<span class="ns-proj-name">' + dispTitle(p.name) + "</span>" +
+    '<span class="ns-proj-sub">' + dispPath(p.display) + (p.branch ? " (" + esc(p.branch) + ")" : "") + "</span></button>"
+  ).join("");
+  recEl.querySelectorAll(".ns-proj").forEach(btn => {
+    btn.onclick = () => {
+      nsState.cwd = btn.dataset.cwd;
+      $("#nscwd").value = nsState.cwd;
+      renderNewSessionForm();
+    };
+  });
+
+  // Launch hosts
+  const hostSec = $("#nshostsec");
+  const hostsEl = $("#nshosts");
+  if (hosts.length) {
+    if (!hosts.some(h => h.id == nsState.host)) nsState.host = hosts[0].id;
+    hostSec.hidden = false;
+    hostsEl.innerHTML = hosts.map(h =>
+      '<button type="button" class="ns-chip' + (h.id == nsState.host ? " on" : "") +
+      '" data-host="' + escAttr(h.id) + '">' + esc(h.label) + "</button>"
+    ).join("");
+    hostsEl.querySelectorAll(".ns-chip").forEach(btn => {
+      btn.onclick = () => {
+        nsState.host = btn.dataset.host;
+        renderNewSessionForm();
+      };
+    });
+  } else {
+    hostSec.hidden = true;
+  }
+}
+
+async function browseFolders(dir) {
+  const browser = $("#nsbrowser");
+  const dirsEl = $("#nsdirs");
+  const pathEl = $("#nsbpath");
+  const upBtn = $("#nsup");
+  browser.hidden = false;
+  dirsEl.innerHTML = '<span class="sheet-sub">Loading folders\u2026</span>';
+  try {
+    const data = await fetchSpawnOptions(dir || nsState.cwd || "~");
+    const b = data.browse;
+    if (!b) return;
+    nsState.browseDir = b.current;
+    nsState.cwd = b.current;
+    $("#nscwd").value = b.current;
+    pathEl.textContent = privacyMode ? maskText(b.display) : b.display;
+    upBtn.disabled = !b.parent;
+    upBtn.dataset.parent = b.parent || "";
+    if (!b.dirs.length) {
+      dirsEl.innerHTML = '<span class="sheet-sub">No subfolders here.</span>';
+    } else {
+      dirsEl.innerHTML = b.dirs.map(d =>
+        '<button type="button" class="ns-dir" data-dir="' + escAttr(d.path) + '">' + dispTitle(d.name) + "</button>"
+      ).join("");
+      dirsEl.querySelectorAll(".ns-dir").forEach(btn => {
+        btn.onclick = () => browseFolders(btn.dataset.dir);
+      });
+    }
+    renderNewSessionForm();
+  } catch (e) {
+    dirsEl.innerHTML = '<span class="sheet-sub">Could not open folder: ' + esc(e.message) + "</span>";
+  }
+}
+
+async function openNewSession() {
+  const modal = $("#newsession");
+  if (!modal) return;
+  $("#nsstatus").textContent = "";
+  $("#nsprompt").value = "";
+  $("#nsbrowser").hidden = true;
+  modal.hidden = false;
+  const cur = agents.find(a => a.pid == current);
+  const prefs = loadPrefs();
+  try {
+    const data = await fetchSpawnOptions();
+    const providers = data.providers || [];
+    const projects = data.projects || [];
+    const defaultProvider = (prefs.provider && providers.some(p => p.id == prefs.provider) && prefs.provider)
+      || (cur && providers.some(p => p.id == cur.provider) && cur.provider)
+      || (providers[0] && providers[0].id) || "";
+    const defaultCwd = (cur && cur.cwd) || (projects[0] && projects[0].path) || data.home || "";
+    nsState = {
+      provider: defaultProvider,
+      model: (prefs.models && prefs.models[defaultProvider]) || "",
+      cwd: defaultCwd,
+      host: prefs.host || (data.hosts && data.hosts[0] && data.hosts[0].id) || "",
+      browseDir: defaultCwd,
+    };
+    $("#nscwd").value = nsState.cwd;
+    renderNewSessionForm();
+  } catch (e) {
+    $("#nsstatus").textContent = "Couldn\u2019t load launcher options: " + e.message;
+  }
+}
+
+$("#nscancel").addEventListener("click", closeNewSession);
+$("#newsession").addEventListener("click", e => {
+  if (e.target.id == "newsession") closeNewSession();
+});
+$("#nscwd").addEventListener("input", () => {
+  nsState.cwd = $("#nscwd").value.trim();
+});
+$("#nsbrowsebtn").addEventListener("click", () => {
+  const browser = $("#nsbrowser");
+  if (!browser.hidden) {
+    browser.hidden = true;
+  } else {
+    browseFolders($("#nscwd").value.trim() || nsState.cwd || "~");
+  }
+});
+$("#nsup").addEventListener("click", () => {
+  const parent = $("#nsup").dataset.parent;
+  if (parent) browseFolders(parent);
+});
+$("#nsstart").addEventListener("click", async () => {
+  const cwd = $("#nscwd").value.trim();
+  const prompt = $("#nsprompt").value.trim();
+  if (!nsState.provider) {
+    $("#nsstatus").textContent = "Choose an agent to launch.";
+    return;
+  }
+  if (!cwd) {
+    $("#nsstatus").textContent = "Enter or choose a project folder.";
+    $("#nscwd").focus();
+    return;
+  }
+  const btn = $("#nsstart");
+  btn.disabled = true;
+  btn.textContent = "Starting\u2026";
+  $("#nsstatus").textContent = "";
+  try {
+    const r = await api("/api/spawn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: nsState.provider,
+        cwd,
+        model: nsState.model || null,
+        prompt: prompt || null,
+        host: nsState.host || null,
+      }),
+    });
+    const prefs = loadPrefs();
+    const models = Object.assign({}, prefs.models || {});
+    if (nsState.model) models[nsState.provider] = nsState.model;
+    savePrefs({ provider: nsState.provider, models, host: r.host || nsState.host });
+    closeNewSession();
+    feedback("success");
+    setStatus("Started " + providerLabel(nsState.provider) + " via " + r.host + " \u2713", "success");
+    statusTimer = setTimeout(() => setStatus("", ""), 4000);
+    if (r.pid) {
+      current = r.pid;
+      recentlySpawnedPID = r.pid;
+      recentlySpawnedMeta = {
+        pid: r.pid,
+        provider: nsState.provider,
+        path: cwd,
+        hasPrompt: !!prompt,
+        at: Date.now(),
+      };
+      loadingLog = true;
+      resetTranscript();
+    }
+    if (prompt && !r.promptForwarded) {
+      $("#msg").value = prompt;
+      resizeComposer();
+    }
+    await refreshAgents();
+    if (current) refreshLog().catch(() => {});
+  } catch (e) {
+    feedback("error");
+    let msg = e.message;
+    try { msg = JSON.parse(e.message).error || msg; } catch (_) {}
+    $("#nsstatus").textContent = "Couldn\u2019t start session: " + msg;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Start session";
   }
 });
 
@@ -1698,15 +2814,122 @@ $("#ddbtn").addEventListener("click", e => {
   e.stopPropagation();
   setAgentListOpen(!$("#dd").classList.contains("open"), true);
 });
+$("#dddrawer").addEventListener("click", e => e.stopPropagation());
+$("#ddlist").addEventListener("click", e => {
+  const closeBtn = e.target.closest(".ddclose");
+  if (!closeBtn) return;
+  e.stopPropagation();
+  const pid = Number(closeBtn.dataset.closePid);
+  const target = agents.find(a => a.pid == pid);
+  if (target) {
+    setAgentListOpen(false);
+    showCloseSessionConfirm(target);
+  }
+});
+$("#ddclosebtn").addEventListener("click", () => {
+  setAgentListOpen(false);
+  $("#ddbtn").focus();
+});
+$("#drawernewbtn").addEventListener("click", () => {
+  setAgentListOpen(false);
+  openNewSession();
+});
+$("#ddbackdrop").addEventListener("click", () => setAgentListOpen(false));
+$("#attentionjump").addEventListener("click", () => {
+  const pid = Number($("#attentionjump").dataset.pid);
+  if (!pid || pid == current) return;
+  current = pid;
+  loadingLog = true;
+  resetTranscript();
+  clearPendingImage();
+  renderAgents();
+  renderAttention(agents.find(a => a.pid == current));
+  refreshLog();
+});
 $("#dd").addEventListener("keydown", handleAgentPickerKeydown);
 document.addEventListener("click", () => setAgentListOpen(false));
 window.addEventListener("resize", sizeAgentList);
 window.addEventListener("orientationchange", sizeAgentList);
 if (window.visualViewport) window.visualViewport.addEventListener("resize", sizeAgentList);
 $("#tolatest").addEventListener("click", scrollToLatest);
-$("#log").addEventListener("scroll", () => {
-  if (nearBottom()) $("#tolatest").hidden = true;
-}, { passive: true });
+$("#log").addEventListener("scroll", updateScrollButton, { passive: true });
+
+// Long-press tooltip for icon/action buttons on touch devices (suppresses accidental click on hold).
+(() => {
+  const tip = $("#btntip");
+  if (!tip) return;
+  const TIP_SELECTOR = ".composer button, header button, .mm-head button";
+  let holdTimer = null;
+  let hideTimer = null;
+  let suppressClickUntil = 0;
+  let startX = 0;
+  let startY = 0;
+
+  function hideTip() {
+    clearTimeout(hideTimer);
+    tip.hidden = true;
+  }
+
+  function showTipFor(btn) {
+    const label = btn.getAttribute("title") || btn.getAttribute("aria-label") || "";
+    if (!label) return;
+    clearTimeout(hideTimer);
+    tip.textContent = label;
+    tip.hidden = false;
+    const rect = btn.getBoundingClientRect();
+    const tipW = tip.offsetWidth || 120;
+    const pad = 12;
+    const center = Math.max(pad + tipW / 2, Math.min(window.innerWidth - pad - tipW / 2, rect.left + rect.width / 2));
+    const above = rect.top > 56;
+    tip.style.left = center + "px";
+    tip.style.top = (above ? rect.top - 10 : rect.bottom + 10) + "px";
+    tip.style.transform = above ? "translate(-50%,-100%)" : "translate(-50%,0)";
+    feedback("tap");
+    hideTimer = setTimeout(hideTip, 1800);
+  }
+
+  document.addEventListener("pointerdown", e => {
+    const btn = e.target && e.target.closest ? e.target.closest(TIP_SELECTOR) : null;
+    if (!btn || btn.disabled || btn.id == "send") return;
+    startX = e.clientX;
+    startY = e.clientY;
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      suppressClickUntil = Date.now() + 500;
+      showTipFor(btn);
+    }, 420);
+  }, { passive: true });
+
+  document.addEventListener("pointermove", e => {
+    if (!holdTimer) return;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > 10) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+  }, { passive: true });
+
+  for (const ev of ["pointerup", "pointercancel"]) {
+    document.addEventListener(ev, () => {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }, { passive: true });
+  }
+
+  document.addEventListener("contextmenu", e => {
+    if (e.target && e.target.closest && e.target.closest(TIP_SELECTOR)) e.preventDefault();
+  });
+
+  document.addEventListener("click", e => {
+    if (Date.now() < suppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressClickUntil = 0;
+      return;
+    }
+    if (!tip.hidden) hideTip();
+  }, true);
+})();
 
 $("#enablealerts").addEventListener("click", async () => {
   try {
@@ -1765,21 +2988,63 @@ function goHome() {
   location.replace(location.pathname);
 }
 
+let pendingConfirmAction = null;
+
 function showDisconnectConfirm() {
+  setAgentListOpen(false);
+  $("#confirmtitle").textContent = "Disconnect this device?";
+  $("#confirmbody").textContent = "You\u2019ll return to the connect screen and need Toki\u2019s code or QR to pair again.";
+  $("#confirmok").textContent = "Disconnect";
+  pendingConfirmAction = goHome;
+  $("#confirm").hidden = false;
+  $("#confirmcancel").focus();
+}
+
+function showCloseSessionConfirm(agent) {
+  $("#confirmtitle").textContent = "Close this session?";
+  $("#confirmbody").textContent = "This will stop " + plainTitle(agent.title) + " and close its terminal on your Mac.";
+  $("#confirmok").textContent = "Close session";
+  pendingConfirmAction = async () => {
+    setStatus("Closing session\u2026", "sending");
+    try {
+      const r = await api("/api/close", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pid: agent.pid }),
+      });
+      feedback("success");
+      setStatus("Session closed \u2713", "success");
+      if (current == agent.pid) {
+        current = null;
+        resetTranscript();
+      }
+      await refreshAgents();
+      if (current) refreshLog().catch(() => {});
+    } catch (e) {
+      feedback("error");
+      let msg = e.message;
+      try { msg = JSON.parse(e.message).error || msg; } catch (_) {}
+      setStatus("Couldn\u2019t close session: " + msg, "error");
+    } finally {
+      statusTimer = setTimeout(() => setStatus("", ""), 4000);
+    }
+  };
   $("#confirm").hidden = false;
   $("#confirmcancel").focus();
 }
 
 function hideDisconnectConfirm() {
+  pendingConfirmAction = null;
   $("#confirm").hidden = true;
-  $("#home").focus();
+  $("#ddbtn").focus();
 }
 
 $("#home").addEventListener("click", showDisconnectConfirm);
 $("#confirmcancel").addEventListener("click", hideDisconnectConfirm);
 $("#confirmok").addEventListener("click", () => {
+  const action = pendingConfirmAction;
   hideDisconnectConfirm();
-  goHome();
+  if (action) action();
 });
 $("#confirm").addEventListener("click", e => {
   if (e.target.id == "confirm") hideDisconnectConfirm();
@@ -1799,7 +3064,11 @@ $("#confirm").addEventListener("keydown", e => {
   }
 });
 document.addEventListener("keydown", e => {
-  if (e.key == "Escape" && !$("#confirm").hidden) hideDisconnectConfirm();
+  if (e.key == "Escape") {
+    if (!$("#confirm").hidden) hideDisconnectConfirm();
+    else if (!$("#modelpicker").hidden) closeModelPicker();
+    else if (!$("#newsession").hidden) closeNewSession();
+  }
 });
 $("#pairhome").addEventListener("click", goHome);
 

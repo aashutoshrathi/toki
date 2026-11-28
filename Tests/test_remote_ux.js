@@ -201,12 +201,12 @@ function node(id, dataset = {}) {
   };
 }
 const ids = ["dd", "ddbtn", "ddlist", "terminalkeys", "terminaltoggle", "readonly", "attach",
-  "model", "screen", "modelclose", "expand", "send", "clear", "fileinput", "msg", "composeravatar",
+  "model", "screen", "modelrefresh", "expand", "send", "clear", "fileinput", "msg", "composeravatar",
   "modelmirror", "modelscreen", "mmlabel", "paircode", "manualhost", "manualtoken", "pairstatus"];
 const nodes = Object.fromEntries(ids.map(id => ["#" + id, node(id)]));
 const key = node("key", { key: "enter" });
-const inputIDs = ["attach", "model", "screen", "send", "clear", "fileinput", "msg"];
-const navigationIDs = ["terminaltoggle", "expand", "modelclose"];
+const inputIDs = ["attach", "model", "send", "clear", "fileinput", "msg"];
+const navigationIDs = ["terminaltoggle", "expand", "modelrefresh", "screen"];
 const footerControls = [...inputIDs, ...navigationIDs].map(id => nodes["#" + id]).concat(key);
 document.querySelectorAll = () => footerControls;
 Object.defineProperty(nodes["#ddlist"], "innerHTML", {
@@ -314,6 +314,9 @@ assert.match(html, /id="terminalkeys"[^>]*hidden/);
 run("setTerminalControlsOpen(false); openMirror({pid:11}, 'Live terminal', 'Reading', 250)");
 assert.equal(nodes["#terminalkeys"].hidden, false, "mirroring must reveal the terminal keys");
 assert.equal(nodes["#terminaltoggle"].attrs["aria-expanded"], "true");
+assert.equal(nodes["#screen"].attrs["aria-pressed"], "true", "terminal button must highlight while open");
+run("closeModelMirror()");
+assert.equal(nodes["#screen"].attrs["aria-pressed"], "false", "terminal button highlight clears on collapse");
 run("setTerminalControlsOpen(false)");
 assert.equal(nodes["#terminalkeys"].hidden, true);
 
@@ -325,5 +328,36 @@ assert.equal(nodes["#paircode"].attrs["aria-invalid"], "true");
 assert.equal(nodes["#pairstatus"].textContent, "Enter all six digits.");
 run("setPairStatus('Network unavailable')");
 assert.equal(nodes["#paircode"].attrs["aria-invalid"], "false", "network failures are not invalid codes");
+
+// Mobile redesign contracts: inline model pill + native switcher, + New Session sheet,
+// collapsible tool groups, inline edit diffs, @file & / autocomplete, capability-gated keys,
+// cross-agent attention jump, segmented OTP cells, and touch-visible quota metadata.
+assert.match(html, /id="modelpicker"[^>]*role="dialog"/);
+assert.match(html, /id="newsession"[^>]*role="dialog"/);
+assert.match(html, /id="modellabel"/);
+assert.match(html, /id="attentionjump"/);
+assert.match(html, /id="acmenu"/);
+assert.match(html, /id="keyctrlc"[^>]*data-key="ctrl_c"[^>]*hidden/);
+assert.match(html, /id="keyshifttab"[^>]*data-key="shift_tab"[^>]*hidden/);
+assert.match(html, /id="otpwrap"/);
+assert.match(html, /id="dddrawer"/);
+assert.doesNotMatch(html, /id="modelclose"/);
+assert.doesNotMatch(html, /id="mmkeys"/);
+assert.match(css, /#screen\[aria-pressed="true"\]/);
+assert.match(app, /"\/api\/close"/);
+assert.match(app, /function showCloseSessionConfirm/);
+assert.match(app, /function collapseCompletedTools/);
+assert.match(app, /function renderDiffHTML/);
+assert.match(app, /function openModelPicker/);
+assert.match(app, /function openNewSession/);
+assert.match(app, /function updateAutocomplete/);
+assert.match(app, /"\/api\/spawn"/);
+assert.match(app, /"\/api\/files\?pid="/);
+assert.match(app, /class="u-w-meta"/);
+assert.match(app, /class="code-copy"|closest\("\.code-copy"\)/);
+assert.match(css, /\.tool-group/);
+assert.match(css, /\.code-copy/);
+assert.match(css, /body\.has-alert #log/);
+assert.match(css, /@media\(hover:none\) and \(pointer:coarse\)/);
 
 console.log("remote mobile UX and accessibility tests passed");

@@ -163,6 +163,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             ActiveAgentNavigator.navigate(to: agent)
         }
 
+        RemoteControlServer.shared.onRefreshAgentsRequest = { [weak store] in
+            store?.refreshActiveAgents()
+        }
+
         // The phone gets the same readings from the same publisher, so the two can't drift apart.
         Task { @MainActor in
             for await snapshots in store.$snapshots.values {
