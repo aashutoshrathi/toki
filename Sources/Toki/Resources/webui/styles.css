@@ -308,7 +308,7 @@ body.privacy .eye-off{display:inline}
 .drawer-new{width:100%;box-shadow:0 4px 14px color-mix(in srgb,var(--accent) 28%,transparent)}
 #ddlist{display:none;flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;
         max-height:var(--dd-max,60vh)}
-.drawer #ddlist{max-height:none}
+.drawer #ddlist{display:block;max-height:none}
 #dd.open #ddlist{display:block}
 .drawer-foot{flex:none;padding:10px 12px calc(12px + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
 .drawer-home{width:100%;height:44px;justify-content:flex-start;gap:10px;padding:0 12px;font-size:14px;font-weight:600}
@@ -387,11 +387,11 @@ body.has-alert #log{padding-bottom:10px}
 .shimmer-sub{font-size:11.5px;color:var(--text-3);font-family:ui-monospace,"SF Mono",Menlo,monospace;
              overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .shimmer-bubble{display:flex;flex-direction:column;gap:9px;padding:14px;border-radius:var(--r-lg);
-                background:var(--surface-1);border:1px solid var(--line);max-width:88%;
+                background:var(--surface-1);border:1px solid var(--line);width:88%;max-width:88%;
                 border-bottom-left-radius:var(--tail)}
-.shimmer-bubble.user{margin-left:auto;max-width:70%;background:var(--user-surface);border-color:var(--user-line);
+.shimmer-bubble.user{margin-left:auto;width:70%;max-width:70%;background:var(--user-surface);border-color:var(--user-line);
                      border-bottom-left-radius:var(--r-lg);border-bottom-right-radius:var(--tail)}
-.shimmer-bubble.short{max-width:62%}
+.shimmer-bubble.short{width:62%;max-width:62%}
 .shimmer-line{display:block;height:11px;border-radius:var(--r-pill);
               background:linear-gradient(90deg,var(--surface-2) 20%,var(--surface-3) 50%,var(--surface-2) 80%);
               background-size:220% 100%;animation:tokishimmer 1.45s ease-in-out infinite}
