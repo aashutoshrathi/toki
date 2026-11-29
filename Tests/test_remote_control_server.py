@@ -1454,6 +1454,58 @@ class ModelExtractionTests(unittest.TestCase):
             with mock.patch.object(toki_remote, "HOME", home):
                 self.assertEqual(toki_remote.agy_model(transcript), "gemini-4-neon")
 
+    def test_antigravity_gen_metadata_handles_unexpected_types_and_corrupt_db(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as home:
+            conv_dir = os.path.join(home, ".gemini", "antigravity-cli", "conversations")
+            os.makedirs(conv_dir)
+
+            def make_case(cid, value=None, corrupt=False):
+                logs_dir = os.path.join(home, ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "logs")
+                os.makedirs(logs_dir)
+                transcript = os.path.join(logs_dir, "transcript_full.jsonl")
+                open(transcript, "w").close()
+                db = os.path.join(conv_dir, cid + ".db")
+                if corrupt:
+                    with open(db, "wb") as f:
+                        f.write(b"not a valid sqlite database")
+                else:
+                    con = sqlite3.connect(db)
+                    con.execute("CREATE TABLE gen_metadata (idx INTEGER, data)")
+                    con.execute("INSERT INTO gen_metadata VALUES (1, ?)", (value,))
+                    con.commit()
+                    con.close()
+                return transcript
+
+            int_transcript = make_case("cid-int", 12345)
+            float_transcript = make_case("cid-float", 3.14)
+            null_transcript = make_case("cid-null", None)
+            corrupt_transcript = make_case("cid-corrupt", corrupt=True)
+            text_transcript = make_case("cid-text", "header gemini-3.5-flash-lite active gemini-4-neon-high")
+            blob_transcript = make_case("cid-blob", b"\x00\xffgemini-4-neon")
+
+            with mock.patch.object(toki_remote, "HOME", home):
+                self.assertIsNone(toki_remote.agy_model(int_transcript))
+                self.assertIsNone(toki_remote.agy_model(float_transcript))
+                self.assertIsNone(toki_remote.agy_model(null_transcript))
+                self.assertIsNone(toki_remote.agy_model(corrupt_transcript))
+                self.assertEqual(toki_remote.agy_model(text_transcript), "gemini-4-neon-high")
+                self.assertEqual(toki_remote.agy_model(blob_transcript), "gemini-4-neon")
+
+            # Non-dict and deeply-nested JSONL lines must never crash model extraction.
+            nondict_logs = os.path.join(home, ".gemini", "antigravity-cli", "brain", "cid-nondict", ".system_generated", "logs")
+            os.makedirs(nondict_logs)
+            nondict_transcript = os.path.join(nondict_logs, "transcript.jsonl")
+            with open(nondict_transcript, "w") as f:
+                f.write('[1, 2, 3]\n"plain string"\n42\n' + ("[" * 2000) + "0" + ("]" * 2000) + "\n")
+            with mock.patch.object(toki_remote, "HOME", home):
+                self.assertIsNone(toki_remote.agy_model(nondict_transcript))
+            with open(nondict_transcript, "a") as f:
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-recovered"}) + "\n")
+            with mock.patch.object(toki_remote, "HOME", home):
+                self.assertEqual(toki_remote.agy_model(nondict_transcript), "gemini-4-neon-recovered")
+
 
 class ExtendedMobileBackendTests(unittest.TestCase):
     def setUp(self):
@@ -1641,6 +1693,7 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(code, 200)
             self.assertEqual(res["pid"], 4242)
+            self.assertEqual(res["tty"], "ttys042")
             self.assertEqual(res["host"], "tmux")
             self.assertTrue(res["promptForwarded"])
             # Positional args ensure zero shell interpolation.
@@ -2005,6 +2058,119 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertEqual(res_reused[0]["session"], old_file)
             with toki_remote.SPAWNED_AGENTS_LOCK:
                 self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 0)
+
+    def test_app_managed_backend_identifies_actual_codex_subcommand(self):
+        # Standalone sessions mentioning `app-server` in ordinary args or flag values stay closable.
+        standalone_cmds = [
+            ("codex", "codex fix app-server crash"),
+            ("codex", "codex -m o3 explain app-server"),
+            ("codex", "codex -c model=o3 --search explain app-server"),
+            ("codex", "codex --cd app-server"),
+            ("codex", "codex -C app-server"),
+            ("codex", "codex -p app-server"),
+            ("codex", "codex -i app-server"),
+            ("codex", "codex -- app-server"),
+            ("codex", "codex exec debug app-server"),
+            ("codex", "/Users/me/Application Support/JetBrains/codex fix app-server"),
+            ("codex", "/usr/local/bin/node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js fix app-server"),
+            ("claude", "claude app-server"),
+            ("claude", "claude --model sonnet explain app-server"),
+        ]
+        for idx, (provider, cmd) in enumerate(standalone_cmds, start=9100):
+            row = {"pid": idx, "provider": provider, "tty": "ttys009", "command": cmd}
+            self.assertTrue(toki_remote.agent_can_close(row), f"expected closable: {cmd}")
+
+        # Genuine `app-server` invocations (including global options with spaces, unknown future
+        # flags, variadic `-i`, and space-containing binary paths) stay protected.
+        backend_cmds = [
+            "codex app-server",
+            "codex -c model=o3 --enable unified_exec --no-daemon app-server --listen unix:///tmp/codex.sock",
+            "codex --config=model=o3 -cfoo=bar app-server --stdio",
+            'codex -c foo = "bar" app-server --listen stdio://',
+            'codex -c a=["x", "y"] app-server',
+            "codex --cd /Users/me/My Nonexistent Project app-server",
+            "codex --future-flag val app-server",
+            "codex -i a.png b.png app-server",
+            "codex --image=a.png b.png app-server",
+            "/Users/me/Application Support/JetBrains/codex app-server",
+            "/opt/homebrew/bin/codex-aarch64-apple-darwin -s read-only -a never app-server",
+            "/usr/local/bin/node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js -c a=b app-server --stdio",
+            "/usr/local/bin/node --no-warnings /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js app-server",
+        ]
+        for idx, cmd in enumerate(backend_cmds, start=9200):
+            row = {"pid": idx, "provider": "codex", "tty": None, "command": cmd}
+            self.assertFalse(toki_remote.agent_can_close(row), f"expected protected: {cmd}")
+            with mock.patch.object(toki_remote, "discover_agents", return_value=[row]):
+                res, err, code = toki_remote.close_session(idx)
+                self.assertIsNone(res)
+                self.assertEqual(code, 422)
+
+        # When exact OS argv is available (e.g. macOS KERN_PROCARGS2), argument boundaries containing
+        # spaces are preserved exactly for both protected backends and standalone sessions.
+        spaced_backend_argv = ["codex", "-c", 'shell_environment_policy.inherit = "all"', "app-server", "--stdio"]
+        spaced_backend_row = {"pid": 9301, "provider": "codex", "tty": None, "command": " ".join(spaced_backend_argv)}
+        with mock.patch.object(toki_remote, "_process_argv", return_value=spaced_backend_argv):
+            self.assertFalse(toki_remote.agent_can_close(spaced_backend_row))
+
+        spaced_standalone_argv = ["codex", "--cd", "/Users/me/My Project", "fix app-server crash"]
+        spaced_standalone_row = {"pid": 9302, "provider": "codex", "tty": "ttys009", "command": " ".join(spaced_standalone_argv)}
+        with mock.patch.object(toki_remote, "_process_argv", return_value=spaced_standalone_argv):
+            self.assertTrue(toki_remote.agent_can_close(spaced_standalone_row))
+
+    def test_spawn_options_endpoint_survives_malformed_agy_metadata(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as home:
+            conv_dir = os.path.join(home, ".gemini", "antigravity-cli", "conversations")
+            os.makedirs(conv_dir)
+
+            bad_cid = "bad-conv-id"
+            bad_logs = os.path.join(home, ".gemini", "antigravity-cli", "brain", bad_cid, ".system_generated", "logs")
+            os.makedirs(bad_logs)
+            bad_transcript = os.path.join(bad_logs, "transcript.jsonl")
+            with open(bad_transcript, "w") as f:
+                f.write('[1, 2]\n"not-a-dict"\n')
+            con = sqlite3.connect(os.path.join(conv_dir, bad_cid + ".db"))
+            con.execute("CREATE TABLE gen_metadata (idx INTEGER, data)")
+            con.execute("INSERT INTO gen_metadata VALUES (1, ?)", (98765,))
+            con.commit()
+            con.close()
+
+            good_cid = "good-conv-id"
+            con = sqlite3.connect(os.path.join(conv_dir, good_cid + ".db"))
+            con.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)")
+            con.execute("INSERT INTO gen_metadata VALUES (1, ?)", (b"pro\x00gemini-4-neon-valid",))
+            con.commit()
+            con.close()
+
+            active_agents = [
+                {"pid": 7777, "provider": "antigravity", "session": bad_transcript, "cwd": home},
+            ]
+            captured = {}
+            handler = toki_remote.Handler.__new__(toki_remote.Handler)
+            handler.path = "/api/spawn/options"
+            handler.headers = {"Host": "127.0.0.1:8765"}
+            handler.client_address = ("127.0.0.1", 54321)
+            handler._gate = lambda: True
+            handler._authed = lambda q: True
+            handler._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+
+            def fake_binary(provider_id):
+                return f"/usr/local/bin/{provider_id}" if provider_id in ("claude", "codex", "antigravity") else None
+
+            with mock.patch.object(toki_remote, "HOME", home), \
+                 mock.patch.object(toki_remote, "discover_agents", return_value=active_agents), \
+                 mock.patch.object(toki_remote, "find_provider_binary", side_effect=fake_binary), \
+                 mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": "tmux", "label": "tmux", "background": True}]), \
+                 mock.patch.object(toki_remote, "warm_agy_models_async"), \
+                 mock.patch.object(toki_remote, "codex_recent_files", return_value=[]), \
+                 mock.patch.object(toki_remote, "opencode_query", return_value=[]):
+                handler.do_GET()
+
+            self.assertEqual(captured["code"], 200)
+            by_id = {p["id"]: p for p in captured["obj"]["providers"]}
+            self.assertEqual(set(by_id.keys()), {"claude", "codex", "antigravity"})
+            self.assertIn("gemini-4-neon-valid", by_id["antigravity"]["models"])
 
 
 if __name__ == "__main__":
