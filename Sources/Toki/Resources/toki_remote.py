@@ -2961,9 +2961,12 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     chosen_host = host if isinstance(host, str) and host in host_ids else host_ids[0]
 
     argv = build_provider_command(provider, binary, model=model, prompt=prompt)
-    # Check UTF-8 encoded command size before consuming a rate-limit slot (tmux caps imsg payloads
-    # in bytes, so a long multibyte prompt would otherwise fail with 500 after taking a slot).
-    encoded_bytes = sum(len(arg.encode("utf-8")) + 1 for arg in argv) + len(resolved_cwd.encode("utf-8"))
+    # Check UTF-8 encoding and byte size before consuming a rate-limit slot (unpaired surrogates
+    # would raise UnicodeEncodeError, and multibyte prompts can exceed tmux's imsg byte cap).
+    try:
+        encoded_bytes = sum(len(arg.encode("utf-8")) + 1 for arg in argv) + len(resolved_cwd.encode("utf-8"))
+    except UnicodeEncodeError:
+        return None, "invalid UTF-8 encoding in launch parameters", 400
     if chosen_host == "tmux" and encoded_bytes > MAX_TMUX_CMD_BYTES:
         return None, "prompt is too large in UTF-8 bytes for tmux launch", 413
 
@@ -3107,9 +3110,17 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
                 spawned_pid = pids[-1]
     elif chosen_host == "iterm":
         sh = _login_shell()
-        # iTerm2 splits profile `command` into argv rather than running a shell, so wrap with the
-        # login shell and positional args just like tmux and Ghostty.
-        shell_cmd = shlex.join([sh, "-ilc", 'cd "$1" && shift && exec "$@"', "_", resolved_cwd, *argv])
+        # iTerm2 splits profile `command` into argv and applies backslash unescaping on it, so pass
+        # [cwd, argv] as pure ASCII base64 (zero backslashes/quotes/escapes) decoded inside the
+        # login shell before os.chdir + os.execv.
+        py = sys.executable or "/usr/bin/python3"
+        payload = base64.b64encode(json.dumps([resolved_cwd, argv]).encode("utf-8")).decode("ascii")
+        runner = (
+            f'exec {shlex.quote(py)} -c '
+            '"import base64,json,os,sys;d,a=json.loads(base64.b64decode(sys.argv[1]));os.chdir(d);os.execv(a[0],a)" '
+            '"$1"'
+        )
+        shell_cmd = shlex.join([sh, "-ilc", runner, "_", payload])
         ok = osascript(
             f'tell application id "{ITERM_BUNDLE_ID}"\n'
             f'  if (count of windows) = 0 then\n'
@@ -3209,9 +3220,35 @@ def close_identity(pid, provider, command):
 
 
 def _is_app_managed_backend(command):
-    """True for shared desktop-app backends (Codex/ChatGPT app-server, Zed external agents)."""
-    lowered = (command or "").lower()
-    return ".app/contents/" in lowered or "/zed/external_agents/" in lowered
+    """True for shared desktop-app backends (Codex/ChatGPT app-server, Zed external agents).
+
+    Checks only the executable (or node/bun entrypoint) path so user prompts mentioning
+    `.app/Contents/` never match.
+    """
+    cmd = (command or "").strip()
+    if not cmd:
+        return False
+    parts = cmd.split()
+    first = parts[0].lower()
+    if ".app/contents/" in first or "/zed/external_agents/" in first:
+        return True
+    lowered = cmd.lower()
+    # Handle macOS executable paths containing spaces (e.g. "Application Support/Zed/external_agents/..."
+    # or "/Applications/My App.app/Contents/MacOS/codex") without matching prompt arguments.
+    if lowered.startswith("/") and not os.path.isfile(parts[0]):
+        for marker in (".app/contents/", "/zed/external_agents/"):
+            idx = lowered.find(marker)
+            if idx != -1:
+                prefix = lowered[:idx]
+                if " -" not in prefix and " /" not in prefix:
+                    return True
+    if os.path.basename(first) in ("node", "bun") and len(parts) > 1:
+        rest = lowered[len(first):].lstrip()
+        if rest.startswith("/"):
+            idx = rest.find("/zed/external_agents/")
+            if idx != -1 and " -" not in rest[:idx] and " /" not in rest[:idx]:
+                return True
+    return False
 
 
 def agent_can_close(agent):
@@ -3230,7 +3267,7 @@ def close_session(pid, close_token=None):
     """Safely terminate a standalone agent process and close its pane/block/tab when possible."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None, "invalid session id", 400
-    if close_token is not None and (not isinstance(close_token, str) or not close_token):
+    if close_token is not None and (not isinstance(close_token, str) or not re.fullmatch(r"[0-9a-f]{24}", close_token)):
         return None, "invalid close token", 400
     agent = next((a for a in discover_agents() if a.get("pid") == pid), None)
     if not agent:
@@ -3238,7 +3275,7 @@ def close_session(pid, close_token=None):
     if not agent_can_close(agent):
         return None, "this session is managed by its host app and cannot be closed individually", 422
 
-    # Confirm the live process command still matches the agent (and the exact row the phone saw)
+    # Confirm the live process command still matches the exact row the phone confirmed
     # before closing any pane, block, or sending SIGTERM.
     if close_token is not None:
         cmd_out = shell(["/bin/ps", "-p", str(pid), "-o", "command="], timeout=3)
@@ -3246,8 +3283,7 @@ def close_session(pid, close_token=None):
         if not live_cmd or _is_app_managed_backend(live_cmd) or provider_of(live_cmd) != agent.get("provider"):
             return None, "agent process already changed or exited", 410
         expected_live = close_identity(pid, agent.get("provider"), live_cmd)
-        expected_agent = close_identity(pid, agent.get("provider"), agent.get("command"))
-        if not (secrets.compare_digest(expected_live, close_token) or secrets.compare_digest(expected_agent, close_token)):
+        if not secrets.compare_digest(expected_live, close_token):
             return None, "agent process already changed or exited", 410
 
     closed = False

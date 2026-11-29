@@ -882,7 +882,9 @@ function renderAgents() {
   const list = $("#ddlist");
   const jump = $("#attentionjump");
   const newWrap = $("#drawernew");
-  const focusedPID = list.contains(document.activeElement) ? document.activeElement.dataset.pid : null;
+  const activeEl = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusedClosePID = activeEl && activeEl.dataset ? (activeEl.dataset.closePid || null) : null;
+  const focusedPID = activeEl && activeEl.dataset ? (activeEl.dataset.pid || focusedClosePID) : null;
   const canSpawn = typeof spawnSupported != "undefined" && spawnSupported;
   if (newWrap) newWrap.hidden = !canSpawn;
   if (!agents.length) {
@@ -956,10 +958,14 @@ function renderAgents() {
     btn.focus();
     refreshLog();
   });
-  // Polls replace option nodes. Keep keyboard focus on the same session, or on the selected one
-  // if that session has ended, without stealing focus from the composer or another control.
+  // Polls replace option nodes. Keep keyboard focus on the same session row (or its close button),
+  // or on the selected one if that session has ended, without stealing focus from other controls.
   if (focusedPID && $("#dd").classList.contains("open")) {
-    const item = Array.from(list.querySelectorAll(".dditem")).find(el => el.dataset.pid == focusedPID)
+    const closeEl = focusedClosePID
+      ? Array.from(list.querySelectorAll(".ddclose")).find(el => el.dataset && el.dataset.closePid == focusedClosePID)
+      : null;
+    const item = closeEl
+      || Array.from(list.querySelectorAll(".dditem")).find(el => el.dataset.pid == focusedPID)
       || list.querySelector(".dditem.sel");
     if (item) item.focus({ preventScroll: true });
   }
@@ -1327,6 +1333,7 @@ let spawnSupported = false;
 let spawnProbed = false;
 let spawnOptionsCache = null;
 let pendingSpawnLaunch = null;
+let savedSpawnPrompt = "";
 
 async function fetchSpawnOptions(dir = "") {
   const qs = dir ? "?dir=" + encodeURIComponent(dir) : "";
@@ -1353,18 +1360,22 @@ async function refreshAgents() {
   notifyAttention(agents);
   let switched = false;
   // If a launch returned pid: null (e.g. iTerm/Terminal/Ghostty), wait until the newly spawned
-  // agent appears in /api/agents before switching and filling any unforwarded prompt.
+  // agent in the exact resolved workspace appears in /api/agents before switching and filling any
+  // unforwarded prompt. If it times out, preserve the prompt so the user never loses what they typed.
   if (pendingSpawnLaunch) {
     if (Date.now() - pendingSpawnLaunch.at > 30000) {
+      const expired = pendingSpawnLaunch;
       pendingSpawnLaunch = null;
+      if (expired.prompt) {
+        savedSpawnPrompt = expired.prompt;
+        setStatus("New session didn\u2019t appear yet \u2014 prompt saved in + New session.", "", () => {});
+        statusTimer = setTimeout(() => setStatus("", ""), 10000);
+      }
     } else {
       const spawned = agents.find(a =>
         !pendingSpawnLaunch.knownPids.has(a.pid) &&
         a.provider == pendingSpawnLaunch.provider &&
-        (!pendingSpawnLaunch.cwd || a.cwd == pendingSpawnLaunch.cwd)
-      ) || agents.find(a =>
-        !pendingSpawnLaunch.knownPids.has(a.pid) &&
-        a.provider == pendingSpawnLaunch.provider
+        a.cwd == pendingSpawnLaunch.cwd
       );
       if (spawned) {
         const queuedPrompt = pendingSpawnLaunch.prompt;
@@ -2475,6 +2486,8 @@ function updateAutocomplete() {
   const val = input.value;
   // Slash command mode: leading "/" with no spaces or newlines yet (matches exact "/model" too).
   if (/^\/[a-zA-Z0-9_-]*$/.test(val)) {
+    clearTimeout(acTimer);
+    acReqId++;
     const q = val.toLowerCase();
     const matches = SLASH_SUGGESTIONS.filter(s =>
       (!s.forProviders || s.forProviders.includes(agent.provider)) &&
@@ -2778,8 +2791,13 @@ async function browseFolders(dir) {
 async function openNewSession() {
   const modal = $("#newsession");
   if (!modal) return;
-  $("#nsstatus").textContent = "";
-  $("#nsprompt").value = "";
+  if (savedSpawnPrompt) {
+    $("#nsprompt").value = savedSpawnPrompt;
+    $("#nsstatus").textContent = "Restored your unsent prompt from the previous launch.";
+  } else {
+    $("#nsstatus").textContent = "";
+    $("#nsprompt").value = "";
+  }
   $("#nsbrowser").hidden = true;
   modal.hidden = false;
   const cur = agents.find(a => a.pid == current);
@@ -2860,6 +2878,7 @@ $("#nsstart").addEventListener("click", async () => {
     const models = Object.assign({}, prefs.models || {});
     if (nsState.model) models[nsState.provider] = nsState.model;
     savePrefs({ provider: nsState.provider, models, host: r.host || nsState.host });
+    savedSpawnPrompt = "";
     closeNewSession();
     feedback("success");
     if (r.pid) {
@@ -2870,7 +2889,7 @@ $("#nsstart").addEventListener("click", async () => {
       recentlySpawnedMeta = {
         pid: r.pid,
         provider: nsState.provider,
-        path: cwd,
+        path: r.cwd || cwd,
         hasPrompt: !!(prompt && r.promptForwarded),
         at: Date.now(),
       };
@@ -2883,10 +2902,10 @@ $("#nsstart").addEventListener("click", async () => {
       setStatus("Started " + providerLabel(nsState.provider) + " via " + r.host + " \u2713", "success");
     } else {
       // Do not put an unforwarded prompt into the previous agent's composer; hold it until
-      // the newly launched session appears in /api/agents and we switch to it.
+      // the newly launched session in the exact resolved folder appears in /api/agents.
       pendingSpawnLaunch = {
         provider: nsState.provider,
-        cwd,
+        cwd: r.cwd || cwd,
         prompt: (prompt && !r.promptForwarded) ? prompt : "",
         knownPids,
         at: Date.now(),

@@ -1564,6 +1564,13 @@ class ExtendedMobileBackendTests(unittest.TestCase):
                 with toki_remote.SPAWN_RATE_LOCK:
                     self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
 
+                # Unpaired UTF-16 surrogate in JSON prompt returns 400 cleanly instead of crashing.
+                res, err, code = toki_remote.spawn_session("claude", "/tmp", prompt="bad \ud800 surrogate", host="tmux")
+                self.assertIsNone(res)
+                self.assertEqual(code, 400)
+                with toki_remote.SPAWN_RATE_LOCK:
+                    self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
+
     def test_spawn_session_via_tmux_registers_overlay_and_rate_limits(self):
         with tempfile.TemporaryDirectory() as d:
             tmux_cmds = []
@@ -1669,18 +1676,21 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertEqual(code2, 200)
             self.assertIsNone(res2["pid"])
 
-            # iTerm2 wraps command via login shell positional args (no raw `cd &&`).
+            # iTerm2 passes base64 payload with zero backslashes so iTerm escape parsing cannot mangle \t or \n.
             iterm_scripts = []
+            tricky_prompt = r"Match C:\new\tab\n and 'quotes' $HOME"
             with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
                  mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
                  mock.patch.object(toki_remote, "rex_binary", return_value=None), \
                  mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: p != "/Applications/Ghostty.app"), \
                  mock.patch.object(toki_remote.sys, "platform", "darwin"), \
                  mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (iterm_scripts.append(src), True)[1]):
-                res3, err3, code3 = toki_remote.spawn_session("claude", d, model="sonnet", host="iterm")
+                res3, err3, code3 = toki_remote.spawn_session("claude", d, model="sonnet", prompt=tricky_prompt, host="iterm")
             self.assertIsNone(err3)
             self.assertEqual(code3, 200)
-            self.assertIn('cd "$1" && shift && exec "$@"' .replace('"', '\\"'), iterm_scripts[0])
+            self.assertIn("base64.b64decode", iterm_scripts[0])
+            self.assertNotIn(r"\t", iterm_scripts[0])
+            self.assertNotIn(r"\n", iterm_scripts[0])
 
     def test_close_session_handles_tmux_rex_readonly_process_and_rejects_thread_store(self):
         with toki_remote.CLOSED_PIDS_LOCK:
@@ -1696,17 +1706,36 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertIsNone(res)
             self.assertEqual(code, 422)
 
-        # Shared desktop app backends (.app/Contents/ and Zed external agents) cannot be closed individually.
+        # Shared desktop app backends (.app/Contents/ and Zed external agents) cannot be closed individually,
+        # while a normal CLI whose prompt merely mentions `.app/Contents/` remains closable.
         codex_app = {"pid": 9004, "provider": "codex", "tty": None, "host": "com.openai.chat",
                      "command": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server"}
         zed_ext = {"pid": 9005, "provider": "zed", "tty": None, "host": "dev.zed.Zed",
                    "command": "/Users/me/Library/Application Support/Zed/external_agents/claude/bin/agent"}
+        cli_with_app_prompt = {"pid": 9007, "provider": "claude", "tty": "ttys007",
+                               "command": "claude -- Inspect /Applications/Foo.app/Contents/Info.plist"}
         self.assertFalse(toki_remote.agent_can_close(codex_app))
         self.assertFalse(toki_remote.agent_can_close(zed_ext))
+        self.assertTrue(toki_remote.agent_can_close(cli_with_app_prompt))
         with mock.patch.object(toki_remote, "discover_agents", return_value=[codex_app]):
             res, err, code = toki_remote.close_session(9004)
             self.assertIsNone(res)
             self.assertEqual(code, 422)
+
+        # Non-ASCII or malformed close_token returns 400 (never TypeError from compare_digest).
+        for bad_tok in ("not-hex", "é" * 24, "0123456789abcdef"):
+            res, err, code = toki_remote.close_session(9003, close_token=bad_tok)
+            self.assertIsNone(res)
+            self.assertEqual(code, 400)
+
+        # Even if discover_agents still had the old command, close_token is verified strictly against live ps.
+        stale_token = toki_remote.close_identity(9003, "codex", "/opt/homebrew/bin/codex")
+        stale_row = {"pid": 9003, "provider": "codex", "tty": None, "command": "/opt/homebrew/bin/codex"}
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[stale_row]), \
+             mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex --recycled\n"):
+            res, err, code = toki_remote.close_session(9003, close_token=stale_token)
+        self.assertIsNone(res)
+        self.assertEqual(code, 410)
 
         # Agent in tmux inside Rex: if tmux kill-pane fails, must NOT fall through to `rex block close`.
         tmux_in_rex = {
