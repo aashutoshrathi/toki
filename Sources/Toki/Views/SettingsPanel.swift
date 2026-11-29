@@ -416,8 +416,30 @@ struct SettingsPanel: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(updateChecker.isChecking)
+                    .disabled(updateChecker.isChecking || updateChecker.isInstalling || updateChecker.isSwitchingCask)
                     .pointerOnHover()
+                }
+                .padding(8)
+                .settingsCard()
+
+                HStack(spacing: 8) {
+                    cardLabel(
+                        icon: "arrow.down.circle",
+                        iconColor: .blue,
+                        title: "Automatically install updates",
+                        subtitle: "Install and restart without asking. Follows the \(updateChecker.channel.displayName) channel."
+                    )
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { updateChecker.automaticUpdatesEnabled },
+                        set: { updateChecker.setAutomaticUpdatesEnabled($0) }
+                    ))
+                    .accessibilityLabel("Automatically install updates")
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(updateChecker.isInstalling || updateChecker.isSwitchingCask)
+                    .accessibilityIdentifier("AutomaticallyInstallUpdatesToggle")
                 }
                 .padding(8)
                 .settingsCard()
@@ -442,15 +464,13 @@ struct SettingsPanel: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .fixedSize()
-                    .disabled(updateChecker.isSwitchingCask)
+                    .disabled(updateChecker.isSwitchingCask || updateChecker.isInstalling)
                     .pointerOnHover()
                 }
                 .padding(8)
                 .settingsCard()
 
-                if let update = updateChecker.availableUpdate {
-                    UpdateAvailableBanner(update: update, updateChecker: updateChecker)
-                }
+                UpdateStatusBanners(updateChecker: updateChecker)
 
                 sectionHeader("Advanced")
 
@@ -488,6 +508,7 @@ struct SettingsPanel: View {
 
     // Status line shown as the App updates card's subtitle.
     private var appUpdatesStatus: String {
+        if updateChecker.isInstalling { return "Installing update…" }
         if updateChecker.isChecking { return "Checking GitHub…" }
         if let message = updateChecker.checkMessage { return message }
         if updateChecker.lastCheckedAt != nil { return "Checked." }
