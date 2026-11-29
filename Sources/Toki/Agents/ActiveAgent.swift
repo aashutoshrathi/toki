@@ -665,12 +665,12 @@ enum ActiveAgentScanner {
             directory: cwd,
             chatTitle: isClaude
                 ? t3Thread?.title ?? session.flatMap(AgentSessionResolver.claudeTitle(of:))
-                : AgentSessionResolver.chatTitle(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime),
+                : AgentSessionResolver.chatTitle(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
             hostApp: context.hostApp,
             hostProcessID: context.hostProcessID,
             lastActivity: isClaude
                 ? session?.modified
-                : AgentSessionResolver.lastActivity(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime),
+                : AgentSessionResolver.lastActivity(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
             processID: c.pid,
             runtime: c.runtime,
             terminalTTY: c.tty,
@@ -684,7 +684,7 @@ enum ActiveAgentScanner {
                 : AgentSessionResolver.attention(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime),
             sessionPath: isClaude
                 ? session?.path
-                : AgentSessionResolver.sessionPath(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime),
+                : AgentSessionResolver.sessionPath(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
             branch: context.branch,
             worktree: context.worktree,
             t3Thread: t3Thread,

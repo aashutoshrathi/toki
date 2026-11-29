@@ -94,4 +94,12 @@ assert.equal(renderMarkdown.linkify(""), "");
 assert.doesNotMatch(renderMarkdown.linkify("<script>alert(1)</script>"), /<script>/);
 assert.doesNotMatch(renderMarkdown.linkify("javascript:alert(1)"), /<a /);
 
+// Fenced code blocks render a header with language tag and a one-tap Copy button, with escaping preserved.
+const fenced = renderMarkdown("```swift\nlet x = \"<tag>\"\n```");
+assert.match(fenced, /class="code-block"/);
+assert.match(fenced, /<span class="code-lang">swift<\/span>/);
+assert.match(fenced, /class="code-copy"/);
+assert.match(fenced, /<pre><code>let x = &quot;&lt;tag&gt;&quot;\n<\/code><\/pre>/);
+assert.doesNotMatch(fenced, /<tag>/);
+
 console.log("markdown table and link tests passed");

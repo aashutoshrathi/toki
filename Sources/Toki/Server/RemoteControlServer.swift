@@ -198,6 +198,7 @@ final class RemoteControlServer: ObservableObject {
     private var tunnelProcess: Process?
     var onResetRequest: ((String) -> Void)?
     var onOpenRequest: ((Int32) -> Void)?
+    var onRefreshAgentsRequest: (() -> Void)?
 
     private convenience init() {
         self.init(tailscaleStatusReader: { port in
@@ -700,6 +701,7 @@ final class RemoteControlServer: ObservableObject {
                 "title": agent.title,
                 "tty": agent.terminalTTY.map { $0 as Any } ?? NSNull(),
                 "host": agent.hostApp.map { $0.bundleID as Any } ?? NSNull(),
+                "hostName": agent.hostApp.map { $0.displayName as Any } ?? NSNull(),
                 "session": agent.sessionPath.map { $0 as Any } ?? NSNull(),
                 // A thread-store row has no process for the companion server to find in `ps`, so
                 // it says so rather than being dropped as a PID that has gone away.
@@ -763,6 +765,10 @@ final class RemoteControlServer: ObservableObject {
         return id
     }
 
+    nonisolated static func parseRefreshAgentsLine(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines) == "refresh_agents=1"
+    }
+
     nonisolated static func parseDeviceLine(_ text: String) -> [PairedDevice]? {
         guard text.hasPrefix("devices=") else { return nil }
         let payload = Data(text.dropFirst("devices=".count).utf8)
@@ -796,6 +802,10 @@ final class RemoteControlServer: ObservableObject {
         }
         if let pid = Self.parseOpenLine(text) {
             onOpenRequest?(pid)
+            return
+        }
+        if Self.parseRefreshAgentsLine(text) {
+            onRefreshAgentsRequest?()
             return
         }
         if token == nil, let range = text.range(of: "token=") {
