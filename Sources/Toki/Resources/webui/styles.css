@@ -659,6 +659,21 @@ footer:has(#modelmirror:not([hidden])) .keys button{min-height:38px;font-size:14
               display:flex;align-items:center;justify-content:center;font-size:13px;line-height:1}
 body.uploading #alert button{pointer-events:none;opacity:.5}
 
+/* Held Launch Prompt Recovery Bar */
+#heldprompt{flex:none;display:flex;align-items:center;gap:8px;margin-bottom:8px;padding:7px 8px 7px 12px;
+            border-radius:var(--r);background:var(--surface-2);border:1px solid var(--accent-line);
+            box-shadow:0 4px 14px var(--shadow);font-size:12.5px}
+#heldprompt[hidden]{display:none}
+.hp-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.hp-lbl{font-size:11px;font-weight:650;color:var(--accent-2);letter-spacing:.01em}
+.hp-txt{color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hp-act{flex:none;height:30px;min-height:30px;padding:0 11px;border-radius:var(--r-pill);
+        background:var(--accent);border:0;color:#fff;font-size:12px;font-weight:650}
+.hp-act:active{background:var(--accent-2)}
+.hp-x{flex:none;width:28px;min-width:28px;height:28px;min-height:28px;padding:0;border-radius:50%;
+      background:var(--surface-3);border:1px solid var(--line);color:var(--text-2);
+      display:inline-flex;align-items:center;justify-content:center;font-size:11.5px;line-height:1}
+
 /* Composer Card (floating pill pinned at the bottom of footer) */
 input{flex:1;padding:11px;border-radius:var(--r-sm);background:var(--surface-2);color:var(--text);
       border:1px solid var(--line);font-size:16px}

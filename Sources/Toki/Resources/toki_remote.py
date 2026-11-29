@@ -9,6 +9,8 @@ server on a trusted network.
 import argparse
 import base64
 import binascii
+import ctypes
+import ctypes.util
 import hashlib
 import ipaddress
 import json
@@ -20,6 +22,7 @@ import shutil
 import signal
 import socketserver
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -1142,9 +1145,11 @@ def jsonl_lines(path, offset):
         if not raw.strip():
             continue
         try:
-            out.append(json.loads(raw))
-        except ValueError:
+            obj = json.loads(raw)
+        except (ValueError, RecursionError):
             continue
+        if isinstance(obj, dict):
+            out.append(obj)
     return out, offset + consumed
 
 
@@ -1598,11 +1603,17 @@ def agy_model(session_path):
             row = con.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
         finally:
             con.close()
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError, ValueError):
         return None
     if not row or row[0] is None:
         return None
-    blob = row[0] if isinstance(row[0], str) else row[0].decode("utf-8", "replace")
+    raw = row[0]
+    if isinstance(raw, str):
+        blob = raw
+    elif isinstance(raw, (bytes, bytearray, memoryview)):
+        blob = bytes(raw).decode("utf-8", "replace")
+    else:
+        return None
     matches = AGY_MODEL_RE.findall(blob)
     return matches[-1] if matches else None
 
@@ -3283,6 +3294,7 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     return {
         "ok": True,
         "pid": spawned_pid,
+        "tty": spawned_tty,
         "provider": provider,
         "cwd": resolved_cwd,
         "display": display_path(resolved_cwd),
@@ -3338,22 +3350,214 @@ def close_identity(pid, provider, command):
     return hashlib.sha256(raw).hexdigest()[:24]
 
 
-def _is_app_managed_backend(command):
+_CODEX_VALUE_FLAGS = frozenset({
+    "-c", "--config",
+    "--enable", "--disable",
+    "--remote", "--remote-auth-token-env",
+    "-i", "--image",
+    "-m", "--model",
+    "--local-provider",
+    "-p", "--profile",
+    "-s", "--sandbox",
+    "-C", "--cd", "--cwd",
+    "--add-dir",
+    "-a", "--ask-for-approval", "--approval-mode",
+    "--color",
+})
+_CODEX_SPACED_VALUE_FLAGS = frozenset({
+    "-c", "--config",
+    "-C", "--cd", "--cwd", "--add-dir",
+    "-i", "--image",
+    "-p", "--profile",
+    "--remote",
+})
+_CODEX_VARIADIC_FLAGS = frozenset({"-i", "--image"})
+_CODEX_BOOL_FLAGS = frozenset({
+    "--strict-config",
+    "--oss",
+    "--approve-for-me",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust",
+    "--worktree",
+    "--search",
+    "--no-alt-screen",
+    "--no-daemon",
+    "--full-auto",
+    "--yolo",
+    "-h", "--help",
+    "-V", "--version",
+})
+_LIBC = None
+
+
+def _process_argv(pid):
+    """Best-effort read of exact OS argv for `pid` to preserve argument boundaries containing spaces."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        global _LIBC
+        try:
+            if _LIBC is None:
+                lib_path = ctypes.util.find_library("c")
+                if not lib_path:
+                    return None
+                _LIBC = ctypes.CDLL(lib_path)
+            mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN=1, KERN_PROCARGS2=49
+            size = ctypes.c_size_t(0)
+            if _LIBC.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            if _LIBC.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+                return None
+            raw = buf.raw[:size.value]
+            argc = struct.unpack("i", raw[:4])[0]
+            if argc <= 0 or argc > 4096:
+                return None
+            rest = raw[4:]
+            pos = rest.find(b"\x00")
+            if pos == -1:
+                return None
+            while pos < len(rest) and rest[pos] == 0:
+                pos += 1
+            args = []
+            for _ in range(argc):
+                end = rest.find(b"\x00", pos)
+                if end == -1:
+                    break
+                args.append(rest[pos:end].decode("utf-8", "replace"))
+                pos = end + 1
+            return args or None
+        except Exception:
+            return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        parts = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
+        return parts or None
+    except OSError:
+        return None
+
+
+def _matching_process_argv(pid, command):
+    """Return exact live argv for `pid` only when it matches `command` (avoids stale/synthetic PIDs)."""
+    argv = _process_argv(pid)
+    if not argv:
+        return None
+    cmd = (command or "").strip()
+    if cmd and " ".join(argv).strip() != cmd:
+        return None
+    return argv
+
+
+def _has_bare_app_server_before_sep(tokens):
+    for t in tokens:
+        if t == "--":
+            return False
+        if t.lower() == "app-server":
+            return True
+    return False
+
+
+def _ambiguous_codex_value(flag, rest, exact_argv):
+    if not _has_bare_app_server_before_sep(rest):
+        return False
+    if flag in _CODEX_VARIADIC_FLAGS:
+        return True
+    return not exact_argv and flag in _CODEX_SPACED_VALUE_FLAGS
+
+
+def _codex_subcommand(parts, exact_argv=False):
+    """Return the Codex CLI subcommand (first positional token before `--`), or None."""
+    if not parts:
+        return None
+    exe = os.path.basename(parts[0]).lower()
+    if exe == "codex" or exe.startswith("codex-"):
+        args = parts[1:]
+    elif exe in ("node", "bun"):
+        idx = 1
+        while idx < len(parts) and parts[idx].startswith("--") and parts[idx] != "--":
+            idx += 1
+        if idx >= len(parts):
+            return None
+        script = parts[idx].lower()
+        if "/@openai/codex/" not in script and os.path.basename(script) not in ("codex", "codex.js", "codex.mjs", "codex.cjs"):
+            return None
+        args = parts[idx + 1:]
+    elif not exact_argv and parts[0].startswith("/") and not os.path.isfile(parts[0]):
+        args = None
+        for idx in range(1, len(parts)):
+            if parts[idx].startswith("-"):
+                break
+            base = os.path.basename(parts[idx]).lower()
+            if base == "codex" or base.startswith("codex-"):
+                args = parts[idx + 1:]
+                break
+        if args is None:
+            return None
+    else:
+        return None
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return None
+        if tok.startswith("-") and tok != "-":
+            if "=" in tok:
+                flag = tok.partition("=")[0]
+                i += 1
+                if _ambiguous_codex_value(flag, args[i:], exact_argv):
+                    return "app-server"
+                continue
+            if tok in _CODEX_VALUE_FLAGS:
+                i += 2
+                if _ambiguous_codex_value(tok, args[i:], exact_argv):
+                    return "app-server"
+                continue
+            if tok in _CODEX_BOOL_FLAGS:
+                i += 1
+                continue
+            if not tok.startswith("--") and len(tok) > 2 and tok[:2] in _CODEX_VALUE_FLAGS:
+                i += 1
+                if _ambiguous_codex_value(tok[:2], args[i:], exact_argv):
+                    return "app-server"
+                continue
+            i += 1
+            if _has_bare_app_server_before_sep(args[i:]):
+                return "app-server"
+            continue
+        return tok.lower()
+    return None
+
+
+def _is_app_managed_backend(command, argv=None):
     """True for shared desktop-app backends (Codex/ChatGPT app-server, Zed external agents).
 
-    Refuses any `app-server` subcommand regardless of install path, and checks only the executable
-    (or node/bun entrypoint) path for `.app/Contents/` or `/zed/external_agents/` so user prompts
+    Identifies the actual Codex subcommand (using exact `argv` when available, or failing closed on
+    ambiguous flattened `ps` flags before `--`), and checks only the executable (or node/bun
+    entrypoint) path for `.app/Contents/` or `/zed/external_agents/` so ordinary user arguments
     mentioning those strings never match.
     """
+    if argv:
+        if _codex_subcommand(argv, exact_argv=True) == "app-server":
+            return True
+        first_arg = argv[0].lower()
+        if ".app/contents/" in first_arg or "/zed/external_agents/" in first_arg:
+            return True
+        if os.path.basename(first_arg) in ("node", "bun") and len(argv) > 1:
+            idx = 1
+            while idx < len(argv) and argv[idx].startswith("--") and argv[idx] != "--":
+                idx += 1
+            if idx < len(argv):
+                script = argv[idx].lower()
+                if ".app/contents/" in script or "/zed/external_agents/" in script:
+                    return True
+        return False
     cmd = (command or "").strip()
     if not cmd:
         return False
-    # Check subcommand before any `--` prompt separator (e.g. `codex app-server --listen ...`
-    # or `codex -c ... app-server ...`), regardless of where the binary is installed.
-    head_tokens = cmd.split(" -- ", 1)[0].split()
-    if any(tok.lower() == "app-server" for tok in head_tokens[1:]):
-        return True
     parts = cmd.split()
+    if _codex_subcommand(parts, exact_argv=False) == "app-server":
+        return True
     first = parts[0].lower()
     if ".app/contents/" in first or "/zed/external_agents/" in first:
         return True
@@ -3384,7 +3588,8 @@ def agent_can_close(agent):
         return False
     if agent.get("process") is False:
         return False
-    if _is_app_managed_backend(agent.get("command")):
+    cmd = agent.get("command")
+    if _is_app_managed_backend(cmd, argv=_matching_process_argv(pid, cmd)):
         return False
     return True
 
@@ -3406,7 +3611,8 @@ def close_session(pid, close_token=None):
     if close_token is not None:
         cmd_out = shell(["/bin/ps", "-p", str(pid), "-o", "command="], timeout=3)
         live_cmd = (cmd_out or "").strip()
-        if not live_cmd or _is_app_managed_backend(live_cmd) or provider_of(live_cmd) != agent.get("provider"):
+        live_argv = _matching_process_argv(pid, live_cmd)
+        if not live_cmd or _is_app_managed_backend(live_cmd, argv=live_argv) or provider_of(live_cmd) != agent.get("provider"):
             return None, "agent process already changed or exited", 410
         expected_live = close_identity(pid, agent.get("provider"), live_cmd)
         if not secrets.compare_digest(expected_live, close_token):
@@ -3459,7 +3665,8 @@ def close_session(pid, close_token=None):
     if not closed:
         cmd_out = shell(["/bin/ps", "-p", str(pid), "-o", "command="], timeout=3)
         current_cmd = (cmd_out or "").strip()
-        if not current_cmd or _is_app_managed_backend(current_cmd) or provider_of(current_cmd) != agent.get("provider"):
+        current_argv = _matching_process_argv(pid, current_cmd)
+        if not current_cmd or _is_app_managed_backend(current_cmd, argv=current_argv) or provider_of(current_cmd) != agent.get("provider"):
             return None, "agent process already changed or exited", 410
         try:
             os.kill(pid, signal.SIGTERM)

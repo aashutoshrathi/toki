@@ -952,6 +952,7 @@ function renderAgents() {
     if (typeof loadingLog != "undefined") loadingLog = true;
     resetTranscript();
     clearPendingImage();  // Attachments are agent-scoped.
+    if (typeof restoreHeldPromptFor == "function") restoreHeldPromptFor(current);
     setAgentListOpen(false);
     renderAgents();
     if (typeof renderAttention == "function") renderAttention(agents.find(x => x.pid == current));
@@ -1051,10 +1052,11 @@ function updateComposer(agent) {
   if (!writable || (modelMirror && (!agent || modelMirror.pid != agent.pid))) closeModelMirror();
   document.querySelectorAll("footer button,footer input,footer textarea").forEach(el => {
     // Layout and mirror toggling do not deliver terminal input and remain available during a send.
-    if (["terminaltoggle", "expand", "modelrefresh"].includes(el.id)) el.disabled = false;
+    if (["terminaltoggle", "expand", "modelrefresh", "helduse", "helddismiss"].includes(el.id)) el.disabled = false;
     else if (el.id == "screen") el.disabled = !(canMirror || modelMirror);
     else el.disabled = !enabled;
   });
+  if (typeof renderHeldPromptBar == "function") renderHeldPromptBar(agent ? agent.pid : null);
   // The avatar names who the reply is going to, which the placeholder alone never did once
   // more than one agent was running.
   $("#composeravatar").innerHTML = agent ? providerLogo(agent.provider) : "";
@@ -1334,6 +1336,115 @@ let spawnProbed = false;
 let spawnOptionsCache = null;
 let pendingSpawnLaunch = null;
 let savedSpawnPrompt = "";
+let savedSpawnPrompts = [];
+let heldSessionPrompts = new Map();
+let heldBarSig = null;
+
+function hasComposerText() {
+  const msg = $("#msg");
+  return !!(msg && msg.value && msg.value.trim());
+}
+
+function hasComposerDraft() {
+  return hasComposerText() || !!(typeof pendingImage != "undefined" && pendingImage);
+}
+
+function queueSavedSpawnPrompt(prompt, notify = false) {
+  const clean = (prompt || "").trim();
+  if (!clean) return;
+  if (!savedSpawnPrompts.includes(clean)) savedSpawnPrompts.push(clean);
+  savedSpawnPrompt = savedSpawnPrompts[0] || "";
+  if (notify) {
+    setStatus("Session closed before its launch prompt was used \u2014 saved in + New session.", "", () => {});
+    statusTimer = setTimeout(() => setStatus("", ""), 10000);
+  }
+}
+
+function consumeSavedSpawnPrompt() {
+  if (savedSpawnPrompts.length) savedSpawnPrompts.shift();
+  savedSpawnPrompt = savedSpawnPrompts[0] || "";
+}
+
+function renderHeldPromptBar(pid = current) {
+  const bar = $("#heldprompt");
+  if (!bar) return;
+  const held = pid != null ? heldSessionPrompts.get(pid) : null;
+  if (!held || !held.prompt) {
+    if (heldBarSig !== null) {
+      heldBarSig = null;
+      bar.hidden = true;
+      bar.innerHTML = "";
+    }
+    return;
+  }
+  const hasText = hasComposerText();
+  const masked = !!(typeof privacyMode != "undefined" && privacyMode);
+  const sig = pid + "\0" + held.prompt + "\0" + (hasText ? 1 : 0) + "\0" + (masked ? 1 : 0);
+  if (heldBarSig === sig) return;
+  heldBarSig = sig;
+  const preview = (masked && typeof maskText == "function") ? maskText(held.prompt) : held.prompt;
+  bar.hidden = false;
+  bar.innerHTML =
+    '<div class="hp-body">' +
+      '<span class="hp-lbl">Held launch prompt</span>' +
+      '<span class="hp-txt">' + esc(preview) + '</span>' +
+    '</div>' +
+    '<button type="button" id="helduse" class="hp-act">' + (hasText ? "Swap draft" : "Use prompt") + '</button>' +
+    '<button type="button" id="helddismiss" class="hp-x" aria-label="Dismiss held launch prompt" title="Dismiss held launch prompt">&#10005;</button>';
+  const useBtn = bar.querySelector("#helduse");
+  if (useBtn) {
+    useBtn.onclick = e => {
+      e.stopPropagation();
+      feedback("tap");
+      const entry = heldSessionPrompts.get(pid);
+      if (!entry || current != pid) return;
+      const msg = $("#msg");
+      const prevText = msg ? (msg.value || "") : "";
+      if (prevText.trim()) {
+        heldSessionPrompts.set(pid, Object.assign({}, entry, { prompt: prevText }));
+      } else {
+        heldSessionPrompts.delete(pid);
+      }
+      if (msg) {
+        msg.value = entry.prompt;
+        if (typeof resizeComposer == "function") resizeComposer();
+        if (msg.focus) msg.focus();
+      }
+      renderHeldPromptBar(pid);
+    };
+  }
+  const xBtn = bar.querySelector("#helddismiss");
+  if (xBtn) {
+    xBtn.onclick = e => {
+      e.stopPropagation();
+      feedback("tap");
+      heldSessionPrompts.delete(pid);
+      renderHeldPromptBar(pid);
+    };
+  }
+}
+
+function restoreHeldPromptFor(pid) {
+  const held = pid != null ? heldSessionPrompts.get(pid) : null;
+  const msg = $("#msg");
+  if (held && held.prompt && msg && !hasComposerDraft()) {
+    heldSessionPrompts.delete(pid);
+    msg.value = held.prompt;
+    if (typeof resizeComposer == "function") resizeComposer();
+  }
+  renderHeldPromptBar(pid);
+}
+
+function findStartupHandoff(meta, excludePid) {
+  if (!meta || !meta.tty || (Date.now() - meta.at > 60000)) return null;
+  return agents.find(a =>
+    a.pid != excludePid &&
+    a.tty == meta.tty &&
+    a.provider == meta.provider &&
+    (!meta.cwd || a.cwd == meta.cwd) &&
+    !heldSessionPrompts.has(a.pid)
+  ) || null;
+}
 
 async function fetchSpawnOptions(dir = "") {
   const qs = dir ? "?dir=" + encodeURIComponent(dir) : "";
@@ -1356,18 +1467,50 @@ async function refreshAgents() {
   agents = await api("/api/agents");
   if (agents.some(a => a.spawn)) spawnSupported = true;
   else if (!agents.length && !spawnProbed) probeSpawnSupport();
-  const prev = current;
+  let prev = current;
   notifyAttention(agents);
+  const livePids = new Set(agents.map(a => a.pid));
+  // Follow launcher PID handoffs (e.g. tmux pane shell PID -> agent PID on the same TTY + cwd).
+  if (typeof recentlySpawnedMeta != "undefined" && recentlySpawnedMeta &&
+      recentlySpawnedMeta.pid == prev && !livePids.has(prev)) {
+    const handed = findStartupHandoff(recentlySpawnedMeta, prev);
+    if (handed) {
+      if (heldSessionPrompts.has(prev)) {
+        const entry = heldSessionPrompts.get(prev);
+        heldSessionPrompts.delete(prev);
+        heldSessionPrompts.set(handed.pid, Object.assign({}, entry, { tty: handed.tty || entry.tty }));
+      }
+      current = handed.pid;
+      prev = handed.pid;
+      recentlySpawnedPID = handed.pid;
+      recentlySpawnedMeta.pid = handed.pid;
+    }
+  }
+  for (const [pid, entry] of Array.from(heldSessionPrompts.entries())) {
+    if (livePids.has(pid)) {
+      const liveAgent = agents.find(a => a.pid == pid);
+      if (liveAgent && liveAgent.tty && !entry.tty) entry.tty = liveAgent.tty;
+      continue;
+    }
+    const handed = findStartupHandoff(entry, pid);
+    heldSessionPrompts.delete(pid);
+    if (handed) {
+      heldSessionPrompts.set(handed.pid, Object.assign({}, entry, { tty: handed.tty || entry.tty }));
+      if (current == pid) {
+        current = handed.pid;
+        prev = handed.pid;
+      }
+    } else {
+      queueSavedSpawnPrompt(entry.prompt, true);
+    }
+  }
   let switched = false;
-  // If a launch returned pid: null (e.g. iTerm/Terminal/Ghostty), wait until the newly spawned
-  // agent in the exact resolved workspace appears in /api/agents before switching and filling any
-  // unforwarded prompt. If it times out, preserve the prompt so the user never loses what they typed.
   if (pendingSpawnLaunch) {
     if (Date.now() - pendingSpawnLaunch.at > 30000) {
       const expired = pendingSpawnLaunch;
       pendingSpawnLaunch = null;
       if (expired.prompt) {
-        savedSpawnPrompt = expired.prompt;
+        queueSavedSpawnPrompt(expired.prompt, false);
         setStatus("New session didn\u2019t appear yet \u2014 prompt saved in + New session.", "", () => {});
         statusTimer = setTimeout(() => setStatus("", ""), 10000);
       }
@@ -1380,15 +1523,42 @@ async function refreshAgents() {
       if (spawned) {
         const queuedPrompt = pendingSpawnLaunch.prompt;
         pendingSpawnLaunch = null;
-        current = spawned.pid;
-        loadingLog = true;
-        resetTranscript();
-        clearPendingImage();
-        if (queuedPrompt) {
-          $("#msg").value = queuedPrompt;
-          resizeComposer();
+        if (hasComposerDraft()) {
+          if (queuedPrompt) {
+            heldSessionPrompts.set(spawned.pid, {
+              prompt: queuedPrompt,
+              provider: spawned.provider,
+              cwd: spawned.cwd,
+              tty: spawned.tty || null,
+              at: Date.now(),
+            });
+          }
+          if (prev != null && livePids.has(prev)) {
+            setStatus("New " + providerLabel(spawned.provider) + " session is ready \u2014 kept your draft.", "success", () => {});
+            statusTimer = setTimeout(() => setStatus("", ""), 8000);
+          } else {
+            current = spawned.pid;
+            loadingLog = true;
+            resetTranscript();
+            clearPendingImage();
+            switched = true;
+            if (!hasComposerText() && queuedPrompt) {
+              heldSessionPrompts.delete(spawned.pid);
+              $("#msg").value = queuedPrompt;
+              resizeComposer();
+            }
+          }
+        } else {
+          current = spawned.pid;
+          loadingLog = true;
+          resetTranscript();
+          clearPendingImage();
+          if (queuedPrompt) {
+            $("#msg").value = queuedPrompt;
+            resizeComposer();
+          }
+          switched = true;
         }
-        switched = true;
       }
     }
   }
@@ -1396,9 +1566,11 @@ async function refreshAgents() {
     current = agents[0].pid;
     resetTranscript();
     clearPendingImage();  // Attachments are agent-scoped.
+    restoreHeldPromptFor(current);
     switched = true;
   }
   renderAgents();
+  renderHeldPromptBar(current);
   renderAttention(agents.find(x => x.pid == current));
   if (switched) refreshLog().catch(() => {});
 }
@@ -2195,6 +2367,7 @@ async function submitComposer() {
     if (!caption) return;
     input.value = "";
     resizeComposer();
+    renderHeldPromptBar(current);
     const agent = agents.find(a => a.pid == current);
     if (isSlashCommand(caption) && agent && agent.writable && agent.screen) {
       openCommandMirror(agent, caption, "Running " + caption + ": drive it with the keys below");
@@ -2209,6 +2382,7 @@ async function submitComposer() {
   renderAttachPreview();
   input.value = "";
   resizeComposer();
+  renderHeldPromptBar(current);
   setUploading(true);
   let echoed = false;
   try {
@@ -2418,6 +2592,7 @@ $("#terminaltoggle").addEventListener("click", () => setTerminalControlsOpen($("
 $("#msg").addEventListener("input", () => {
   resizeComposer();
   updateAutocomplete();
+  renderHeldPromptBar(current);
 });
 $("#msg").addEventListener("keydown", e => {
   if (e.key == "Escape" && !$("#acmenu").hidden) {
@@ -2795,7 +2970,9 @@ async function openNewSession() {
   if (!modal) return;
   if (savedSpawnPrompt) {
     $("#nsprompt").value = savedSpawnPrompt;
-    $("#nsstatus").textContent = "Restored your unsent prompt from the previous launch.";
+    $("#nsstatus").textContent = savedSpawnPrompts.length > 1
+      ? "Restored your unsent prompt (" + savedSpawnPrompts.length + " saved)."
+      : "Restored your unsent prompt from the previous launch.";
     restoredSavedPromptInSheet = true;
   } else {
     $("#nsstatus").textContent = "";
@@ -2883,12 +3060,15 @@ $("#nsstart").addEventListener("click", async () => {
     if (nsState.model) models[nsState.provider] = nsState.model;
     savePrefs({ provider: nsState.provider, models, host: r.host || nsState.host });
     if (restoredSavedPromptInSheet) {
-      savedSpawnPrompt = "";
+      consumeSavedSpawnPrompt();
       restoredSavedPromptInSheet = false;
     }
     closeNewSession();
     feedback("success");
     if (r.pid) {
+      if (pendingSpawnLaunch && pendingSpawnLaunch.prompt) {
+        queueSavedSpawnPrompt(pendingSpawnLaunch.prompt, false);
+      }
       pendingSpawnLaunch = null;
       current = r.pid;
       clearPendingImage();
@@ -2896,18 +3076,35 @@ $("#nsstart").addEventListener("click", async () => {
       recentlySpawnedMeta = {
         pid: r.pid,
         provider: nsState.provider,
+        cwd: r.cwd || cwd,
         path: r.cwd || cwd,
+        tty: r.tty || null,
         hasPrompt: !!(prompt && r.promptForwarded),
         at: Date.now(),
       };
       loadingLog = true;
       resetTranscript();
       if (prompt && !r.promptForwarded) {
-        $("#msg").value = prompt;
-        resizeComposer();
+        if (hasComposerText()) {
+          heldSessionPrompts.set(r.pid, {
+            prompt,
+            provider: nsState.provider,
+            cwd: r.cwd || cwd,
+            tty: r.tty || null,
+            at: Date.now(),
+          });
+        } else {
+          $("#msg").value = prompt;
+          resizeComposer();
+        }
       }
+      renderHeldPromptBar(r.pid);
       setStatus("Started " + providerLabel(nsState.provider) + " via " + r.host + " \u2713", "success");
+      statusTimer = setTimeout(() => setStatus("", ""), 4000);
     } else {
+      if (pendingSpawnLaunch && pendingSpawnLaunch.prompt) {
+        queueSavedSpawnPrompt(pendingSpawnLaunch.prompt, false);
+      }
       // Do not put an unforwarded prompt into the previous agent's composer; hold it until
       // the newly launched session in the exact resolved folder appears in /api/agents.
       pendingSpawnLaunch = {
@@ -2922,8 +3119,8 @@ $("#nsstart").addEventListener("click", async () => {
         (pendingSpawnLaunch.prompt ? " — switching once it appears…" : " \u2713"),
         "success"
       );
+      statusTimer = setTimeout(() => setStatus("", ""), 4000);
     }
-    statusTimer = setTimeout(() => setStatus("", ""), 4000);
     await refreshAgents();
     if (current) refreshLog().catch(() => {});
   } catch (e) {
@@ -2999,6 +3196,7 @@ $("#attentionjump").addEventListener("click", () => {
   loadingLog = true;
   resetTranscript();
   clearPendingImage();
+  restoreHeldPromptFor(current);
   renderAgents();
   renderAttention(agents.find(a => a.pid == current));
   refreshLog();
