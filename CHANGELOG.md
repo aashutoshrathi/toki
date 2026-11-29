@@ -2,12 +2,13 @@
 
 ## 3.4.7 - 2026-11-29
 
-One Line: Start and close agent sessions from your phone, in a redesigned Remote Control app.
+One Line: Start and close agent sessions from your phone, with a redesigned Remote Control app and optional automatic updates.
 
 ### Highlights
 - **Remote Control can now start work, not only answer it.** Open a new Claude, Codex, OpenCode, Antigravity, Sarvam or fx session in any project from your phone, watch it come up, and close it when you are done. The companion app is rebuilt around a slide-over session drawer and a floating composer that sits under your thumb.
 
 ### Added
+- **Automatic updates, when you choose.** Enable **Automatically install updates** in Settings > Updates to install releases from your selected Stable or Beta channel and restart without a confirmation prompt. It is off by default. Homebrew installs update through their cask; direct installs use the verified DMG updater. After the new version starts, Toki shows a dismissible success notice and sends a macOS notification when allowed. A failed attempt stops automatic retries for that version and offers manual retry, snooze, or skip.
 - **Start a session from your phone.** **New session** in the drawer lists the agent CLIs installed on this Mac, recent projects with their git branch, a folder browser, and the terminals you can launch into: tmux, Rex, Ghostty, iTerm2, or Terminal. Pick a model and an optional first prompt, and the new agent appears in the list. The prompt and model reach the CLI as separate arguments and are never pasted into a shell command, model names are checked, and launches are limited to five a minute.
 - **Close a session from your phone.** The **✕** on a session closes its tmux pane, Rex block, or Ghostty terminal. For an agent with no closable terminal, Toki ends the process only after it confirms the running command is still the one you saw. Sessions owned by an app, such as the Codex and ChatGPT desktop apps or Zed, have no close button.
 - **A native model picker.** **Model** opens a searchable list of the agent's models on the phone, with the live terminal picker as a fallback when the list is not known.
@@ -24,7 +25,7 @@ One Line: Start and close agent sessions from your phone, in a redesigned Remote
 
 ### Thanks
 
-[@thepushkarp](https://github.com/thepushkarp) designed and built the Remote Control redesign, session launching and closing, the model picker, and the Antigravity session fixes.
+[@thepushkarp](https://github.com/thepushkarp) designed and built the Remote Control redesign, session launching and closing, the model picker, and the Antigravity session fixes, and reviewed automatic-update recovery and lifecycle behavior.
 
 ## 3.4.6 - 2026-11-28
 

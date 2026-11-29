@@ -29,14 +29,15 @@
   </picture>
 </p>
 
-## 3.4.7 - Start sessions from your phone
+## 3.4.7 - Remote sessions and automatic updates
 
-Remote Control can now start work, not only answer it:
+Start work from your phone and let Toki keep itself updated:
 
 - **New sessions:** pick an installed agent, a project, a model, a first prompt and a terminal (tmux, Rex, Ghostty, iTerm2 or Terminal), and start it from your phone.
 - **Close sessions:** end a session's tmux pane, Rex block or Ghostty terminal from the drawer. Sessions owned by an app have no close button.
 - **A redesigned app:** a slide-over session drawer, a floating composer, approvals above the composer, inline diffs, `@` file suggestions and a searchable model picker.
 - **Antigravity:** two sessions in the same folder no longer share a transcript.
+- **Optional automatic updates:** enable the setting to install and restart without asking, follow Stable or Beta, and confirm success after restart. It is off by default.
 
 See the [full 3.4.7 changelog](CHANGELOG.md#347---2026-11-29) for details.
 
