@@ -2482,7 +2482,6 @@ def find_provider_binary(provider):
 def git_branch_of(cwd):
     if not cwd or not os.path.isdir(cwd):
         return None
-    out = shell(["git", "rev-parse", "--abbrev-ref", "HEAD"], timeout=2) if False else None
     try:
         out = subprocess.check_output(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],

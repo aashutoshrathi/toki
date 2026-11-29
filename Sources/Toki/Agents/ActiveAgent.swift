@@ -658,6 +658,10 @@ enum ActiveAgentScanner {
         let c = context.candidate
         let cwd = context.directory
         let isClaude = isClaudeFamily(c.provider)
+        let isAntigravity = c.provider == .antigravity
+        let antigravitySession = isAntigravity
+            ? AgentSessionResolver.antigravitySession(cwd: cwd, pid: c.pid)
+            : nil
         let now = Date()
         return ActiveAgent(
             id: c.pid,
@@ -665,12 +669,16 @@ enum ActiveAgentScanner {
             directory: cwd,
             chatTitle: isClaude
                 ? t3Thread?.title ?? session.flatMap(AgentSessionResolver.claudeTitle(of:))
-                : AgentSessionResolver.chatTitle(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
+                : isAntigravity
+                    ? antigravitySession?.title
+                    : AgentSessionResolver.chatTitle(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
             hostApp: context.hostApp,
             hostProcessID: context.hostProcessID,
             lastActivity: isClaude
                 ? session?.modified
-                : AgentSessionResolver.lastActivity(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
+                : isAntigravity
+                    ? antigravitySession?.lastActive
+                    : AgentSessionResolver.lastActivity(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
             processID: c.pid,
             runtime: c.runtime,
             terminalTTY: c.tty,
@@ -684,7 +692,9 @@ enum ActiveAgentScanner {
                 : AgentSessionResolver.attention(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime),
             sessionPath: isClaude
                 ? session?.path
-                : AgentSessionResolver.sessionPath(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
+                : isAntigravity
+                    ? antigravitySession?.transcriptPath
+                    : AgentSessionResolver.sessionPath(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
             branch: context.branch,
             worktree: context.worktree,
             t3Thread: t3Thread,

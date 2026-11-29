@@ -705,7 +705,19 @@ enum AgentSessionResolver {
         return parseAntigravityConversationID(fromLsofOutput: output)
     }
 
-    private static func newestAntigravitySession(cwd: String?, pid: Int32? = nil) -> (title: String?, lastActive: Date?, transcriptPath: String?)? {
+    /// A resolved Antigravity conversation, carrying title, last-activity and transcript path so
+    /// ActiveAgentScanner resolves lsof, history.jsonl, and conversation_summaries.db once per PID.
+    struct AntigravitySession: Sendable, Equatable {
+        let title: String?
+        let lastActive: Date?
+        let transcriptPath: String?
+    }
+
+    static func antigravitySession(cwd: String?, pid: Int32? = nil) -> AntigravitySession? {
+        newestAntigravitySession(cwd: cwd, pid: pid)
+    }
+
+    private static func newestAntigravitySession(cwd: String?, pid: Int32? = nil) -> AntigravitySession? {
         let base = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.gemini/antigravity-cli"
         let pidConversation = pid.flatMap(antigravityConversationID(forPID:))
 
@@ -742,7 +754,11 @@ enum AgentSessionResolver {
             "\(base)/brain/\(conversation)/.system_generated/logs/transcript.jsonl"
         ]
         let transcriptPath = transcriptCandidates.first { FileManager.default.fileExists(atPath: $0) }
-        return (title, dbModified ?? historyActivity, transcriptPath)
+        return AntigravitySession(
+            title: title,
+            lastActive: dbModified ?? historyActivity,
+            transcriptPath: transcriptPath
+        )
     }
 
     private static func antigravitySummaryTitle(conversation: String) -> String? {
