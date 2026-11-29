@@ -29,18 +29,16 @@
   </picture>
 </p>
 
-## 3.4.6 - The surprise release
+## 3.4.7 - Start sessions from your phone
 
-What began as a fix for missing Sarvam usage grew into a broader release:
+Remote Control can now start work, not only answer it:
 
-- **Rex terminal support:** discover and focus Rex agents, send replies, and mirror their terminal from your phone without macOS Automation or Accessibility permission.
-- **More reliable Remote Control:** prevent duplicate transcript bubbles, improve Claude and Antigravity model badges, and target the right tmux pane, including custom sockets.
-- **Sarvam through OpenCode and T3:** local usage now reaches the Sarvam card and daily analytics without being counted twice under OpenCode.
-- **Smaller Mac downloads:** separate Apple Silicon and Intel DMGs, automatic native-build selection, and a universal fallback for older updaters.
-- **Clearer quotas:** the 5-hour window appears before the 7-day window for Antigravity and Codex.
-- **Provider cleanup:** Gemini CLI support is removed. Existing configs still load, and Antigravity remains supported.
+- **New sessions:** pick an installed agent, a project, a model, a first prompt and a terminal (tmux, Rex, Ghostty, iTerm2 or Terminal), and start it from your phone.
+- **Close sessions:** end a session's tmux pane, Rex block or Ghostty terminal from the drawer. Sessions owned by an app have no close button.
+- **A redesigned app:** a slide-over session drawer, a floating composer, approvals above the composer, inline diffs, `@` file suggestions and a searchable model picker.
+- **Antigravity:** two sessions in the same folder no longer share a transcript.
 
-See the [full 3.4.6 changelog](CHANGELOG.md#346---2026-11-28) for update behavior and compatibility details.
+See the [full 3.4.7 changelog](CHANGELOG.md#347---2026-11-29) for details.
 
 ## What Toki does
 

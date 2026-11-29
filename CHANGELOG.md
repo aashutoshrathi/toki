@@ -1,5 +1,31 @@
 # Changelog
 
+## 3.4.7 - 2026-11-29
+
+One Line: Start and close agent sessions from your phone, in a redesigned Remote Control app.
+
+### Highlights
+- **Remote Control can now start work, not only answer it.** Open a new Claude, Codex, OpenCode, Antigravity, Sarvam or fx session in any project from your phone, watch it come up, and close it when you are done. The companion app is rebuilt around a slide-over session drawer and a floating composer that sits under your thumb.
+
+### Added
+- **Start a session from your phone.** **New session** in the drawer lists the agent CLIs installed on this Mac, recent projects with their git branch, a folder browser, and the terminals you can launch into: tmux, Rex, Ghostty, iTerm2, or Terminal. Pick a model and an optional first prompt, and the new agent appears in the list. The prompt and model reach the CLI as separate arguments and are never pasted into a shell command, model names are checked, and launches are limited to five a minute.
+- **Close a session from your phone.** The **✕** on a session closes its tmux pane, Rex block, or Ghostty terminal. For an agent with no closable terminal, Toki ends the process only after it confirms the running command is still the one you saw. Sessions owned by an app, such as the Codex and ChatGPT desktop apps or Zed, have no close button.
+- **A native model picker.** **Model** opens a searchable list of the agent's models on the phone, with the live terminal picker as a fallback when the list is not known.
+- **`@` file suggestions in the composer.** Typing `@` offers files from the session's project, read from `git ls-files` with a bounded folder walk for projects outside git.
+- **Inline diffs for edits.** Edit and Write approvals show the change as a short red and green diff, and tapping a tool group or tool card opens its parameters and diff.
+
+### Changed
+- **A redesigned Remote Control app.** Sessions move into a left slide-over drawer with terminal badges, **Approve** chips and **Disconnect device** at the bottom. The header shows the session's terminal and the active agent's 5-hour and 7-day quota, with pace and reset times visible without hover. Approval and question cards sit just above a floating composer. Code blocks have a **Copy** button, the keypad adds **Mode** (Shift+Tab) and **^C**, and pairing uses a six-box code entry.
+- **New sessions start clean.** A session started from the phone shows a loading state until its own transcript appears, instead of picking up an older transcript from the same folder.
+- **The new app still works with an older Toki.** A phone that opens the redesigned app against a Mac running an earlier version hides the features that server does not support.
+
+### Fixed
+- **Two Antigravity sessions in the same folder no longer share a transcript.** Toki matches each `agy` process to its own conversation, and Antigravity tool calls show their summaries, parameters and file diffs.
+
+### Thanks
+
+[@thepushkarp](https://github.com/thepushkarp) designed and built the Remote Control redesign, session launching and closing, the model picker, and the Antigravity session fixes.
+
 ## 3.4.6 - 2026-11-28
 
 One Line: The surprise release: Rex terminal support, more reliable Remote Control, Sarvam usage fixes, and smaller Mac downloads.

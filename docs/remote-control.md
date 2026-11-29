@@ -201,6 +201,19 @@ Each agent also shows the model it is currently running as a small badge next to
 from the provider's own session (Antigravity's is best-effort, and a few session kinds such as a
 one-off review run record no model, so the badge is simply omitted there).
 
+### Starting and closing sessions
+
+**New session** in the drawer starts an agent on this Mac. It lists the agent CLIs installed on this
+Mac, recent projects with their git branch, and the terminals you can launch into: tmux, Rex,
+Ghostty, iTerm2, and Terminal. The model and first prompt are passed to the CLI as separate
+arguments and are never pasted into a shell command. Model names are checked, and launches are
+limited to five a minute.
+
+The **✕** on a session closes its tmux pane, Rex block, or Ghostty terminal. For an agent with no
+closable terminal, Toki sends it `SIGTERM`, but only after it confirms the process is still running
+the command the phone saw. Sessions owned by an app, such as the Codex and ChatGPT desktop apps or
+Zed, have no close button, because ending their backend would break the app.
+
 ### The first connection can be blocked by the macOS firewall
 
 macOS prompts once to allow incoming connections for `python3`. If you dismissed that prompt, the
