@@ -3364,7 +3364,13 @@ _CODEX_VALUE_FLAGS = frozenset({
     "-a", "--ask-for-approval", "--approval-mode",
     "--color",
 })
-_CODEX_PATH_FLAGS = frozenset({"-C", "--cd", "--cwd", "--add-dir"})
+_CODEX_SPACED_VALUE_FLAGS = frozenset({
+    "-c", "--config",
+    "-C", "--cd", "--cwd", "--add-dir",
+    "-i", "--image",
+    "-p", "--profile",
+    "--remote",
+})
 _CODEX_VARIADIC_FLAGS = frozenset({"-i", "--image"})
 _CODEX_BOOL_FLAGS = frozenset({
     "--strict-config",
@@ -3452,22 +3458,12 @@ def _has_bare_app_server_before_sep(tokens):
     return False
 
 
-def _has_unclosed_toml(val):
-    if val.count('"') % 2 == 1 or val.count("'") % 2 == 1:
-        return True
-    return val.count("[") > val.count("]") or val.count("{") > val.count("}")
-
-
-def _ambiguous_codex_value(flag, val, rest, exact_argv, inline_eq=False):
+def _ambiguous_codex_value(flag, rest, exact_argv):
     if not _has_bare_app_server_before_sep(rest):
         return False
     if flag in _CODEX_VARIADIC_FLAGS:
         return True
-    if exact_argv:
-        return False
-    if flag in ("-c", "--config"):
-        return (not val if inline_eq else "=" not in val) or val.endswith("=") or _has_unclosed_toml(val)
-    return flag in _CODEX_PATH_FLAGS and val.startswith(("/", "~")) and not os.path.exists(os.path.expanduser(val))
+    return not exact_argv and flag in _CODEX_SPACED_VALUE_FLAGS
 
 
 def _codex_subcommand(parts, exact_argv=False):
@@ -3507,15 +3503,14 @@ def _codex_subcommand(parts, exact_argv=False):
             return None
         if tok.startswith("-") and tok != "-":
             if "=" in tok:
-                flag, _, val = tok.partition("=")
+                flag = tok.partition("=")[0]
                 i += 1
-                if _ambiguous_codex_value(flag, val, args[i:], exact_argv, inline_eq=True):
+                if _ambiguous_codex_value(flag, args[i:], exact_argv):
                     return "app-server"
                 continue
             if tok in _CODEX_VALUE_FLAGS:
-                val = args[i + 1] if i + 1 < len(args) else ""
                 i += 2
-                if _ambiguous_codex_value(tok, val, args[i:], exact_argv):
+                if _ambiguous_codex_value(tok, args[i:], exact_argv):
                     return "app-server"
                 continue
             if tok in _CODEX_BOOL_FLAGS:
@@ -3523,7 +3518,7 @@ def _codex_subcommand(parts, exact_argv=False):
                 continue
             if not tok.startswith("--") and len(tok) > 2 and tok[:2] in _CODEX_VALUE_FLAGS:
                 i += 1
-                if _ambiguous_codex_value(tok[:2], tok[2:], args[i:], exact_argv):
+                if _ambiguous_codex_value(tok[:2], args[i:], exact_argv):
                     return "app-server"
                 continue
             i += 1

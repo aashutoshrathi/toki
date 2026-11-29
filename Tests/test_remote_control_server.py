@@ -2063,32 +2063,38 @@ class ExtendedMobileBackendTests(unittest.TestCase):
         # Standalone sessions mentioning `app-server` in ordinary args or flag values stay closable.
         standalone_cmds = [
             ("codex", "codex fix app-server crash"),
-            ("codex", "codex -m o3 explain app-server"),
-            ("codex", "codex -c model=o3 --search explain app-server"),
+            ("codex", "codex -m o3 --search explain app-server"),
             ("codex", "codex --cd app-server"),
             ("codex", "codex -C app-server"),
             ("codex", "codex -p app-server"),
             ("codex", "codex -i app-server"),
             ("codex", "codex -- app-server"),
+            ("codex", "codex -c model=o3 -- app-server"),
             ("codex", "codex exec debug app-server"),
             ("codex", "/Users/me/Application Support/JetBrains/codex fix app-server"),
             ("codex", "/usr/local/bin/node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js fix app-server"),
             ("claude", "claude app-server"),
             ("claude", "claude --model sonnet explain app-server"),
         ]
-        for idx, (provider, cmd) in enumerate(standalone_cmds, start=9100):
-            row = {"pid": idx, "provider": provider, "tty": "ttys009", "command": cmd}
-            self.assertTrue(toki_remote.agent_can_close(row), f"expected closable: {cmd}")
+        with mock.patch.object(toki_remote, "_process_argv", return_value=None):
+            for idx, (provider, cmd) in enumerate(standalone_cmds, start=9100):
+                row = {"pid": idx, "provider": provider, "tty": "ttys009", "command": cmd}
+                self.assertTrue(toki_remote.agent_can_close(row), f"expected closable: {cmd}")
 
-        # Genuine `app-server` invocations (including global options with spaces, unknown future
-        # flags, variadic `-i`, and space-containing binary paths) stay protected.
+        # Genuine `app-server` invocations (and ambiguous flattened values before `app-server` when
+        # exact argv is unavailable) stay protected on both discovery and the live SIGTERM fallback.
         backend_cmds = [
             "codex app-server",
             "codex -c model=o3 --enable unified_exec --no-daemon app-server --listen unix:///tmp/codex.sock",
             "codex --config=model=o3 -cfoo=bar app-server --stdio",
             'codex -c foo = "bar" app-server --listen stdio://',
             'codex -c a=["x", "y"] app-server',
-            "codex --cd /Users/me/My Nonexistent Project app-server",
+            "codex -c developer_instructions=be helpful app-server",
+            "codex --config=developer_instructions=be helpful app-server",
+            "codex --cd My Project app-server",
+            "codex --cd /tmp dir app-server",
+            "codex --cd=My Project app-server",
+            "codex --remote unix:///tmp/my dir/codex.sock app-server",
             "codex --future-flag val app-server",
             "codex -i a.png b.png app-server",
             "codex --image=a.png b.png app-server",
@@ -2097,25 +2103,49 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             "/usr/local/bin/node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js -c a=b app-server --stdio",
             "/usr/local/bin/node --no-warnings /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js app-server",
         ]
-        for idx, cmd in enumerate(backend_cmds, start=9200):
-            row = {"pid": idx, "provider": "codex", "tty": None, "command": cmd}
-            self.assertFalse(toki_remote.agent_can_close(row), f"expected protected: {cmd}")
-            with mock.patch.object(toki_remote, "discover_agents", return_value=[row]):
-                res, err, code = toki_remote.close_session(idx)
+        with mock.patch.object(toki_remote, "_process_argv", return_value=None):
+            for idx, cmd in enumerate(backend_cmds, start=9200):
+                row = {"pid": idx, "provider": "codex", "tty": None, "command": cmd}
+                self.assertFalse(toki_remote.agent_can_close(row), f"expected protected: {cmd}")
+                with mock.patch.object(toki_remote, "discover_agents", return_value=[row]):
+                    res, err, code = toki_remote.close_session(idx)
+                    self.assertIsNone(res)
+                    self.assertEqual(code, 422)
+
+            # Fallback close path before SIGTERM must also reject ambiguous flattened app-server commands.
+            for live_cmd in (
+                "codex --cd My Project app-server",
+                "codex --cd /tmp dir app-server",
+                "codex -c developer_instructions=be helpful app-server",
+            ):
+                stale_row = {"pid": 9299, "provider": "codex", "tty": None, "command": "/opt/homebrew/bin/codex"}
+                with mock.patch.object(toki_remote, "discover_agents", return_value=[stale_row]), \
+                     mock.patch.object(toki_remote, "shell", return_value=live_cmd + "\n"), \
+                     mock.patch.object(toki_remote.os, "kill") as kill_mock:
+                    res, err, code = toki_remote.close_session(9299)
                 self.assertIsNone(res)
-                self.assertEqual(code, 422)
+                self.assertEqual(code, 410)
+                kill_mock.assert_not_called()
 
         # When exact OS argv is available (e.g. macOS KERN_PROCARGS2), argument boundaries containing
-        # spaces are preserved exactly for both protected backends and standalone sessions.
-        spaced_backend_argv = ["codex", "-c", 'shell_environment_policy.inherit = "all"', "app-server", "--stdio"]
-        spaced_backend_row = {"pid": 9301, "provider": "codex", "tty": None, "command": " ".join(spaced_backend_argv)}
-        with mock.patch.object(toki_remote, "_process_argv", return_value=spaced_backend_argv):
-            self.assertFalse(toki_remote.agent_can_close(spaced_backend_row))
+        # spaces are preserved precisely for both protected backends and standalone sessions.
+        for idx, argv in enumerate([
+            ["codex", "-c", 'shell_environment_policy.inherit = "all"', "app-server", "--stdio"],
+            ["codex", "--cd", "My Project", "app-server"],
+            ["codex", "-c", "developer_instructions=be helpful", "app-server"],
+        ], start=9301):
+            row = {"pid": idx, "provider": "codex", "tty": None, "command": " ".join(argv)}
+            with mock.patch.object(toki_remote, "_process_argv", return_value=argv):
+                self.assertFalse(toki_remote.agent_can_close(row), f"expected protected argv: {argv}")
 
-        spaced_standalone_argv = ["codex", "--cd", "/Users/me/My Project", "fix app-server crash"]
-        spaced_standalone_row = {"pid": 9302, "provider": "codex", "tty": "ttys009", "command": " ".join(spaced_standalone_argv)}
-        with mock.patch.object(toki_remote, "_process_argv", return_value=spaced_standalone_argv):
-            self.assertTrue(toki_remote.agent_can_close(spaced_standalone_row))
+        for idx, argv in enumerate([
+            ["codex", "--cd", "/Users/me/My Project", "fix app-server crash"],
+            ["codex", "-c", "model=o3", "--search", "explain", "app-server"],
+            ["codex", "-c", "developer_instructions=be helpful", "fix", "app-server"],
+        ], start=9311):
+            row = {"pid": idx, "provider": "codex", "tty": "ttys009", "command": " ".join(argv)}
+            with mock.patch.object(toki_remote, "_process_argv", return_value=argv):
+                self.assertTrue(toki_remote.agent_can_close(row), f"expected closable argv: {argv}")
 
     def test_spawn_options_endpoint_survives_malformed_agy_metadata(self):
         import sqlite3
