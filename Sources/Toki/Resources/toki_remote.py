@@ -2432,7 +2432,7 @@ LAUNCHABLE_PROVIDERS = (
      "directModelSwitch": False, "defaultModels": ("gpt-5.4", "o3", "codex-mini")},
     {"id": "opencode", "label": "OpenCode", "binaries": ("opencode",), "supportsModel": False,
      "directModelSwitch": False, "defaultModels": ()},
-    {"id": "antigravity", "label": "Antigravity", "binaries": ("agy",), "supportsModel": False,
+    {"id": "antigravity", "label": "Antigravity", "binaries": ("agy",), "supportsModel": True,
      "directModelSwitch": False, "defaultModels": ()},
     {"id": "sarvam", "label": "Sarvam Code", "binaries": ("sarvam-code",), "supportsModel": False,
      "directModelSwitch": False, "defaultModels": ()},
@@ -2482,6 +2482,117 @@ def git_branch_of(cwd):
         return None
 
 
+AGY_MODELS_LOCK = threading.Lock()
+AGY_MODELS_CACHE = {"at": 0.0, "models": [], "fetching": False}
+AGY_MODELS_TTL = 600.0
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def parse_agy_models_output(text):
+    """Parse `agy models` stdout (`<model-id>\\t<Name>` or `<model-id>  <Name>`), stripping spinner/ANSI noise."""
+    models = []
+    if not text:
+        return models
+    for raw_line in text.splitlines():
+        # Spinner frames use carriage returns on the same line; keep the final segment.
+        parts = [p for p in raw_line.split("\r") if p.strip()]
+        if not parts:
+            continue
+        clean = _ANSI_ESC_RE.sub("", parts[-1]).strip()
+        m = re.match(r"^([a-zA-Z0-9][a-zA-Z0-9._:/@-]{1,127})(?:\t|\s{2,})\S", clean)
+        if not m:
+            continue
+        mid = m.group(1)
+        if SAFE_MODEL_RE.fullmatch(mid) and mid not in models:
+            models.append(mid)
+    return models
+
+
+def _fetch_agy_models_cli():
+    binary = find_provider_binary("antigravity")
+    if not binary:
+        return []
+    out = shell([binary, "models"], timeout=15)
+    return parse_agy_models_output(out) if out else []
+
+
+def warm_agy_models_async():
+    """Start a background `agy models` refresh if the cache is stale and no fetch is in flight."""
+    now = time.time()
+    with AGY_MODELS_LOCK:
+        if AGY_MODELS_CACHE["fetching"]:
+            return
+        if AGY_MODELS_CACHE["models"] and (now - AGY_MODELS_CACHE["at"]) < AGY_MODELS_TTL:
+            return
+        AGY_MODELS_CACHE["fetching"] = True
+
+    def _run():
+        try:
+            models = _fetch_agy_models_cli()
+            if models:
+                with AGY_MODELS_LOCK:
+                    AGY_MODELS_CACHE["at"] = time.time()
+                    AGY_MODELS_CACHE["models"] = list(models)
+        finally:
+            with AGY_MODELS_LOCK:
+                AGY_MODELS_CACHE["fetching"] = False
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _agy_models_from_recent_dbs():
+    """Offline/instant fallback: inspect recently updated local conversation DBs."""
+    models = []
+    conv_dir = os.path.join(HOME, ".gemini", "antigravity-cli", "conversations")
+    if not os.path.isdir(conv_dir):
+        return models
+    try:
+        dbs = []
+        for name in os.listdir(conv_dir):
+            if name.endswith(".db"):
+                fp = os.path.join(conv_dir, name)
+                try:
+                    dbs.append((os.path.getmtime(fp), fp))
+                except OSError:
+                    continue
+        dbs.sort(reverse=True)
+        for _, db_path in dbs[:8]:
+            cid = os.path.splitext(os.path.basename(db_path))[0]
+            fake_transcript = os.path.join(
+                HOME, ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "logs", "transcript.jsonl"
+            )
+            m = agy_model(fake_transcript)
+            if m and m not in models:
+                models.append(m)
+    except OSError:
+        pass
+    return models
+
+
+def discover_agy_models(blocking=False):
+    """Return available Antigravity model IDs via cached `agy models`, falling back to recent local DBs.
+
+    Non-blocking by default so HTTP handlers never stall on a multi-second CLI fetch: returns cached
+    models (or recent local DB models) immediately while warming the cache in the background.
+    """
+    now = time.time()
+    with AGY_MODELS_LOCK:
+        cached = list(AGY_MODELS_CACHE["models"])
+        fresh = bool(cached and (now - AGY_MODELS_CACHE["at"]) < AGY_MODELS_TTL)
+    if fresh:
+        return cached
+    if blocking:
+        models = _fetch_agy_models_cli()
+        if models:
+            with AGY_MODELS_LOCK:
+                AGY_MODELS_CACHE["at"] = time.time()
+                AGY_MODELS_CACHE["models"] = list(models)
+            return models
+        return cached or _agy_models_from_recent_dbs()
+    warm_agy_models_async()
+    return cached or _agy_models_from_recent_dbs()
+
+
 def discover_provider_models(active_agents=None):
     """Collect recently used models per provider on this Mac plus sensible defaults."""
     seen = {p["id"]: [] for p in LAUNCHABLE_PROVIDERS}
@@ -2492,11 +2603,15 @@ def discover_provider_models(active_agents=None):
         m = model.strip()
         if not m or m == "<synthetic>" or len(m) > 128 or m in seen[provider]:
             return
-        if len(seen[provider]) < 10:
+        if len(seen[provider]) < 40:
             seen[provider].append(m)
 
     for a in active_agents or ():
         add(a.get("provider"), model_of(a))
+
+    # Available Antigravity models (cached `agy models` + recent conversation DB fallback)
+    for m in discover_agy_models():
+        add("antigravity", m)
 
     # Recent Codex session models
     for path in codex_recent_files(limit=12):
@@ -2717,11 +2832,15 @@ def build_provider_command(provider, binary, model=None, prompt=None):
             argv.extend(["--model", model])
         elif provider == "codex":
             argv.extend(["-m", model])
+        elif provider == "antigravity":
+            argv.extend(["--model", model])
     if prompt:
         if provider in ("claude", "codex"):
             argv.extend(["--", prompt])
         elif provider == "opencode":
             argv.append(f"--prompt={prompt}")
+        elif provider == "antigravity":
+            argv.append(f"--prompt-interactive={prompt}")
     return argv
 
 
@@ -2948,7 +3067,7 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
         if model and not SAFE_MODEL_RE.fullmatch(model):
             return None, "invalid model name", 400
     if prompt is not None:
-        if not isinstance(prompt, str):
+        if not isinstance(prompt, str) or "\x00" in prompt:
             return None, "invalid prompt", 400
         prompt = prompt.strip() or None
         if prompt and len(prompt) > MAX_SEND_CHARS:
@@ -2973,7 +3092,7 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     if not _check_spawn_rate_limit():
         return None, "too many sessions started recently; wait a moment and try again", 429
 
-    prompt_forwarded = bool(prompt and provider in ("claude", "codex", "opencode"))
+    prompt_forwarded = bool(prompt and provider in ("claude", "codex", "opencode", "antigravity"))
     title = (prompt[:44] + "…" if prompt and len(prompt) > 45 else prompt) or os.path.basename(resolved_cwd.rstrip(os.sep)) or provider
     session_tag = f"toki-{provider}-{secrets.token_hex(3)}"
 
@@ -3222,12 +3341,18 @@ def close_identity(pid, provider, command):
 def _is_app_managed_backend(command):
     """True for shared desktop-app backends (Codex/ChatGPT app-server, Zed external agents).
 
-    Checks only the executable (or node/bun entrypoint) path so user prompts mentioning
-    `.app/Contents/` never match.
+    Refuses any `app-server` subcommand regardless of install path, and checks only the executable
+    (or node/bun entrypoint) path for `.app/Contents/` or `/zed/external_agents/` so user prompts
+    mentioning those strings never match.
     """
     cmd = (command or "").strip()
     if not cmd:
         return False
+    # Check subcommand before any `--` prompt separator (e.g. `codex app-server --listen ...`
+    # or `codex -c ... app-server ...`), regardless of where the binary is installed.
+    head_tokens = cmd.split(" -- ", 1)[0].split()
+    if any(tok.lower() == "app-server" for tok in head_tokens[1:]):
+        return True
     parts = cmd.split()
     first = parts[0].lower()
     if ".app/contents/" in first or "/zed/external_agents/" in first:
@@ -3245,9 +3370,10 @@ def _is_app_managed_backend(command):
     if os.path.basename(first) in ("node", "bun") and len(parts) > 1:
         rest = lowered[len(first):].lstrip()
         if rest.startswith("/"):
-            idx = rest.find("/zed/external_agents/")
-            if idx != -1 and " -" not in rest[:idx] and " /" not in rest[:idx]:
-                return True
+            for marker in (".app/contents/", "/zed/external_agents/"):
+                idx = rest.find(marker)
+                if idx != -1 and " -" not in rest[:idx] and " /" not in rest[:idx]:
+                    return True
     return False
 
 
@@ -4395,6 +4521,7 @@ def main():
     print(f"   http://localhost:{args.port}/?token={TOKEN}\n")
     print(f"pairing_code={PAIRING_CODE}")
     threading.Thread(target=rotate_pairing_code, daemon=True).start()
+    warm_agy_models_async()
     if urls and not args.no_qr:
         print("Scan with your phone (uses the first address above):\n")
         print(qr_terminal(urls[0]))

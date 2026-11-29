@@ -1,7 +1,7 @@
 // Toki Remote Control service worker: caches the static app shell so the UI loads
 // offline and installs as a PWA. Agent data lives on the Mac over a different origin
 // and is never touched here.
-const CACHE = "toki-rc-v17";
+const CACHE = "toki-rc-v18";
 const SHELL = [
   "./",
   "index.html",

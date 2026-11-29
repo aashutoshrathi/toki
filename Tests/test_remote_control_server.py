@@ -1462,6 +1462,10 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             toki_remote.SPAWNED_BOUNDS.clear()
         with toki_remote.SPAWN_RATE_LOCK:
             toki_remote.SPAWN_TIMESTAMPS.clear()
+        with toki_remote.AGY_MODELS_LOCK:
+            toki_remote.AGY_MODELS_CACHE["at"] = 0.0
+            toki_remote.AGY_MODELS_CACHE["models"] = []
+            toki_remote.AGY_MODELS_CACHE["fetching"] = False
 
     def test_ctrl_c_and_shift_tab_mapped_for_all_backends(self):
         for key in ("ctrl_c", "shift_tab"):
@@ -1538,6 +1542,48 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             toki_remote.build_provider_command("opencode", "/bin/opencode", model="ignored", prompt="-hello"),
             ["/bin/opencode", "--prompt=-hello"],
         )
+        self.assertEqual(
+            toki_remote.build_provider_command("antigravity", "/bin/agy", model="gemini-4-neon-high", prompt="-check"),
+            ["/bin/agy", "--model", "gemini-4-neon-high", "--prompt-interactive=-check"],
+        )
+
+    def test_agy_model_discovery_parses_cli_output_caches_and_falls_back_to_dbs(self):
+        sample = (
+            "\r\x1b[2K⠋ Fetching available models...\r\x1b[2K"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "claude-opus-4-6-thinking   Claude Opus 4.6 (Thinking)\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "Header without double space\n"
+        )
+        self.assertEqual(
+            toki_remote.parse_agy_models_output(sample),
+            ["gemini-4-neon-high", "claude-opus-4-6-thinking"],
+        )
+
+        calls = []
+        with mock.patch.object(toki_remote, "find_provider_binary", return_value="/bin/agy"), \
+             mock.patch.object(toki_remote, "shell", side_effect=lambda cmd, timeout=5: (calls.append(cmd), sample)[1]):
+            first = toki_remote.discover_agy_models(blocking=True)
+            second = toki_remote.discover_agy_models()
+        self.assertEqual(first, ["gemini-4-neon-high", "claude-opus-4-6-thinking"])
+        self.assertEqual(second, first)
+        self.assertEqual(len(calls), 1)
+
+        # When `agy models` fails offline, fall back to recently updated local conversation DBs.
+        with toki_remote.AGY_MODELS_LOCK:
+            toki_remote.AGY_MODELS_CACHE["at"] = 0.0
+            toki_remote.AGY_MODELS_CACHE["models"] = []
+            toki_remote.AGY_MODELS_CACHE["fetching"] = False
+        with tempfile.TemporaryDirectory() as home:
+            conv_dir = os.path.join(home, ".gemini", "antigravity-cli", "conversations")
+            os.makedirs(conv_dir)
+            open(os.path.join(conv_dir, "cid-1.db"), "wb").close()
+            with mock.patch.object(toki_remote, "HOME", home), \
+                 mock.patch.object(toki_remote, "find_provider_binary", return_value="/bin/agy"), \
+                 mock.patch.object(toki_remote, "shell", return_value=None), \
+                 mock.patch.object(toki_remote, "agy_model", return_value="gemini-4-neon"):
+                fallback = toki_remote.discover_agy_models(blocking=True)
+        self.assertEqual(fallback, ["gemini-4-neon"])
 
     def test_spawn_session_rejects_unlisted_provider_bad_model_and_missing_dir(self):
         for bad_provider in ("bash", ["claude"], {"id": "claude"}, 123, None):
@@ -1566,6 +1612,13 @@ class ExtendedMobileBackendTests(unittest.TestCase):
 
                 # Unpaired UTF-16 surrogate in JSON prompt returns 400 cleanly instead of crashing.
                 res, err, code = toki_remote.spawn_session("claude", "/tmp", prompt="bad \ud800 surrogate", host="tmux")
+                self.assertIsNone(res)
+                self.assertEqual(code, 400)
+                with toki_remote.SPAWN_RATE_LOCK:
+                    self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
+
+                # Embedded NUL byte in prompt returns 400 cleanly without using a rate-limit slot.
+                res, err, code = toki_remote.spawn_session("claude", "/tmp", prompt="bad\x00prompt", host="tmux")
                 self.assertIsNone(res)
                 self.assertEqual(code, 400)
                 with toki_remote.SPAWN_RATE_LOCK:
@@ -1706,15 +1759,21 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertIsNone(res)
             self.assertEqual(code, 422)
 
-        # Shared desktop app backends (.app/Contents/ and Zed external agents) cannot be closed individually,
-        # while a normal CLI whose prompt merely mentions `.app/Contents/` remains closable.
+        # Shared desktop app backends (any `app-server` subcommand, `.app/Contents/`, and Zed external
+        # agents) cannot be closed individually, while a normal CLI whose prompt merely mentions them stays closable.
         codex_app = {"pid": 9004, "provider": "codex", "tty": None, "host": "com.openai.chat",
                      "command": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server"}
+        codex_pkg_daemon = {"pid": 9008, "provider": "codex", "tty": None, "host": "com.openai.codex",
+                            "command": "/Users/me/.codex/packages/app-server-daemon/releases/1.0/bin/codex app-server --listen unix:///tmp/codex.sock"}
+        node_in_app = {"pid": 9009, "provider": "claude", "tty": None, "host": "com.anthropic.claudefordesktop",
+                       "command": "/usr/local/bin/node /Applications/Claude.app/Contents/Resources/server.js"}
         zed_ext = {"pid": 9005, "provider": "zed", "tty": None, "host": "dev.zed.Zed",
                    "command": "/Users/me/Library/Application Support/Zed/external_agents/claude/bin/agent"}
         cli_with_app_prompt = {"pid": 9007, "provider": "claude", "tty": "ttys007",
-                               "command": "claude -- Inspect /Applications/Foo.app/Contents/Info.plist"}
+                               "command": "claude -- Inspect /Applications/Foo.app/Contents/Info.plist app-server"}
         self.assertFalse(toki_remote.agent_can_close(codex_app))
+        self.assertFalse(toki_remote.agent_can_close(codex_pkg_daemon))
+        self.assertFalse(toki_remote.agent_can_close(node_in_app))
         self.assertFalse(toki_remote.agent_can_close(zed_ext))
         self.assertTrue(toki_remote.agent_can_close(cli_with_app_prompt))
         with mock.patch.object(toki_remote, "discover_agents", return_value=[codex_app]):

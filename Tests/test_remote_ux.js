@@ -367,6 +367,8 @@ assert.match(app, /acReqId\+\+/);
 assert.match(app, /let spawningSession = false/);
 assert.match(app, /let pendingSpawnLaunch = null/);
 assert.match(app, /let savedSpawnPrompt = ""/);
+assert.match(app, /let restoredSavedPromptInSheet = false/);
+assert.match(app, /function setStatus\(message, kind, onDismiss = null, dismissLabel = "Dismiss"\)/);
 assert.match(app, /cwd: r\.cwd \|\| cwd/);
 assert.match(app, /focusedClosePID/);
 assert.match(app, /send\(\{ text: cmd \}, agent\.pid\)/);

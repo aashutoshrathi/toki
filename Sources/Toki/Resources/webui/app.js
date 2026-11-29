@@ -1093,7 +1093,7 @@ function setClearArmed(on) {
 function clearContext() {
   if (!clearArmed) {
     setClearArmed(true);
-    setStatus("Tap again to clear this agent\u2019s context.", "", () => setClearArmed(false));
+    setStatus("Tap again to clear this agent\u2019s context.", "", () => setClearArmed(false), "Cancel clear context");
     statusTimer = setTimeout(() => setStatus("", ""), 5000);
     return;
   }
@@ -2051,7 +2051,7 @@ function setUploading(on) {
   updateComposer(agents.find(a => a.pid == current) || null);
 }
 
-function setStatus(message, kind, onDismiss = null) {
+function setStatus(message, kind, onDismiss = null, dismissLabel = "Dismiss") {
   clearTimeout(statusTimer);
   const el = $("#status");
   el.className = (kind || "") + (onDismiss && message ? " dismissible" : "");
@@ -2061,7 +2061,8 @@ function setStatus(message, kind, onDismiss = null) {
   }
   if (onDismiss) {
     el.innerHTML = '<span class="status-txt">' + esc(message) + '</span>' +
-      '<button type="button" class="status-x" aria-label="Cancel clear context" title="Cancel">&#10005;</button>';
+      '<button type="button" class="status-x" aria-label="' + escAttr(dismissLabel) +
+      '" title="' + escAttr(dismissLabel) + '">&#10005;</button>';
     const x = el.querySelector(".status-x");
     if (x) {
       x.onclick = e => {
@@ -2628,7 +2629,7 @@ async function openModelPicker(agent) {
   $("#mpsearch").value = "";
   $("#modelpicker").hidden = false;
   renderModelPickerList();
-  if (!spawnOptionsCache && (agent.spawn || spawnSupported)) {
+  if (agent.spawn || spawnSupported) {
     fetchSpawnOptions().then(() => { if (mpAgent) renderModelPickerList(); }).catch(() => {});
   }
 }
@@ -2648,6 +2649,7 @@ $("#modelpicker").addEventListener("click", e => {
 let nsState = { provider: "", model: "", cwd: "", host: "", browseDir: "" };
 
 let spawningSession = false;
+let restoredSavedPromptInSheet = false;
 
 function syncCwdInput() {
   const input = $("#nscwd");
@@ -2794,9 +2796,11 @@ async function openNewSession() {
   if (savedSpawnPrompt) {
     $("#nsprompt").value = savedSpawnPrompt;
     $("#nsstatus").textContent = "Restored your unsent prompt from the previous launch.";
+    restoredSavedPromptInSheet = true;
   } else {
     $("#nsstatus").textContent = "";
     $("#nsprompt").value = "";
+    restoredSavedPromptInSheet = false;
   }
   $("#nsbrowser").hidden = true;
   modal.hidden = false;
@@ -2878,7 +2882,10 @@ $("#nsstart").addEventListener("click", async () => {
     const models = Object.assign({}, prefs.models || {});
     if (nsState.model) models[nsState.provider] = nsState.model;
     savePrefs({ provider: nsState.provider, models, host: r.host || nsState.host });
-    savedSpawnPrompt = "";
+    if (restoredSavedPromptInSheet) {
+      savedSpawnPrompt = "";
+      restoredSavedPromptInSheet = false;
+    }
     closeNewSession();
     feedback("success");
     if (r.pid) {

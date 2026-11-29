@@ -779,6 +779,7 @@ input{flex:1;padding:11px;border-radius:var(--r-sm);background:var(--surface-2);
          background:var(--surface-2);border:1px solid var(--line);color:var(--text);font-size:13.5px;font-weight:600;text-align:left}
 .ns-prov.on{background:var(--accent-surface);border-color:var(--accent-line);color:var(--accent-text)}
 .ns-chips{display:flex;flex-wrap:wrap;gap:6px}
+#nsmodels{max-height:118px;overflow-y:auto;overscroll-behavior:contain;padding-right:2px}
 .ns-chip{min-height:36px;min-width:0;padding:0 11px;border-radius:var(--r-pill);background:var(--surface-2);
          border:1px solid var(--line);color:var(--text-2);font-size:12.5px;font-weight:600;
          font-family:ui-monospace,"SF Mono",Menlo,monospace}
