@@ -19,7 +19,7 @@ enum SecretResolver {
     ///   key-fetching command. A command that can legitimately block on the user - a Keychain
     ///   read, which puts up an access prompt - needs far longer, because the clock is really
     ///   measuring how quickly someone notices a dialog.
-    static func runShell(_ command: String, timeout: TimeInterval = 15) throws -> String {
+    static func runShell(_ command: String, timeout: TimeInterval = 15, loadLoginProfile: Bool = true) throws -> String {
         let process = Process()
         let outputPipe = Pipe()
         let errorPipe = Pipe()
@@ -31,7 +31,7 @@ enum SecretResolver {
         // garble a surfaced error.
         let sentinel = "__TOKI_OUTPUT_\(UUID().uuidString)__"
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", "printf '%s' '\(sentinel)'; printf '%s' '\(sentinel)' >&2; \(command)"]
+        process.arguments = [loadLoginProfile ? "-lc" : "-fc", "printf '%s' '\(sentinel)'; printf '%s' '\(sentinel)' >&2; \(command)"]
         process.standardOutput = outputPipe
         process.standardError = errorPipe
         try process.run()

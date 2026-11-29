@@ -93,13 +93,13 @@ final class CodexBinaryTests: XCTestCase {
         let codex = directory.appendingPathComponent("codex")
         try writeExecutable(at: codex)
 
-        let probed = try CodexBinaryResolver.probeCodexOnPath(directory.path)
+        let probed = try CodexBinaryResolver.probeCodexOnPath(directory.path, loadLoginProfile: false)
         XCTAssertEqual(probed, codex.path)
     }
 
     func testShellProbeReturnsNilOnEmptyPath() throws {
         let directory = try makeTemporaryDirectory()
-        XCTAssertNil(try CodexBinaryResolver.probeCodexOnPath(directory.path))
+        XCTAssertNil(try CodexBinaryResolver.probeCodexOnPath(directory.path, loadLoginProfile: false))
     }
 
     func testShellProbeFindsFNMDefaultBeforeSystemInstall() throws {
@@ -111,7 +111,7 @@ final class CodexBinaryTests: XCTestCase {
             try writeExecutable(at: executable)
             let searchPath = agentCommandSearchPath.replacingOccurrences(of: "$HOME", with: home.path)
 
-            XCTAssertEqual(try CodexBinaryResolver.probeCodexOnPath(searchPath), executable.path)
+            XCTAssertEqual(try CodexBinaryResolver.probeCodexOnPath(searchPath, loadLoginProfile: false), executable.path)
         }
     }
 

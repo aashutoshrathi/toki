@@ -74,7 +74,7 @@ struct UpdateAvailableBanner: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
-                .disabled(updateChecker.isInstalling)
+                .disabled(updateChecker.isInstalling || updateChecker.isSwitchingCask || updateChecker.isChecking)
 
                 // A menu rather than a bare close button. Closing used to mean "skip this
                 // version for good", which is a heavier commitment than an X implies - anyone
@@ -90,6 +90,7 @@ struct UpdateAvailableBanner: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .foregroundStyle(.secondary)
+                .disabled(updateChecker.isInstalling || updateChecker.isSwitchingCask || updateChecker.isChecking)
                 .help("Snooze for 6 hours, or skip this version")
                 .accessibilityLabel("Snooze or skip update")
             }
@@ -104,6 +105,86 @@ struct UpdateAvailableBanner: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 8)
         .contentSurface(stroke: .blue)
+    }
+}
+
+struct UpdateStatusBanners: View {
+    @ObservedObject var updateChecker: UpdateChecker
+
+    var body: some View {
+        Group {
+            UpdateCompletedBanner(updateChecker: updateChecker)
+            if let update = updateChecker.availableUpdate {
+                if updateChecker.automaticUpdatesEnabled, updateChecker.isInstalling, updateChecker.installError == nil {
+                    AutomaticUpdateBanner(update: update, updateChecker: updateChecker)
+                } else {
+                    UpdateAvailableBanner(update: update, updateChecker: updateChecker)
+                }
+            } else if let error = updateChecker.installError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityIdentifier("UpdateStatusBanners")
+    }
+}
+
+struct AutomaticUpdateBanner: View {
+    var update: AvailableUpdate
+    @ObservedObject var updateChecker: UpdateChecker
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.blue)
+
+            Text("Installing Toki \(update.version)…")
+                .font(.system(size: 11, weight: .semibold))
+
+            Spacer()
+
+            if updateChecker.isInstalling {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("Installing update")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .contentSurface(stroke: .blue)
+        .accessibilityIdentifier("AutomaticUpdateBanner")
+    }
+}
+
+struct UpdateCompletedBanner: View {
+    @ObservedObject var updateChecker: UpdateChecker
+
+    var body: some View {
+        if let version = updateChecker.completedUpdateVersion {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.green)
+
+                Text("Updated to Toki \(version)")
+                    .font(.system(size: 11, weight: .semibold))
+
+                Spacer()
+
+                Button("Dismiss") {
+                    updateChecker.dismissCompletedUpdate()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 8)
+            .contentSurface(stroke: .green)
+            .accessibilityIdentifier("UpdateCompletedBanner")
+        }
     }
 }
 

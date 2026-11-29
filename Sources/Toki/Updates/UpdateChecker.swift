@@ -64,6 +64,9 @@ struct GitHubRelease: Decodable, Sendable {
 
 @MainActor
 final class UpdateChecker: ObservableObject {
+    typealias InstallHandler = (AvailableUpdate) async throws -> Void
+    typealias NotificationHandler = (String, String) async -> String?
+
     @Published private(set) var availableUpdate: AvailableUpdate?
     @Published private(set) var isInstalling = false
     @Published private(set) var installError: String?
@@ -73,6 +76,8 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var checkMessage: String?
     @Published private(set) var channel: UpdateChannel
+    @Published private(set) var automaticUpdatesEnabled: Bool
+    @Published private(set) var completedUpdateVersion: String?
 
     private let session: URLSession
     private let currentVersion: String
@@ -80,7 +85,11 @@ final class UpdateChecker: ObservableObject {
     private let releaseListURL: URL
     private let defaults: UserDefaults
     private let mockVersion: String?
+    private let installHandler: InstallHandler?
+    private let notificationHandler: NotificationHandler
     private var checkTimer: Timer?
+    private var channelGeneration = 0
+    private var pendingReconciliationFailed = false
 
     // The full release identity of this build, including any prerelease suffix, so a beta can see
     // the next beta and the eventual stable. Release DMGs carry it in Info.plist; local/dev builds
@@ -98,7 +107,11 @@ final class UpdateChecker: ObservableObject {
         currentVersion: String = UpdateChecker.installedVersion,
         apiBaseURL: URL = URL(string: "https://api.github.com/repos/aashutoshrathi/toki")!,
         defaults: UserDefaults = .standard,
-        mockVersion: String? = ProcessInfo.processInfo.environment["TOKI_MOCK_UPDATE_VERSION"]
+        mockVersion: String? = ProcessInfo.processInfo.environment["TOKI_MOCK_UPDATE_VERSION"],
+        installHandler: InstallHandler? = nil,
+        notificationHandler: @escaping NotificationHandler = { title, body in
+            await NotificationDelivery.deliver(title: title, body: body)
+        }
     ) {
         self.session = session
         self.currentVersion = currentVersion
@@ -108,13 +121,35 @@ final class UpdateChecker: ObservableObject {
         self.releaseListURL = URL(string: apiBaseURL.appendingPathComponent("releases").absoluteString + "?per_page=20")!
         self.defaults = defaults
         self.mockVersion = mockVersion
+        self.installHandler = installHandler
+        self.notificationHandler = notificationHandler
         self.channel = UpdateChannel(rawValue: defaults.string(forKey: updateChannelKey) ?? "") ?? .stable
+        let automaticEnabled = defaults.object(forKey: automaticUpdatesEnabledKey) as? Bool ?? false
+        self.automaticUpdatesEnabled = automaticEnabled
+        if defaults.object(forKey: automaticUpdatesEnabledKey) == nil {
+            defaults.set(false, forKey: automaticUpdatesEnabledKey)
+        }
+        let normalizedCurrentVersion = Self.normalizedVersion(currentVersion)
+        self.completedUpdateVersion = defaults.string(forKey: completedUpdateVersionKey)
+            .map(Self.normalizedVersion)
+        if let completedUpdateVersion, completedUpdateVersion == normalizedCurrentVersion {
+            defaults.set(completedUpdateVersion, forKey: completedUpdateVersionKey)
+        } else if completedUpdateVersion != nil {
+            dismissCompletedUpdate()
+        }
         lastCheckedAt = defaults.object(forKey: lastUpdateCheckKey) as? Date
+        pendingReconciliationFailed = reconcilePendingUpdate()
     }
 
     func startAutomaticChecks() {
+        deliverCompletionNotificationIfNeeded()
         adoptChannelOfInstalledCask()
         if mockVersion != nil {
+            runCheck()
+            return
+        }
+        if pendingReconciliationFailed {
+            pendingReconciliationFailed = false
             runCheck()
             return
         }
@@ -130,11 +165,27 @@ final class UpdateChecker: ObservableObject {
         runCheck(isManual: true)
     }
 
+    func setAutomaticUpdatesEnabled(_ enabled: Bool) {
+        guard enabled != automaticUpdatesEnabled else { return }
+        automaticUpdatesEnabled = enabled
+        defaults.set(enabled, forKey: automaticUpdatesEnabledKey)
+        if enabled, mockVersion == nil {
+            runCheck()
+        }
+    }
+
+    func dismissCompletedUpdate() {
+        completedUpdateVersion = nil
+        defaults.removeObject(forKey: completedUpdateVersionKey)
+        defaults.removeObject(forKey: completedNotificationVersionKey)
+    }
+
     /// Switching channels re-checks immediately: the point of opting into beta is to get the
     /// prerelease now, not at the next five-minute tick. The stale offer is cleared first so a
     /// beta banner can't linger after switching back to stable.
     func setChannel(_ newChannel: UpdateChannel) {
-        guard newChannel != channel, !isSwitchingCask else { return }
+        guard newChannel != channel, !isSwitchingCask, !isInstalling else { return }
+        channelGeneration += 1
         storeChannel(newChannel)
         availableUpdate = nil
         caskSwitchError = nil
@@ -156,12 +207,14 @@ final class UpdateChecker: ObservableObject {
         guard !isSwitchingCask, let install = brewInstall() else { return }
         let owned = BrewCask.channel(for: install.cask)
         guard owned != channel else { return }
+        channelGeneration += 1
         storeChannel(owned)
         availableUpdate = nil
     }
 
     private func storeChannel(_ newChannel: UpdateChannel) {
         channel = newChannel
+        installError = nil
         defaults.set(newChannel.rawValue, forKey: updateChannelKey)
     }
 
@@ -250,6 +303,7 @@ final class UpdateChecker: ObservableObject {
     func dismiss() {
         guard let availableUpdate else { return }
         defaults.set(availableUpdate.version, forKey: dismissedVersionKey)
+        installError = nil
         self.availableUpdate = nil
     }
 
@@ -263,6 +317,7 @@ final class UpdateChecker: ObservableObject {
         guard let availableUpdate else { return }
         defaults.set(availableUpdate.version, forKey: snoozedVersionKey)
         defaults.set(Date().addingTimeInterval(TimeInterval(hours) * 3600), forKey: snoozedUntilKey)
+        installError = nil
         self.availableUpdate = nil
     }
 
@@ -286,20 +341,44 @@ final class UpdateChecker: ObservableObject {
     }
 
     func installUpdate() {
-        guard let availableUpdate, !isInstalling else { return }
+        guard let availableUpdate, !isInstalling, !isSwitchingCask, !isChecking else { return }
+        beginInstall(availableUpdate, automatic: false)
+    }
+
+    private func beginInstall(_ update: AvailableUpdate, automatic: Bool) {
+        guard !isInstalling, !isSwitchingCask else { return }
         isInstalling = true
         installError = nil
-        guard !startBrewHandoff(for: availableUpdate) else { return }
+        if automatic {
+            defaults.set(update.version, forKey: attemptedUpdateVersionKey)
+        }
+        if let installHandler {
+            persistPendingUpdate(target: update.version)
+            Task {
+                do {
+                    try await installHandler(update)
+                    isInstalling = false
+                } catch {
+                    clearPendingUpdate()
+                    installError = error.localizedDescription
+                    isInstalling = false
+                }
+            }
+            return
+        }
+        guard !startBrewHandoff(for: update) else { return }
 
         Task {
             do {
                 let prepared = try await UpdateInstaller.prepare(
-                    downloadURL: availableUpdate.downloadURL,
-                    expectedVersion: availableUpdate.version
+                    downloadURL: update.downloadURL,
+                    expectedVersion: update.version
                 )
+                persistPendingUpdate(target: update.version)
                 try UpdateInstaller.launchHelper(for: prepared)
                 NSApp.terminate(nil)
             } catch {
+                clearPendingUpdate()
                 DiagnosticLogger.shared.record(.error, component: "updater", code: "install_failed", detail: diagnosticErrorDetail(error))
                 installError = error.localizedDescription
                 isInstalling = false
@@ -364,6 +443,7 @@ final class UpdateChecker: ObservableObject {
             return
         }
 
+        persistPendingUpdate(target: update.version)
         guard relaunchAfterBrewChange() else {
             // The upgrade landed but relaunching failed; keep the app up rather than
             // close it, and tell the user how to get the new build running.
@@ -413,19 +493,65 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
+    private func persistPendingUpdate(target: String) {
+        defaults.set(Self.normalizedVersion(currentVersion), forKey: pendingUpdateFromVersionKey)
+        defaults.set(Self.normalizedVersion(target), forKey: pendingUpdateTargetVersionKey)
+    }
+
+    private func clearPendingUpdate() {
+        defaults.removeObject(forKey: pendingUpdateFromVersionKey)
+        defaults.removeObject(forKey: pendingUpdateTargetVersionKey)
+    }
+
+    private func reconcilePendingUpdate() -> Bool {
+        guard let from = defaults.string(forKey: pendingUpdateFromVersionKey),
+              let target = defaults.string(forKey: pendingUpdateTargetVersionKey) else { return false }
+        clearPendingUpdate()
+        let normalizedCurrent = Self.normalizedVersion(currentVersion)
+        let normalizedFrom = Self.normalizedVersion(from)
+        let normalizedTarget = Self.normalizedVersion(target)
+        guard normalizedCurrent == normalizedTarget,
+              Self.isNewerVersion(normalizedTarget, than: normalizedFrom) else {
+            installError = "Toki did not start the expected update to \(normalizedTarget). Try Update again."
+            return true
+        }
+        completedUpdateVersion = normalizedTarget
+        defaults.set(normalizedTarget, forKey: completedUpdateVersionKey)
+        return false
+    }
+
+    private func deliverCompletionNotificationIfNeeded() {
+        guard let version = completedUpdateVersion,
+              defaults.string(forKey: completedNotificationVersionKey)
+                .map(Self.normalizedVersion) != version else { return }
+        defaults.set(version, forKey: completedNotificationVersionKey)
+        Task {
+            _ = await notificationHandler(
+                "Toki updated to \(version)",
+                "Toki restarted successfully after updating."
+            )
+        }
+    }
+
     private func runCheck(isManual: Bool = false) {
+        guard !isInstalling, !isSwitchingCask else { return }
         adoptChannelOfInstalledCask()
         guard !isChecking else { return }
         isChecking = true
+        let generation = channelGeneration
+        let requestedChannel = channel
         if isManual { checkMessage = nil }
 
         Task {
-            await checkForUpdates()
+            await checkForUpdates(generation: generation, channel: requestedChannel)
             let checkedAt = Date()
             lastCheckedAt = checkedAt
             defaults.set(checkedAt, forKey: lastUpdateCheckKey)
             isChecking = false
             scheduleNextCheck()
+            if generation != channelGeneration, !isSwitchingCask {
+                runCheck()
+            }
         }
     }
 
@@ -453,7 +579,7 @@ final class UpdateChecker: ObservableObject {
         checkTimer = timer
     }
 
-    private func checkForUpdates() async {
+    private func checkForUpdates(generation: Int, channel: UpdateChannel) async {
         if let mockVersion {
             let version = Self.normalizedVersion(mockVersion)
             let baseVersion = Self.baseVersion(from: version)
@@ -474,7 +600,8 @@ final class UpdateChecker: ObservableObject {
         }
 
         do {
-            guard let release = try await fetchCandidateRelease() else { return }
+            guard let release = try await fetchCandidateRelease(channel: channel, generation: generation),
+                  generation == channelGeneration, channel == self.channel else { return }
             let releaseVersion = Self.normalizedVersion(release.tagName)
             guard let asset = Self.selectDMGAsset(
                 from: release.assets,
@@ -492,18 +619,26 @@ final class UpdateChecker: ObservableObject {
 
             guard Self.isNewerVersion(releaseVersion, than: currentVersion) else {
                 availableUpdate = nil
+                installError = nil
                 checkMessage = "Toki is up to date."
                 return
             }
 
-            guard defaults.string(forKey: dismissedVersionKey) != releaseVersion else {
+            let attemptedVersion = defaults.string(forKey: attemptedUpdateVersionKey)
+                .map(Self.normalizedVersion)
+            let willAutoInstall = automaticUpdatesEnabled
+                && mockVersion == nil
+                && attemptedVersion != releaseVersion
+
+            guard willAutoInstall || defaults.string(forKey: dismissedVersionKey) != releaseVersion else {
+                availableUpdate = nil
                 checkMessage = "Toki \(releaseVersion) was dismissed."
                 return
             }
 
             // Still inside a snooze window for this exact version. Checks keep running - only
             // the banner is withheld - so the moment a newer release lands it surfaces normally.
-            if Self.isSnoozed(
+            if !willAutoInstall && Self.isSnoozed(
                 version: releaseVersion,
                 snoozedVersion: defaults.string(forKey: snoozedVersionKey),
                 snoozedUntil: defaults.object(forKey: snoozedUntilKey) as? Date
@@ -513,15 +648,20 @@ final class UpdateChecker: ObservableObject {
                 return
             }
 
-            availableUpdate = AvailableUpdate(
+            let update = AvailableUpdate(
                 version: releaseVersion,
                 releaseURL: release.htmlURL,
                 downloadURL: asset.browserDownloadURL,
                 isPrerelease: release.prerelease,
                 whyUpdate: release.body.flatMap(Self.whyUpdateLine(fromNotes:))
             )
+            availableUpdate = update
             checkMessage = nil
+            if willAutoInstall, !isSwitchingCask {
+                beginInstall(update, automatic: true)
+            }
         } catch {
+            guard generation == channelGeneration, channel == self.channel else { return }
             DiagnosticLogger.shared.record(.warning, component: "updater", code: "check_failed", detail: diagnosticErrorDetail(error))
             checkMessage = "Couldn’t check for updates."
             // Update checks must never interrupt normal app startup.
@@ -533,12 +673,12 @@ final class UpdateChecker: ObservableObject {
     /// highest version among them - prereleases included. Picking by version rather than list
     /// order matters for graduation: once `2.5.0` ships, someone on `2.5.0-beta.2` must be
     /// offered the stable build even if a stray older beta was published after it.
-    private func fetchCandidateRelease() async throws -> GitHubRelease? {
+    private func fetchCandidateRelease(channel: UpdateChannel, generation: Int) async throws -> GitHubRelease? {
         if channel == .stable {
-            guard let data = try await fetch(latestReleaseURL) else { return nil }
+            guard let data = try await fetch(latestReleaseURL, generation: generation, channel: channel) else { return nil }
             return try JSONDecoder().decode(GitHubRelease.self, from: data)
         }
-        guard let data = try await fetch(releaseListURL) else { return nil }
+        guard let data = try await fetch(releaseListURL, generation: generation, channel: channel) else { return nil }
         let releases = try JSONDecoder().decode([GitHubRelease].self, from: data)
         return releases
             .filter { !$0.draft }
@@ -546,13 +686,14 @@ final class UpdateChecker: ObservableObject {
     }
 
     /// Returns nil when the response was handled as a status message (rate limit, HTTP error).
-    private func fetch(_ url: URL) async throws -> Data? {
+    private func fetch(_ url: URL, generation: Int, channel: UpdateChannel) async throws -> Data? {
         var request = URLRequest(url: url)
         request.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 10
 
         let (data, response) = try await session.data(for: request)
+        guard generation == channelGeneration, channel == self.channel else { return nil }
         guard let http = response as? HTTPURLResponse else {
             checkMessage = "Couldn't check for updates."
             return nil
@@ -721,4 +862,10 @@ private let snoozedVersionKey = "snoozedUpdateVersion"
 private let snoozedUntilKey = "snoozedUpdateUntil"
 private let lastUpdateCheckKey = "lastUpdateCheckAt"
 private let updateChannelKey = "updateChannel"
+private let automaticUpdatesEnabledKey = "automaticUpdatesEnabled"
+private let attemptedUpdateVersionKey = "attemptedUpdateVersion"
+private let pendingUpdateFromVersionKey = "pendingUpdateFromVersion"
+private let pendingUpdateTargetVersionKey = "pendingUpdateTargetVersion"
+private let completedUpdateVersionKey = "completedUpdateVersion"
+private let completedNotificationVersionKey = "completedUpdateNotificationVersion"
 private let updateCheckInterval: TimeInterval = 5 * 60
