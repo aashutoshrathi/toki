@@ -40,14 +40,39 @@ if (connSaved && (location.hash || location.search)) {
   } catch (e) {}
 }
 
+function parseTailscaleAuthority(value) {
+  if (typeof value != "string" || !value || /[\s/@?#]/.test(value)) return null;
+  const parts = value.split(":");
+  if (parts.length > 2) return null;
+  const host = parts[0].toLowerCase();
+  if (host.length > 253) return null;
+  const labels = host.split(".");
+  if (labels.length < 3 || labels[labels.length - 2] != "ts" || labels[labels.length - 1] != "net") return null;
+  if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  let port = "";
+  if (parts.length == 2) {
+    port = parts[1];
+    if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) return null;
+    port = String(Number(port));
+  }
+  return { host, port, authority: host + (port ? ":" + port : "") };
+}
+
 function isTailscaleHost(host) {
-  return /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.ts\.net$/i.test(host);
+  if (typeof host != "string" || !host || /[\s/@?#]/.test(host)) return false;
+  const parts = host.split(":");
+  if (parts.length > 2) return false;
+  if (parts[0].length > 253) return false;
+  const labels = parts[0].toLowerCase().split(".");
+  if (labels.length < 3 || labels[labels.length - 2] != "ts" || labels[labels.length - 1] != "net") return false;
+  if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return false;
+  return parts.length == 1 || /^\d+$/.test(parts[1]) && Number(parts[1]) >= 1 && Number(parts[1]) <= 65535;
 }
 
 function remoteAPIBase(host) {
-  if (!isTailscaleHost(host))
-    throw new Error("Invalid Tailscale host");
-  return "https://" + host;
+  const parsed = parseTailscaleAuthority(host);
+  if (!parsed) throw new Error("Invalid Tailscale host");
+  return "https://" + parsed.authority;
 }
 
 const $ = s => document.querySelector(s);
@@ -144,31 +169,78 @@ function dispLinked(t) {
 // Headers keep session tokens out of history and proxy logs. Hosted UI and Mac versions can drift,
 // so servers before 2.6.0 still get their query-token fallback after a safe GET probe.
 let tokenTransport = null;
+let transportProbe = null;
+let transportProbeGeneration = null;
+let authGeneration = 0;
+let connectionState = "reconnecting";
+const HEARTBEAT_TIMEOUT_MS = 3000;
+const GET_TIMEOUT_MS = 8000;
+const MUTATION_TIMEOUT_MS = 15000;
+const activeRequestScopes = new Set();
 
-function tokenedRequest(p, o, inQuery) {
+function requestScope(timeout) {
+  const controller = new AbortController();
+  const deadline = Date.now() + timeout;
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const scope = {
+    signal: controller.signal,
+    remaining() { return Math.max(0, deadline - Date.now()); },
+    close() {
+      clearTimeout(timer);
+      activeRequestScopes.delete(scope);
+    },
+    cancel() { controller.abort(); },
+  };
+  activeRequestScopes.add(scope);
+  return scope;
+}
+
+function cancelActiveRequests() {
+  for (const scope of activeRequestScopes) scope.cancel();
+}
+
+function requestDeadline(task, scope, message = "Request timed out") {
+  if (scope.signal.aborted || scope.remaining() <= 0) return Promise.reject(new Error(message));
+  let onAbort;
+  const interrupted = new Promise((resolve, reject) => {
+    onAbort = () => reject(new Error(message));
+    scope.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const work = Promise.resolve().then(() => {
+    if (scope.signal.aborted) throw new Error(message);
+    return task();
+  });
+  return Promise.race([work, interrupted]).finally(() => scope.signal.removeEventListener("abort", onAbort));
+}
+
+function tokenedRequest(p, o, inQuery, scope) {
   const url = API_BASE + p +
     (inQuery ? (p.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN) : "");
-  const opts = Object.assign({}, o);
+  const opts = Object.assign({}, o || {});
+  delete opts.__heartbeat;
+  delete opts.__timeout;
+  delete opts.__authGeneration;
   if (!inQuery) {
     opts.headers = Object.assign({}, o && o.headers, { Authorization: "Bearer " + TOKEN });
   }
-  return fetch(url, opts);
+  opts.signal = scope.signal;
+  return requestDeadline(() => fetch(url, opts), scope);
 }
 
 // Probe with GET: old servers either return 403 same-origin or fail the header preflight cross-origin.
-async function resolveTokenTransport() {
+async function resolveTokenTransport(generation, scope) {
   if (tokenTransport) return tokenTransport;
   try {
-    const probe = await tokenedRequest("/api/agents", undefined, false);
+    const probe = await tokenedRequest("/api/agents", undefined, false, scope);
     if (probe.status != 403) {
-      tokenTransport = "header";
+      if (generation == authGeneration) tokenTransport = "header";
       return tokenTransport;
     }
   } catch (blocked) {}
   try {
-    const probe = await tokenedRequest("/api/agents", undefined, true);
+    const probe = await tokenedRequest("/api/agents", undefined, true, scope);
     if (probe.ok) {
-      tokenTransport = "query";
+      if (generation == authGeneration) tokenTransport = "query";
       return tokenTransport;
     }
   } catch (unreachable) {}
@@ -176,41 +248,71 @@ async function resolveTokenTransport() {
   return "header";
 }
 
-// Concurrent startup polls share one compatibility probe.
-let transportProbe = null;
-
-function tokenTransportOnce() {
+function tokenTransportOnce(generation, scope) {
   if (tokenTransport) return Promise.resolve(tokenTransport);
-  if (!transportProbe) {
-    transportProbe = resolveTokenTransport().finally(() => {
-      transportProbe = null;
+  if (!transportProbe || transportProbeGeneration != generation) {
+    const probe = resolveTokenTransport(generation, scope);
+    const wrapped = probe.finally(() => {
+      if (transportProbe == wrapped) {
+        transportProbe = null;
+        transportProbeGeneration = null;
+      }
     });
+    transportProbe = wrapped;
+    transportProbeGeneration = generation;
   }
   return transportProbe;
 }
 
 async function api(p, o) {
-  // Never retry terminal mutations: a lost response may arrive after the keystroke was delivered.
-  const transport = await tokenTransportOnce();
-  const r = await tokenedRequest(p, o, transport === "query");
-  if (!r.ok) {
-    const detail = await r.text();
-    // A generic 403 may be a transient network-policy mismatch; only bad-token ends the session.
-    if (r.status == 403 && detail.includes("bad token")) lockApp();
-    throw new Error(detail);
+  const method = String((o && o.method) || "GET").toUpperCase();
+  const heartbeat = !!(o && o.__heartbeat);
+  if (!heartbeat && method != "GET" && started && connectionState != "connected") {
+    throw new Error(connectionState == "offline" ? "Offline" : "Not connected");
   }
-  return r.json();
+  const generation = authGeneration;
+  const timeout = (o && o.__timeout) || (heartbeat ? HEARTBEAT_TIMEOUT_MS : method == "GET" ? GET_TIMEOUT_MS : MUTATION_TIMEOUT_MS);
+  const scope = requestScope(timeout);
+  try {
+    // Never retry terminal mutations: a lost response may arrive after the keystroke was delivered.
+    const transport = await requestDeadline(() => tokenTransportOnce(generation, scope), scope);
+    if (generation != authGeneration) throw new Error("Stale session");
+    const requestToken = TOKEN;
+    const r = await tokenedRequest(p, o, transport === "query", scope);
+    if (!r.ok) {
+      let detail = "Request failed (" + r.status + ")";
+      try {
+        detail = await requestDeadline(() => r.text(), scope, "Request timed out");
+      } catch (error) {
+        if (error.message == "Request timed out") detail = error.message;
+      }
+      // A generic 403 may be a transient network-policy mismatch; only bad-token ends the session.
+      if (r.status == 403 && detail.includes("bad token") && generation == authGeneration && TOKEN == requestToken) lockApp();
+      throw new Error(detail);
+    }
+    const body = await requestDeadline(() => r.json(), scope, "Request timed out");
+    if (generation != authGeneration) throw new Error("Stale session");
+    return body;
+  } finally {
+    scope.close();
+  }
 }
 
 function lockApp() {
+  authGeneration++;
+  cancelActiveRequests();
+  tokenTransport = null;
+  transportProbe = null;
+  transportProbeGeneration = null;
+  connectionState = "authRequired";
   TOKEN = "";
   clearSession();
   setDocTitle(null);
   document.body.classList.add("locked");
   $("#paircontrols").hidden = false;
   $("#connectmethods").hidden = true;
-  $("#pairtitle").textContent = "Verify this device";
-  $("#pairinstructions").textContent = "Enter the six-digit code shown by Toki on your Mac.";
+  $("#pairtitle").textContent = "Session expired";
+  $("#pairinstructions").textContent = "Enter the six-digit code shown by Toki on your Mac to reconnect.";
   setPairStatus("");
   setAgentListOpen(false);
   $("#paircode").focus();
@@ -232,16 +334,31 @@ function invalidLink(message) {
 }
 
 let started = false;
-let failCount = 0;
+let heartbeatInflight = null;
+let connectionEpoch = 0;
 
 function setConnected(ok) {
   if (ok) {
-    failCount = 0;
+    connectionState = "connected";
     $("#conn").hidden = true;
-    return;
+  } else if (!document.body.classList.contains("locked")) {
+    connectionState = "reconnecting";
+    $("#conn").hidden = false;
   }
+  updateComposer(agents.find(a => a.pid == current) || null);
+}
+
+function setOffline() {
   if (document.body.classList.contains("locked")) return;
-  if (++failCount >= 2) $("#conn").hidden = false;
+  connectionEpoch++;
+  cancelActiveRequests();
+  connectionState = "offline";
+  $("#conn").hidden = false;
+  updateComposer(agents.find(a => a.pid == current) || null);
+}
+
+function canPoll() {
+  return !!TOKEN && connectionState == "connected";
 }
 
 let usageOpen = false;
@@ -360,7 +477,8 @@ function resetRow(a) {
   if (count < 1) return "";
   const label = "Redeem reset (" + count + " available)" + resetExpiryLabel(a.resetExpiry);
   return '<button type="button" class="u-redeem" data-account="' +
-    escAttr(a.id) + '" aria-label="' + escAttr(label) + '" title="' + escAttr(label) + '">' +
+    escAttr(a.id) + '"' + (connectionState != "connected" ? " disabled" : "") +
+    ' aria-label="' + escAttr(label) + '" title="' + escAttr(label) + '">' +
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
     'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10a9 9 0 1 1 2.6 8.4M3 4v6h6"/></svg>' +
     '<span aria-hidden="true">' + count + '</span></button>';
@@ -524,29 +642,60 @@ function renderUsage(data) {
 }
 
 async function refreshUsage() {
-  renderUsage(await api("/api/usage"));
+  const generation = authGeneration;
+  const data = await api("/api/usage");
+  if (generation != authGeneration || !TOKEN) return;
+  renderUsage(data);
 }
 
 function pollUsage() {
-  if (TOKEN) refreshUsage().then(() => setConnected(true), () => {});
+  if (canPoll()) refreshUsage().catch(() => {});
 }
 
 function pollAgents() {
-  if (TOKEN) refreshAgents().then(() => setConnected(true), () => setConnected(false));
+  heartbeat();
 }
 
 function pollLog() {
-  if (TOKEN) refreshLog().then(() => setConnected(true), () => setConnected(false));
+  if (canPoll()) refreshLog().catch(() => {});
+}
+
+function heartbeat() {
+  if (!TOKEN || connectionState == "authRequired") {
+    return Promise.resolve(false);
+  }
+  if (heartbeatInflight) return heartbeatInflight;
+  const generation = authGeneration;
+  const epoch = connectionEpoch;
+  const wasConnected = connectionState == "connected";
+  heartbeatInflight = (async () => {
+    try {
+      const valid = await refreshAgents({ heartbeat: true, generation });
+      if (!valid || generation != authGeneration || epoch != connectionEpoch || !TOKEN) return false;
+      setConnected(true);
+      refreshLog().catch(() => {});
+      if (!wasConnected) refreshUsage().catch(() => {});
+      return true;
+    } catch (error) {
+      if (generation == authGeneration && epoch == connectionEpoch && TOKEN) setConnected(false);
+      return false;
+    } finally {
+      heartbeatInflight = null;
+    }
+  })();
+  return heartbeatInflight;
 }
 
 function startApp() {
   document.body.classList.remove("locked");
   updateAlertsButton();
-  if (started) return;
+  if (started) {
+    heartbeat();
+    return;
+  }
   started = true;
-  pollAgents();
-  pollLog();
-  pollUsage();
+  connectionState = navigator.onLine === false ? "offline" : "reconnecting";
+  heartbeat();
   setInterval(pollAgents, 4000);
   setInterval(pollLog, 2500);
   setInterval(pollUsage, 20000);
@@ -569,9 +718,18 @@ $("#usage").addEventListener("click", e => {
 // Backgrounded tabs throttle timers; refresh immediately on return.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState != "visible" || !started || !TOKEN) return;
-  pollAgents();
-  pollLog();
-  pollUsage();
+  heartbeat();
+});
+
+window.addEventListener("offline", () => {
+  if (started && TOKEN) setOffline();
+});
+
+window.addEventListener("online", () => {
+  if (!started || !TOKEN) return;
+  connectionEpoch++;
+  connectionState = "reconnecting";
+  heartbeat();
 });
 
 function syncOtpCells() {
@@ -636,13 +794,15 @@ $("#pairform").addEventListener("submit", async e => {
   }
   pairingInflight = true;
   setPairStatus("Verifying\u2026");
+  const scope = requestScope(MUTATION_TIMEOUT_MS);
   try {
-    const r = await fetch(API_BASE + "/api/pair?token=" + encodeURIComponent(LINK_TOKEN), {
+    const r = await requestDeadline(() => fetch(API_BASE + "/api/pair?token=" + encodeURIComponent(LINK_TOKEN), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code }),
-    });
-    const body = await r.json();
+      signal: scope.signal,
+    }), scope);
+    const body = await requestDeadline(() => r.json(), scope);
     if (!r.ok) {
       if (body.error == "bad link token") {
         invalidLink("This Remote Control link is invalid or expired. Open Connect in Toki and use its latest link.");
@@ -656,6 +816,12 @@ $("#pairform").addEventListener("submit", async e => {
       throw new Error(body.error || "verification failed");
     }
     TOKEN = body.token;
+    authGeneration++;
+    cancelActiveRequests();
+    tokenTransport = null;
+    transportProbe = null;
+    transportProbeGeneration = null;
+    connectionState = "reconnecting";
     saveSession(TOKEN, body.expiresIn);
     setPairStatus("");
     startApp();
@@ -663,6 +829,7 @@ $("#pairform").addEventListener("submit", async e => {
     feedback("error");
     setPairStatus(err.message);
   } finally {
+    scope.close();
     pairingInflight = false;
   }
 });
@@ -933,7 +1100,8 @@ function renderAgents() {
     const sel = a.pid == current ? " sel" : "";
     const closeBtn = a.close
       ? '<button type="button" class="ddclose" data-close-pid="' + escAttr(a.pid) +
-        '" aria-label="Close session: ' + escAttr(plainTitle(a.title)) + '" title="Close session">&#10005;</button>'
+        '"' + (connectionState != "connected" ? " disabled" : "") +
+        ' aria-label="Close session: ' + escAttr(plainTitle(a.title)) + '" title="Close session">&#10005;</button>'
       : "";
     return (startsReadOnly ? '<div class="ddgroup">Read-only</div>' : "") +
       '<div class="ddrow' + sel + needs + '">' +
@@ -1030,7 +1198,8 @@ function renderT3Open(agent) {
 
 function updateComposer(agent) {
   const writable = !!(agent && agent.writable);
-  const enabled = writable && !sending && !uploading;
+  const enabled = writable && !sending && !uploading &&
+    connectionState == "connected";
   $("#readonly").style.display = agent && !writable ? "block" : "none";
   renderT3Open(agent);
   // Hosted UI versions can be newer than the server; gate uploads on its capability flag.
@@ -1056,7 +1225,15 @@ function updateComposer(agent) {
     else if (el.id == "screen") el.disabled = !(canMirror || modelMirror);
     else el.disabled = !enabled;
   });
-  if (typeof renderHeldPromptBar == "function") renderHeldPromptBar(agent ? agent.pid : null);
+  const networkEnabled = connectionState == "connected";
+  for (const id of ["drawernewbtn", "nsstart"]) {
+    const el = $("#" + id);
+    if (el) el.disabled = !networkEnabled;
+  }
+  document.querySelectorAll(".ddclose,.u-redeem").forEach(el => {
+    el.disabled = !networkEnabled;
+  });
+  renderHeldPromptBar(agent ? agent.pid : null);
   // The avatar names who the reply is going to, which the placeholder alone never did once
   // more than one agent was running.
   $("#composeravatar").innerHTML = agent ? providerLogo(agent.provider) : "";
@@ -1235,8 +1412,9 @@ function openCommandMirror(agent, cmd, label) {
   if (!agent || !cmd) return;
   // Fire the command in the CLI's own TUI, then mirror whatever it draws -- a picker, /usage
   // output, /help -- and let the key footer drive it, rather than sending it as a reply.
-  send({ text: cmd }, agent.pid);
+  const result = send({ text: cmd }, agent.pid);
   openMirror(agent, label, "Opening " + cmd + "…", 450, true);
+  return result;
 }
 
 function openModelMirror(agent) {
@@ -1407,6 +1585,7 @@ function renderHeldPromptBar(pid = current) {
       }
       if (msg) {
         msg.value = entry.prompt;
+        composerRevision++;
         if (typeof resizeComposer == "function") resizeComposer();
         if (msg.focus) msg.focus();
       }
@@ -1430,6 +1609,7 @@ function restoreHeldPromptFor(pid) {
   if (held && held.prompt && msg && !hasComposerDraft()) {
     heldSessionPrompts.delete(pid);
     msg.value = held.prompt;
+    composerRevision++;
     if (typeof resizeComposer == "function") resizeComposer();
   }
   renderHeldPromptBar(pid);
@@ -1463,8 +1643,16 @@ async function probeSpawnSupport() {
   } catch (e) {}
 }
 
-async function refreshAgents() {
-  agents = await api("/api/agents");
+async function refreshAgents(options = {}) {
+  const generation = options.generation == null ? authGeneration : options.generation;
+  const requestToken = TOKEN;
+  const result = await api("/api/agents", options.heartbeat ? {
+    __heartbeat: true,
+    __timeout: HEARTBEAT_TIMEOUT_MS,
+  } : undefined);
+  if (generation != authGeneration || requestToken != TOKEN) return false;
+  if (!Array.isArray(result)) throw new Error("Invalid agents response");
+  agents = result;
   if (agents.some(a => a.spawn)) spawnSupported = true;
   else if (!agents.length && !spawnProbed) probeSpawnSupport();
   let prev = current;
@@ -1545,6 +1733,7 @@ async function refreshAgents() {
             if (!hasComposerText() && queuedPrompt) {
               heldSessionPrompts.delete(spawned.pid);
               $("#msg").value = queuedPrompt;
+              composerRevision++;
               resizeComposer();
             }
           }
@@ -1555,6 +1744,7 @@ async function refreshAgents() {
           clearPendingImage();
           if (queuedPrompt) {
             $("#msg").value = queuedPrompt;
+            composerRevision++;
             resizeComposer();
           }
           switched = true;
@@ -1565,7 +1755,7 @@ async function refreshAgents() {
   if (!switched && agents.length && !agents.some(a => a.pid == prev)) {
     current = agents[0].pid;
     resetTranscript();
-    clearPendingImage();  // Attachments are agent-scoped.
+    clearPendingImage();
     restoreHeldPromptFor(current);
     switched = true;
   }
@@ -1573,6 +1763,7 @@ async function refreshAgents() {
   renderHeldPromptBar(current);
   renderAttention(agents.find(x => x.pid == current));
   if (switched) refreshLog().catch(() => {});
+  return true;
 }
 
 // Persist picker selections and rendered approvals across polls until the pending prompt changes.
@@ -2111,6 +2302,7 @@ function resolveToolNode(entry) {
 
 async function refreshLog() {
   if (!current) return;
+  if (connectionState != "connected") return;
   if (logInflight) {
     logQueued = true;
     return;
@@ -2119,6 +2311,9 @@ async function refreshLog() {
   logQueued = false;
   const epoch = logEpoch;
   const reqOffset = offset;
+  const generation = authGeneration;
+  const requestToken = TOKEN;
+  const requestPID = current;
   let r;
   try {
     r = await api(`/api/transcript?pid=${current}&offset=${reqOffset}`);
@@ -2129,6 +2324,7 @@ async function refreshLog() {
     }
   }
   if (epoch != logEpoch) return;
+  if (generation != authGeneration || requestToken != TOKEN || requestPID != current) return;
   if (reqOffset != offset) return;
   if (r.reset) {
     resetTranscript();
@@ -2215,6 +2411,7 @@ async function refreshLog() {
 let sending = false;
 // Upload and terminal send share one guard; disable every send path while either owns it.
 let uploading = false;
+let composerRevision = 0;
 let statusTimer = null;
 
 function setUploading(on) {
@@ -2252,6 +2449,7 @@ function setStatus(message, kind, onDismiss = null, dismissLabel = "Dismiss") {
 // Callers that await first pass their captured pid to prevent cross-agent delivery.
 async function send(body, pid = current) {
   if (!pid || sending || uploading) return false;
+  if (connectionState != "connected") return false;
   const agent = agents.find(a => a.pid == pid);
   if (!agent || !agent.writable) return false;
   sending = true;
@@ -2276,7 +2474,10 @@ async function send(body, pid = current) {
     return true;
   } catch (e) {
     feedback("error");
-    setStatus("Couldn\u2019t send: " + e.message, "error");
+    const uncertain = /timed out|network|failed to fetch|load failed/i.test(e.message || "");
+    setStatus(uncertain
+      ? "Couldn\u2019t confirm the send - it may have been delivered."
+      : "Couldn\u2019t send: " + e.message, "error");
     return false;
   } finally {
     sending = false;
@@ -2285,16 +2486,26 @@ async function send(body, pid = current) {
   }
 }
 
-function sendText(text) {
+function sendText(text, pid = current, clearSubmittedDraft = false) {
+  if (!pid) return;
+  const revision = composerRevision;
+  const submittedDraft = $("#msg").value;
   addEcho(text);
   awaitingReply = true;
   showTyping();
   scrollToLatest();
-  send({ text }).then(ok => {
+  send({ text }, pid).then(ok => {
     if (!ok) {
       markEchoFailed();
       awaitingReply = false;
       hideTyping();
+      return;
+    }
+    if (clearSubmittedDraft && current == pid && composerRevision == revision &&
+        $("#msg").value == submittedDraft && submittedDraft.trim() == text.trim()) {
+      $("#msg").value = "";
+      resizeComposer();
+      renderHeldPromptBar(current);
     }
   });
 }
@@ -2304,6 +2515,7 @@ const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_SEND_CHARS = 8000;
 
 let pendingImage = null;
+let pendingImageRevision = 0;
 
 function uploadsSupported() {
   const a = agents.find(x => x.pid == current);
@@ -2320,12 +2532,14 @@ function setPendingImage(blob) {
     return;
   }
   if (pendingImage) URL.revokeObjectURL(pendingImage.url);
-  pendingImage = { blob, url: URL.createObjectURL(blob) };
+  pendingImageRevision++;
+  pendingImage = { blob, url: URL.createObjectURL(blob), revision: pendingImageRevision };
   renderAttachPreview();
 }
 
 function clearPendingImage() {
   if (pendingImage) URL.revokeObjectURL(pendingImage.url);
+  pendingImageRevision++;
   pendingImage = null;
   renderAttachPreview();
 }
@@ -2351,6 +2565,7 @@ async function uploadImage(blob) {
     reader.readAsDataURL(blob);
   });
   const r = await api("/api/upload", {
+    __timeout: 90000,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ image: dataUrl }),
@@ -2363,26 +2578,26 @@ async function submitComposer() {
   if (sending || uploading) return;
   const input = $("#msg");
   const caption = input.value.trim();
+  const draftRevision = composerRevision;
   if (!pendingImage) {
     if (!caption) return;
-    input.value = "";
-    resizeComposer();
-    renderHeldPromptBar(current);
-    const agent = agents.find(a => a.pid == current);
+    const pid = current;
+    const agent = agents.find(a => a.pid == pid);
     if (isSlashCommand(caption) && agent && agent.writable && agent.screen) {
-      openCommandMirror(agent, caption, "Running " + caption + ": drive it with the keys below");
+      const submittedDraft = input.value;
+      const ok = await openCommandMirror(agent, caption, "Running " + caption + ": drive it with the keys below");
+      if (ok && current == pid && composerRevision == draftRevision && input.value == submittedDraft) {
+        input.value = "";
+        resizeComposer();
+        renderHeldPromptBar(current);
+      }
       return;
     }
-    sendText(caption);
+    sendText(caption, pid, true);
     return;
   }
-  const pid = current;  // Bind the upload and reply to the selected agent.
+  const pid = current;
   const image = pendingImage;
-  pendingImage = null;
-  renderAttachPreview();
-  input.value = "";
-  resizeComposer();
-  renderHeldPromptBar(current);
   setUploading(true);
   let echoed = false;
   try {
@@ -2406,15 +2621,20 @@ async function submitComposer() {
     }
     const ok = await send({ text: message }, pid);
     if (ok) {
-      URL.revokeObjectURL(image.url);
+      if (current == pid && pendingImage === image && composerRevision == draftRevision) {
+        clearPendingImage();
+        input.value = "";
+        resizeComposer();
+      }
+      else if (pendingImage === image) {
+        clearPendingImage();
+      }
     } else if (echoed && pendingEcho) {
-      // The failed bubble retries the already-uploaded path, so the local blob is no longer needed.
       markEchoFailed();
       awaitingReply = false;
       hideTyping();
-      URL.revokeObjectURL(image.url);
+      restoreAttachment(image, caption, pid);
     } else {
-      // Without a visible retry bubble, restore the attachment for a manual retry.
       restoreAttachment(image, caption, pid);
     }
   } catch (e) {
@@ -2427,6 +2647,10 @@ async function submitComposer() {
 
 // Restore only into the bound agent's shared composer; otherwise a retry could be misdelivered.
 function restoreAttachment(image, caption, pid) {
+  if (pendingImage !== image || image.revision != pendingImageRevision) {
+    if (pendingImage !== image) URL.revokeObjectURL(image.url);
+    return;
+  }
   if (current != pid) {
     URL.revokeObjectURL(image.url);
     // Navigation may have disabled this footer while uploading was still true.
@@ -2572,7 +2796,7 @@ $("#log").addEventListener("click", e => {
   const text = f.textContent;
   f.remove();
   feedback("tap");
-  sendText(text);
+  sendText(text, current, !pendingImage);
 });
 
 function resizeComposer() {
@@ -2590,6 +2814,7 @@ function resizeComposer() {
 $("#expand").addEventListener("click", toggleComposerExpanded);
 $("#terminaltoggle").addEventListener("click", () => setTerminalControlsOpen($("#terminalkeys").hidden));
 $("#msg").addEventListener("input", () => {
+  composerRevision++;
   resizeComposer();
   updateAutocomplete();
   renderHeldPromptBar(current);
@@ -2851,7 +3076,7 @@ function renderNewSessionForm() {
     $("#nsstart").disabled = true;
     return;
   }
-  $("#nsstart").disabled = spawningSession;
+  $("#nsstart").disabled = spawningSession || !canPoll();
   if (!providers.some(p => p.id == nsState.provider)) nsState.provider = providers[0].id;
   const activeProv = providers.find(p => p.id == nsState.provider) || providers[0];
 
@@ -3130,7 +3355,7 @@ $("#nsstart").addEventListener("click", async () => {
     $("#nsstatus").textContent = "Couldn\u2019t start session: " + msg;
   } finally {
     spawningSession = false;
-    btn.disabled = !((spawnOptionsCache && spawnOptionsCache.providers || []).length);
+    btn.disabled = !canPoll() || !((spawnOptionsCache && spawnOptionsCache.providers || []).length);
     btn.textContent = "Start session";
   }
 });
@@ -3330,7 +3555,7 @@ function manualConnect() {
     remoteAPIBase(host);
   } catch (e) {
     feedback("error");
-    setPairStatus("Enter your Mac\u2019s Tailscale host, like name.tailnet.ts.net.", "manualhost");
+    setPairStatus("Enter your Mac\u2019s Tailscale host, like name.tailnet.ts.net or name.tailnet.ts.net:8766.", "manualhost");
     return;
   }
   connectWith(host, token);
@@ -3567,14 +3792,15 @@ function resolveScanLink(value, pageURL) {
   const token = params.get("token");
   if (!token) return { error: "That QR code isn\u2019t a Toki Remote Control link." };
   const named = (params.get("host") || "").trim();
-  if (named)
+  if (named) {
     return isTailscaleHost(named)
       ? { host: named, token }
       : { error: "That link\u2019s address isn\u2019t a Tailscale name. Open Connect in Toki and scan its current code." };
+  }
   // Cross-origin HTTPS pages can reach only the Tailscale form, not a plain-HTTP LAN link.
   if (pageOrigin && target.origin == pageOrigin) return { host: "", token };
-  if (isTailscaleHost(target.hostname)) return { host: target.hostname, token };
-  return { error: "This page can\u2019t reach " + target.hostname + ". Open that link directly on this device, or switch Toki\u2019s host to Tailscale." };
+  if (isTailscaleHost(target.host)) return { host: target.host, token };
+  return { error: "This page can\u2019t reach " + target.host + ". Open that link directly on this device, or switch Toki\u2019s host to Tailscale." };
 }
 
 function handleScan(value) {

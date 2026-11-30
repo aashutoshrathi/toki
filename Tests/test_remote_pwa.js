@@ -342,6 +342,7 @@ const el = () => ({ hidden: true, textContent: "", innerHTML: "", attrs: {}, cla
 ["#usagetoggle", "#usage", "#usagesummary"].forEach(id => { nodes[id] = el(); });
 const render = vm.createContext({
   Math,
+  connectionState: "connected",
   $: id => nodes[id],
   dispTitle: t => t,
   plainTitle: t => t,
