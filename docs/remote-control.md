@@ -99,8 +99,7 @@ Under **Advanced → App** you choose where the phone loads the interface from:
 | Local / Local network | This Mac, at a specific address |
 
 **Same as host** is the safer default because there is no third party in it at all. The hosted
-option exists because it is convenient: it works before you have `tailscale serve` running, and a
-phone can reach it without the Mac serving HTTPS.
+option serves the interface separately, but still needs Tailscale HTTPS to reach the Mac API.
 
 The tradeoff is worth stating plainly. The hosted page only serves the interface, and your agent
 data never touches it: transcripts and replies travel directly between your phone and your Mac
@@ -230,8 +229,14 @@ are "on the same Wi-Fi". Nothing on the Mac can fix this. Use Tailscale.
 "From anywhere" over Tailscale needs both enabled in the tailnet admin console, and
 `tailscale serve` fronting the port so the phone gets a real certificate. Toki runs the serve
 command for you when you start the server with Tailscale as the host — it does not wait to be
-asked. It will not overwrite an existing handler on port 443, though: if something else is already
-served there, Toki warns and leaves the replacement to an explicit click.
+asked. Toki uses a separate HTTPS port, **8766** by default, which you can change in Advanced
+settings. The companion server still listens on local HTTP port 8765. Connection links include
+the HTTPS port, for example `https://my-mac.example.ts.net:8766/`.
+
+Toki checks the selected HTTPS port before configuring it. If another service owns it, choose a
+different port. Toki does not replace that service or reset your Tailscale Serve configuration.
+An older Toki route on 443 is left in place so existing links keep working; new links use the
+selected port. Removing an old route is a separate manual action after checking which app owns it.
 
 Two things stop Toki from enabling it, and it says which one you hit and what clears it. Tailscale
 only lets its *operator* change serve settings, which is fixed once with
@@ -241,6 +246,20 @@ all — the Mac App Store build ships no usable CLI — it hands you the exact c
 
 If `tailscale status` cannot be read, you can type the `.ts.net` host by hand in Settings, and the
 HTTPS status and its Enable button still appear.
+
+### Testing a beta interface
+
+Choose **Advanced → App → Same as host** and open the current Connect link to test the web UI
+bundled with your installed beta. The fixed hosted URL updates separately when its deployment
+changes; an older hosted page may not understand a beta feature or a port in the server address.
+
+### When the server disconnects
+
+The web app checks the server regularly and shows a reconnecting state when it cannot reach it.
+Drafts stay in the page, but actions that send commands are blocked until the server responds.
+A lost response does not trigger a second send: check the terminal before retrying an action whose
+delivery could not be confirmed. If the server invalidates the session on restart, pair again
+using the current Connect link and code.
 
 ### Cloudflare Tunnel is a public URL, and is not recommended
 

@@ -184,11 +184,13 @@ function pageTransport(apiBase, token, fetchImpl) {
     "TOKEN",
     "fetch",
     "lockApp",
-    `${transport}\nreturn { api, get legacy() { return tokenTransport === "query"; } };`
+    "started",
+    "navigator",
+    `${transport}\nconnectionState = "connected";\nreturn { api, get legacy() { return tokenTransport === "query"; } };`
   );
   const mod = build(apiBase, token, fetchImpl, () => {
     lockedOut = true;
-  });
+  }, true, { onLine: true });
   return { mod, lockedOut: () => lockedOut };
 }
 
