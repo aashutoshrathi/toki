@@ -39,6 +39,30 @@ for (const value of [
   assert.throws(() => vm.runInContext(`remoteAPIBase(${JSON.stringify(value)})`, authority), value);
 }
 
+const manualNodes = { "#manualhost": { value: "" }, "#manualtoken": { value: "token" } };
+let connectedHost;
+let manualError;
+Object.assign(authority, {
+  $: id => manualNodes[id], feedback() {},
+  connectWith(host) { connectedHost = host; },
+  setPairStatus(message) { manualError = message; },
+});
+vm.runInContext(functionSource("manualConnect"), authority);
+for (const host of ["https://Mac.Example.ts.net:8766/", "mac.example.ts.net:8766"]) {
+  connectedHost = null;
+  manualNodes["#manualhost"].value = host;
+  vm.runInContext("manualConnect()", authority);
+  assert.equal(connectedHost.toLowerCase(), "mac.example.ts.net:8766");
+}
+for (const host of ["https://user@mac.example.ts.net/", "https://mac.example.ts.net/path/", "https://mac.example.ts.net/?token=x"]) {
+  connectedHost = null;
+  manualError = null;
+  manualNodes["#manualhost"].value = host;
+  vm.runInContext("manualConnect()", authority);
+  assert.equal(connectedHost, null);
+  assert.ok(manualError);
+}
+
 let now = 0;
 const timers = new Map();
 let nextTimer = 1;
@@ -194,6 +218,17 @@ function heartbeatContext(fetchImpl, lockFn = () => {}) {
   assert.equal(vm.runInContext("connectionState", offline), "offline");
   assert.equal(vm.runInContext("controlsEnabled", offline), false);
 
+  const localWhileOffline = heartbeatContext(() => Promise.resolve({
+    ok: true, status: 200, json: async () => [],
+  }));
+  vm.runInContext("navigator.onLine = false; setOffline()", localWhileOffline);
+  assert.equal(await vm.runInContext("heartbeat()", localWhileOffline), true,
+    "a reachable local server recovers without a browser online event");
+  assert.equal(vm.runInContext("connectionState", localWhileOffline), "connected");
+  vm.runInContext(functionSource("canPoll"), localWhileOffline);
+  assert.equal(vm.runInContext("canPoll()", localWhileOffline), true);
+  await vm.runInContext("api('/api/send', { method: 'POST' })", localWhileOffline);
+
   let resolveStale;
   const stale = heartbeatContext(() => new Promise(resolve => { resolveStale = resolve; }));
   const staleRequest = vm.runInContext("heartbeat()", stale);
@@ -224,6 +259,41 @@ function heartbeatContext(fetchImpl, lockFn = () => {}) {
   `, cancelled);
   await assert.rejects(cancelledRequest, /timed out/);
   assert.equal(cancelledRequest.taskRan(), false, "an already-cancelled request does not start its task");
+
+  let safariRequests = 0;
+  const safariStatuses = [];
+  const safari = transportContext(() => {
+    safariRequests++;
+    return Promise.reject(new TypeError("Load failed"));
+  });
+  Object.assign(safari, {
+    current: 11, sending: false, uploading: false, agents: [{ pid: 11, writable: true }],
+    updateComposer() {}, feedback() {}, setStatus(message) { safariStatuses.push(message); },
+  });
+  vm.runInContext(functionSource("send"), safari);
+  assert.equal(await vm.runInContext("send({ text: 'hello' })", safari), false);
+  assert.equal(safariRequests, 1, "Safari failures never replay a mutation");
+  assert.ok(safariStatuses.some(message => message.includes("may have been delivered")));
+
+  let finishUpload;
+  const upload = transportContext(() => new Promise(resolve => { finishUpload = resolve; }));
+  upload.FileReader = class {
+    readAsDataURL() { this.result = "data:image/png;base64,fixture"; this.onload(); }
+  };
+  vm.runInContext(functionSource("uploadImage"), upload);
+  let uploadSettled = false;
+  const slowUpload = vm.runInContext("uploadImage({})", upload);
+  slowUpload.then(() => { uploadSettled = true; }, () => { uploadSettled = true; });
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+  await tick(16000);
+  assert.equal(uploadSettled, false, "uploads can exceed the terminal mutation deadline");
+  finishUpload({ ok: true, json: async () => ({ path: "/tmp/image.png" }) });
+  assert.equal(await slowUpload, "/tmp/image.png");
+  const stalledUpload = vm.runInContext("uploadImage({})", upload);
+  const stalledRejected = assert.rejects(stalledUpload, /timed out/);
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+  await tick(90000);
+  await stalledRejected;
 
   let resolveTextSend;
   const textDraft = { value: "first draft" };
@@ -263,6 +333,24 @@ function heartbeatContext(fetchImpl, lockFn = () => {}) {
   resolveTextSend(true);
   for (let i = 0; i < 4; i++) await Promise.resolve();
   assert.equal(textDraft.value, "", "confirmed composer submit clears its own unchanged draft");
+
+  const retryBody = app.slice(app.indexOf('  const f = e.target.closest(".m.user.failed");'),
+    app.indexOf('\n});', app.indexOf('  const f = e.target.closest(".m.user.failed");')));
+  Object.assign(textCtx, {
+    pendingImage: null, feedback() {},
+    e: { target: { closest: () => ({ textContent: "retry me", remove() {} }) } },
+  });
+  vm.runInContext("function retryEcho() { " + retryBody + "\n}", textCtx);
+  textDraft.value = "retry me";
+  vm.runInContext("retryEcho()", textCtx);
+  resolveTextSend(true);
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.equal(textDraft.value, "", "successful bubble retry clears the matching unchanged draft");
+  textDraft.value = "new draft";
+  vm.runInContext("retryEcho()", textCtx);
+  resolveTextSend(true);
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.equal(textDraft.value, "new draft", "bubble retry preserves a different draft");
 
   const imageURL = [];
   let resolveImageSend;

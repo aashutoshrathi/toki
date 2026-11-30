@@ -53,7 +53,7 @@ assert.match(css, /\.m\.typing/);
 assert.match(css, /@keyframes tblink/);
 // Tap-to-retry on a failed message, and the question/approval panel is dismissed on answer.
 assert.match(app, /\.m\.user\.failed/);
-assert.match(app, /f\.remove\(\);\s*feedback\("tap"\);\s*sendText\(text\)/);
+assert.match(app, /f\.remove\(\);\s*feedback\("tap"\);\s*sendText\(text, current, !pendingImage\)/);
 assert.match(app, /\$\("#alert"\)\.style\.display\s*=\s*"none"/);
 assert.match(css, /Tap to retry/);
 // Privacy toggle masks agent names in the picker for recordings.

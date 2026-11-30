@@ -267,7 +267,6 @@ function tokenTransportOnce(generation, scope) {
 async function api(p, o) {
   const method = String((o && o.method) || "GET").toUpperCase();
   const heartbeat = !!(o && o.__heartbeat);
-  if (!heartbeat && navigator.onLine === false) throw new Error("Offline");
   if (!heartbeat && method != "GET" && started && connectionState != "connected") {
     throw new Error(connectionState == "offline" ? "Offline" : "Not connected");
   }
@@ -359,7 +358,7 @@ function setOffline() {
 }
 
 function canPoll() {
-  return !!TOKEN && connectionState == "connected" && navigator.onLine !== false;
+  return !!TOKEN && connectionState == "connected";
 }
 
 let usageOpen = false;
@@ -662,7 +661,7 @@ function pollLog() {
 }
 
 function heartbeat() {
-  if (!TOKEN || connectionState == "authRequired" || connectionState == "offline" || navigator.onLine === false) {
+  if (!TOKEN || connectionState == "authRequired") {
     return Promise.resolve(false);
   }
   if (heartbeatInflight) return heartbeatInflight;
@@ -672,15 +671,13 @@ function heartbeat() {
   heartbeatInflight = (async () => {
     try {
       const valid = await refreshAgents({ heartbeat: true, generation });
-      if (!valid || generation != authGeneration || epoch != connectionEpoch ||
-          navigator.onLine === false || connectionState == "offline" || !TOKEN) return false;
+      if (!valid || generation != authGeneration || epoch != connectionEpoch || !TOKEN) return false;
       setConnected(true);
       refreshLog().catch(() => {});
       if (!wasConnected) refreshUsage().catch(() => {});
       return true;
     } catch (error) {
-      if (generation == authGeneration && epoch == connectionEpoch &&
-          navigator.onLine !== false && connectionState != "offline" && TOKEN) setConnected(false);
+      if (generation == authGeneration && epoch == connectionEpoch && TOKEN) setConnected(false);
       return false;
     } finally {
       heartbeatInflight = null;
@@ -2477,7 +2474,7 @@ async function send(body, pid = current) {
     return true;
   } catch (e) {
     feedback("error");
-    const uncertain = /timed out|network|failed to fetch/i.test(e.message || "");
+    const uncertain = /timed out|network|failed to fetch|load failed/i.test(e.message || "");
     setStatus(uncertain
       ? "Couldn\u2019t confirm the send - it may have been delivered."
       : "Couldn\u2019t send: " + e.message, "error");
@@ -2568,6 +2565,7 @@ async function uploadImage(blob) {
     reader.readAsDataURL(blob);
   });
   const r = await api("/api/upload", {
+    __timeout: 90000,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ image: dataUrl }),
@@ -2798,7 +2796,7 @@ $("#log").addEventListener("click", e => {
   const text = f.textContent;
   f.remove();
   feedback("tap");
-  sendText(text);
+  sendText(text, current, !pendingImage);
 });
 
 function resizeComposer() {
@@ -3546,7 +3544,7 @@ function connectWith(host, token) {
 }
 
 function manualConnect() {
-  const host = $("#manualhost").value.trim();
+  const host = $("#manualhost").value.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   const token = $("#manualtoken").value.trim();
   if (!token) {
     feedback("error");
