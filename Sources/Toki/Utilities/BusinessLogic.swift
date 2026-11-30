@@ -344,6 +344,8 @@ func bestExpiringCodexGrant(
 ) -> ResetGrantItem? {
     snapshot.resetCreditGrants.first { grant in
         guard grant.count > 0,
+              let currentGrantID = grant.redemptionID,
+              !currentGrantID.isEmpty,
               let expiry = grant.expiry,
               expiry > now,
               expiry.timeIntervalSince(now) <= TimeInterval(minutes * 60) else {
@@ -351,7 +353,7 @@ func bestExpiringCodexGrant(
         }
         guard let lastRedeemedExpiry else { return true }
         guard abs(expiry.timeIntervalSince(lastRedeemedExpiry)) < 1 else { return true }
-        guard let lastRedeemedGrantID, let currentGrantID = grant.redemptionID else { return false }
+        guard let lastRedeemedGrantID else { return false }
         return currentGrantID != lastRedeemedGrantID
     }
 }

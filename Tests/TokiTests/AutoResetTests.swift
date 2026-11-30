@@ -703,6 +703,41 @@ final class AutoResetTests: XCTestCase {
         XCTAssertFalse(expiring(account, within: 5, lastRedeemedExpiry: sameExpiry, lastRedeemedGrantID: "grant-next"))
     }
 
+    func testCodexExpiryDoesNotReplaceAnIDlessSelectionWithAGuardedCredit() throws {
+        let guardedExpiry = now.addingTimeInterval(120)
+        let unknownExpiry = now.addingTimeInterval(180)
+        let parsed = CodexRateLimits(json: ["rateLimitResetCredits": [
+            "availableCount": 2,
+            "credits": [
+                ["id": "guarded", "expiresAt": guardedExpiry.timeIntervalSince1970],
+                ["expiresAt": unknownExpiry.timeIntervalSince1970]
+            ]
+        ]])
+        var account = snapshot(provider: .codex, weeklyLeft: 80, credits: 2, expiry: guardedExpiry)
+        account.resetCreditGrants = parsed.resetCreditGrants
+        XCTAssertNil(claim(account, preferences: claimPreferences(minutes: 5),
+                           lastRedeemedExpiry: guardedExpiry, lastRedeemedGrantID: "guarded"))
+        XCTAssertFalse(expiring(account, within: 5, lastRedeemedExpiry: guardedExpiry,
+                                lastRedeemedGrantID: "guarded"))
+
+        account.resetCreditGrants[1].redemptionID = "next-credit"
+        let next = try XCTUnwrap(claim(account, preferences: claimPreferences(minutes: 5),
+                                      lastRedeemedExpiry: guardedExpiry, lastRedeemedGrantID: "guarded"))
+        XCTAssertEqual(next.creditID, "next-credit")
+        XCTAssertEqual(next.guardDate, unknownExpiry)
+    }
+
+    func testCodexExpiryRequiresIdentityForDetailedCredits() {
+        let expiry = now.addingTimeInterval(120)
+        var account = snapshot(provider: .codex, weeklyLeft: 80, credits: 1, expiry: expiry)
+        for id: String? in [nil, ""] {
+            account.resetCreditGrants = [ResetGrantItem(
+                id: "display-only", redemptionID: id, label: nil, kind: .standard, count: 1, expiry: expiry
+            )]
+            XCTAssertNil(claim(account, preferences: claimPreferences(minutes: 5)))
+        }
+    }
+
     func testCodexAutoResetExpiryDistinguishesSameExpiryCreditIDs() throws {
         let sameExpiry = now.addingTimeInterval(3 * 60)
         var account = snapshot(provider: .codex, weeklyLeft: 80, credits: 2, expiry: sameExpiry)
