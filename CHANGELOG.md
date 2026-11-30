@@ -21,6 +21,7 @@ One Line: Start and close agent sessions from your phone, with a redesigned Remo
 - **The new app still works with an older Toki.** A phone that opens the redesigned app against a Mac running an earlier version hides the features that server does not support.
 
 ### Fixed
+- **Codex reset credits show their own expiration dates.** The confirmation sheet lists each credit separately instead of grouping the queue under the first credit’s deadline. Missing expiration details are shown as not provided, and redeeming a credit updates the remaining dates.
 - **Delayed session launches preserve your draft.** If a new session takes time to appear, text and images in the current composer stay in place. The launch prompt stays attached to the intended session, with recovery controls and saved prompts if that session exits.
 - **Malformed Antigravity metadata no longer blocks new sessions.** Invalid database values or transcript records are skipped so the session launcher can still list providers and models.
 - **Codex backend protection follows command arguments.** Standalone sessions can close when their prompt mentions `app-server`, while shared backends stay protected. If exact arguments are unavailable, ambiguous option values keep the process protected.

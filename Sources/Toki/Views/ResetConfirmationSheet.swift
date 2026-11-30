@@ -1,5 +1,33 @@
 import SwiftUI
 
+func resetGrantPresentationItems(
+    provider: Provider,
+    grants: [ResetGrantItem]
+) -> [ResetGrantItem] {
+    guard provider == .codex else { return grants }
+
+    return grants.flatMap { grant in
+        guard grant.count > 1 else { return [grant] }
+
+        return (0..<grant.count).map { index in
+            var item = grant
+            item.id = index == 0 ? grant.id : "\(grant.id)-display-\(index)"
+            item.count = 1
+            item.isNext = index == 0 && grant.isNext
+            if index > 0 {
+                item.expiry = nil
+                item.redemptionID = nil
+            }
+            return item
+        }
+    }
+}
+
+func resetGrantExpiryText(for expiry: Date?, provider: Provider) -> String {
+    guard let expiry else { return provider == .codex ? "Not provided" : "—" }
+    return resetDescription(for: expiry)
+}
+
 struct ResetConfirmationSheet: View {
     var snapshot: AccountSnapshot
     var accountDisplayName: String? = nil
@@ -9,26 +37,30 @@ struct ResetConfirmationSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    private var presentationGrants: [ResetGrantItem] {
+        resetGrantPresentationItems(provider: snapshot.provider, grants: snapshot.allResetGrants)
+    }
+
     private var activeGrant: ResetGrantItem? {
         if let selectedGroup {
             let targetID = selectedGroup.grantID ?? selectedGroup.id
-            if let match = snapshot.allResetGrants.first(where: { $0.id == targetID }) {
+            if let match = presentationGrants.first(where: { $0.id == targetID || $0.redemptionID == targetID }) {
                 return match
             }
         }
-        return snapshot.allResetGrants.first(where: { $0.isNext }) ?? snapshot.allResetGrants.first
+        return presentationGrants.first(where: { $0.isNext }) ?? presentationGrants.first
     }
 
     private var upcomingGrants: [ResetGrantItem] {
         guard let active = activeGrant else { return [] }
         var list: [ResetGrantItem] = []
-        if active.count > 1 {
+        if snapshot.provider != .codex, active.count > 1 {
             var remaining = active
             remaining.count = active.count - 1
             remaining.isNext = false
             list.append(remaining)
         }
-        for item in snapshot.allResetGrants where item.id != active.id {
+        for item in presentationGrants where item.id != active.id {
             var queued = item
             queued.isNext = false
             list.append(queued)
@@ -37,9 +69,8 @@ struct ResetConfirmationSheet: View {
     }
 
     private var targetGrantID: String? {
-        // Codex does not accept synthetic client-side credit IDs; it expects nil to pick soonest
         if snapshot.provider == .codex {
-            return nil
+            return activeGrant?.redemptionID
         }
         if let grantID = selectedGroup?.grantID {
             return grantID
@@ -167,7 +198,7 @@ struct ResetConfirmationSheet: View {
             footerActions
         }
         .padding(18)
-        .frame(width: 390)
+        .frame(width: snapshot.provider == .codex ? 480 : 390)
     }
 
     private var headerView: some View {
@@ -259,17 +290,17 @@ struct ResetConfirmationSheet: View {
 
                 Spacer()
 
-                if let expiry = grant.expiry {
+                if grant.expiry != nil || snapshot.provider == .codex {
                     Label {
-                        Text("Expires \(resetDescription(for: expiry))")
+                        Text("Expires \(resetGrantExpiryText(for: grant.expiry, provider: snapshot.provider))")
                             .font(.system(size: 10.5))
+                            .fixedSize(horizontal: false, vertical: true)
                     } icon: {
                         Image(systemName: "clock")
                             .font(.system(size: 9.5))
                     }
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help("Expires \(resetDescription(for: expiry))")
+                    .help("Expires \(resetGrantExpiryText(for: grant.expiry, provider: snapshot.provider))")
                 }
             }
         }
@@ -336,7 +367,7 @@ struct ResetConfirmationSheet: View {
                 Text("Expires")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.tertiary)
-                    .frame(width: 78, alignment: .trailing)
+                    .frame(width: snapshot.provider == .codex ? 130 : 78, alignment: .trailing)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
@@ -371,12 +402,16 @@ struct ResetConfirmationSheet: View {
                                 .frame(width: 74, alignment: .leading)
                                 .help(grant.statusDescription)
 
-                            Text(compactExpiry(for: grant.expiry))
+                            Text(snapshot.provider == .codex
+                                 ? resetGrantExpiryText(for: grant.expiry, provider: .codex)
+                                 : compactExpiry(for: grant.expiry))
                                 .font(.system(size: 10))
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .frame(width: 78, alignment: .trailing)
-                                .help(grant.expiry.map { "Expires \(resetDescription(for: $0))" } ?? "No expiration date")
+                                .lineLimit(snapshot.provider == .codex ? nil : 1)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: snapshot.provider == .codex ? 130 : 78, alignment: .trailing)
+                                .help(grant.expiry.map { "Expires \(resetDescription(for: $0))" }
+                                      ?? (snapshot.provider == .codex ? "Not provided" : "No expiration date"))
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)

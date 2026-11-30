@@ -105,6 +105,110 @@ final class CodexResetCreditExpiryTests: XCTestCase {
         XCTAssertEqual(parsed.soonestExpiringCreditID, "credit-monthly")
     }
 
+    func testCreditDetailsBecomeIndividuallySortedGrantRows() {
+        let soon = 2_000_000_100.0
+        let tied = 2_000_000_200.0
+        let parsed = CodexRateLimits(json: [
+            "rateLimitResetCredits": [
+                "availableCount": 3,
+                "credits": [
+                    ["id": "later", "status": "available", "expiresAt": tied, "title": "Later"],
+                    ["id": "soon", "status": "available", "expiresAt": soon, "title": "Soon"],
+                    ["id": "never", "status": "available", "expiresAt": NSNull(), "title": "Unknown"]
+                ]
+            ]
+        ])
+
+        XCTAssertEqual(parsed.resetCreditGrants.map(\.id), ["soon", "later", "never"])
+        XCTAssertEqual(parsed.resetCreditGrants.map(\.redemptionID), ["soon", "later", "never"])
+        XCTAssertEqual(parsed.resetCreditGrants.map(\.title), ["Soon", "Later", "Unknown"])
+        XCTAssertEqual(parsed.resetCreditGrants.map(\.count), [1, 1, 1])
+        XCTAssertEqual(parsed.resetCreditGrants.map { $0.expiry?.timeIntervalSince1970 }, [soon, tied, nil])
+        XCTAssertEqual(parsed.resetCreditExpiry?.timeIntervalSince1970, soon)
+        XCTAssertEqual(parsed.soonestExpiringCreditID, "soon")
+    }
+
+    func testPartialCreditDetailsFillOnlyMissingCreditsWithoutCloningExpiry() {
+        let expiry = 2_000_000_100.0
+        let parsed = CodexRateLimits(json: [
+            "rateLimitResetCredits": [
+                "availableCount": 3,
+                "credits": [["id": "known", "status": "available", "expiresAt": expiry, "title": "Known"]]
+            ]
+        ])
+
+        XCTAssertEqual(parsed.resetCreditGrants.count, 3)
+        XCTAssertEqual(parsed.resetCreditGrants[0].redemptionID, "known")
+        XCTAssertEqual(parsed.resetCreditGrants.dropFirst().map(\.redemptionID), [nil, nil])
+        XCTAssertEqual(parsed.resetCreditGrants.dropFirst().map(\.expiry), [nil, nil])
+        XCTAssertEqual(parsed.resetCreditGrants.map(\.count), [1, 1, 1])
+    }
+
+    func testUnavailableAndDuplicateCreditDetailsDoNotCreateDuplicateRealRows() {
+        let parsed = CodexRateLimits(json: [
+            "rateLimitResetCredits": [
+                "availableCount": 2,
+                "credits": [
+                    ["id": "redeemed", "status": "redeemed", "expiresAt": 2_000_000_000.0],
+                    ["id": "live", "status": "available", "expiresAt": 2_000_000_300.0],
+                    ["id": "live", "status": "available", "expiresAt": 2_000_100_000.0]
+                ]
+            ]
+        ])
+
+        XCTAssertEqual(parsed.resetCreditGrants.count, 2)
+        XCTAssertEqual(parsed.resetCreditGrants[0].redemptionID, "live")
+        XCTAssertNil(parsed.resetCreditGrants[1].redemptionID)
+        XCTAssertEqual(parsed.resetCreditGrants[1].expiry, nil)
+    }
+
+    func testMalformedCountAndExpiryDoNotLeakInvalidState() {
+        let parsed = CodexRateLimits(json: [
+            "rateLimitResetCredits": [
+                "availableCount": -1,
+                "credits": [[
+                    "id": "invalid-date",
+                    "status": "available",
+                    "expiresAt": Double.greatestFiniteMagnitude
+                ]]
+            ]
+        ])
+
+        XCTAssertEqual(parsed.resetCreditsAvailable, 0)
+        XCTAssertTrue(parsed.resetCreditGrants.isEmpty)
+        XCTAssertNil(parsed.resetCreditExpiry)
+
+        let invalidDate = CodexRateLimits(json: [
+            "rateLimitResetCredits": [
+                "availableCount": 1,
+                "credits": [["id": "invalid-date", "expiresAt": Double.greatestFiniteMagnitude]]
+            ]
+        ])
+        XCTAssertEqual(invalidDate.resetCreditGrants.count, 1)
+        XCTAssertNil(invalidDate.resetCreditGrants.first?.expiry)
+
+        let hugeCount = CodexRateLimits(json: [
+            "rateLimitResetCredits": ["availableCount": Double.greatestFiniteMagnitude]
+        ])
+        XCTAssertEqual(hugeCount.resetCreditGrants.count, 10_000)
+    }
+
+    func testSyntheticDetailIDsAvoidRealIDCollisions() {
+        let parsed = CodexRateLimits(json: [
+            "rateLimitResetCredits": [
+                "availableCount": 2,
+                "credits": [
+                    ["id": "codex-synthetic-detail-2", "status": "available", "expiresAt": NSNull()],
+                    ["status": "available", "expiresAt": NSNull()]
+                ]
+            ]
+        ])
+
+        XCTAssertEqual(parsed.resetCreditGrants.count, 2)
+        XCTAssertEqual(parsed.resetCreditGrants[0].id, "codex-synthetic-detail-2")
+        XCTAssertNotEqual(parsed.resetCreditGrants[0].id, parsed.resetCreditGrants[1].id)
+    }
+
     func testNoCreditsMeansNoExpiryOrMetric() {
         let rateLimits: [String: Any] = [
             "rateLimitResetCredits": [
@@ -203,5 +307,8 @@ final class CodexResetCreditExpiryTests: XCTestCase {
 
         XCTAssertEqual(snapshot.resetCreditsAvailable, 1)
         XCTAssertEqual(snapshot.resetCreditExpiry?.timeIntervalSince1970 ?? 0, expirySeconds, accuracy: 1)
+        XCTAssertEqual(snapshot.resetCreditGrants.map(\.redemptionID), ["credit-1"])
+        XCTAssertEqual(snapshot.resetCreditGrants.map(\.label), [nil])
+        XCTAssertEqual(snapshot.resetCreditGrants.map(\.count), [1])
     }
 }

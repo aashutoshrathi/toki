@@ -703,6 +703,22 @@ final class AutoResetTests: XCTestCase {
         XCTAssertFalse(expiring(account, within: 5, lastRedeemedExpiry: sameExpiry, lastRedeemedGrantID: "grant-next"))
     }
 
+    func testCodexAutoResetExpiryDistinguishesSameExpiryCreditIDs() throws {
+        let sameExpiry = now.addingTimeInterval(3 * 60)
+        var account = snapshot(provider: .codex, weeklyLeft: 80, credits: 2, expiry: sameExpiry)
+        account.resetCreditGrants = [
+            ResetGrantItem(id: "first", redemptionID: "credit-first", label: "First", kind: .standard, count: 1, expiry: sameExpiry, isNext: true),
+            ResetGrantItem(id: "second", redemptionID: "credit-second", label: "Second", kind: .standard, count: 1, expiry: sameExpiry)
+        ]
+
+        XCTAssertTrue(expiring(account, within: 5, lastRedeemedExpiry: sameExpiry, lastRedeemedGrantID: "credit-first"))
+        XCTAssertTrue(expiring(account, within: 5, lastRedeemedExpiry: sameExpiry, lastRedeemedGrantID: "credit-other"))
+        let next = try XCTUnwrap(claim(account, preferences: claimPreferences(minutes: 5), lastRedeemedExpiry: sameExpiry, lastRedeemedGrantID: "credit-first"))
+        XCTAssertEqual(next.creditID, "credit-second")
+        let first = try XCTUnwrap(claim(account, preferences: claimPreferences(minutes: 5)))
+        XCTAssertEqual(first.creditID, "credit-first")
+    }
+
     func testAutoRedeemConditionHoldsWeeklyWindowEndDrift() {
         let weekly = RateLimitWindow(label: "7d", percentLeft: 5, resetAt: now.addingTimeInterval(24 * 3600))
         let expectedEnd = weekly.resetAt!

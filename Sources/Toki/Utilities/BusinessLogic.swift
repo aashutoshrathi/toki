@@ -335,6 +335,27 @@ func bestExpiringResetGroup(
     }
 }
 
+func bestExpiringCodexGrant(
+    in snapshot: AccountSnapshot,
+    minutesBeforeExpiry minutes: Int,
+    lastRedeemedExpiry: Date?,
+    lastRedeemedGrantID: String? = nil,
+    now: Date
+) -> ResetGrantItem? {
+    snapshot.resetCreditGrants.first { grant in
+        guard grant.count > 0,
+              let expiry = grant.expiry,
+              expiry > now,
+              expiry.timeIntervalSince(now) <= TimeInterval(minutes * 60) else {
+            return false
+        }
+        guard let lastRedeemedExpiry else { return true }
+        guard abs(expiry.timeIntervalSince(lastRedeemedExpiry)) < 1 else { return true }
+        guard let lastRedeemedGrantID, let currentGrantID = grant.redemptionID else { return false }
+        return currentGrantID != lastRedeemedGrantID
+    }
+}
+
 func shouldAutoRedeemReset(
     _ snapshot: AccountSnapshot,
     weeklyPercentLeft threshold: Int,
@@ -387,6 +408,15 @@ func shouldRedeemExpiringReset(
     }
     if snapshot.provider == .claudeCode && !snapshot.resetCreditGroups.isEmpty {
         return bestExpiringResetGroup(
+            in: snapshot,
+            minutesBeforeExpiry: minutes,
+            lastRedeemedExpiry: lastRedeemedExpiry,
+            lastRedeemedGrantID: lastRedeemedGrantID,
+            now: now
+        ) != nil
+    }
+    if snapshot.provider == .codex && !snapshot.resetCreditGrants.isEmpty {
+        return bestExpiringCodexGrant(
             in: snapshot,
             minutesBeforeExpiry: minutes,
             lastRedeemedExpiry: lastRedeemedExpiry,
@@ -482,6 +512,9 @@ func autoRedeemClaim(
             if snapshot.provider == .claudeCode && !snapshot.resetCreditGroups.isEmpty {
                 return bestWeeklyResetGroup(in: snapshot)?.grantID
             }
+            if snapshot.provider == .codex {
+                return snapshot.resetCreditGrants.first?.redemptionID
+            }
             return snapshot.resetCreditGroups.first?.grantID
         }()
         return AutoRedeemClaim(
@@ -516,6 +549,17 @@ func autoRedeemClaim(
                ),
                let exp = best.expiry {
                 return (exp, best.grantID, best.kind == .fable)
+            }
+            if snapshot.provider == .codex,
+               let best = bestExpiringCodexGrant(
+                   in: snapshot,
+                   minutesBeforeExpiry: minutes,
+                   lastRedeemedExpiry: lastRedeemedExpiry,
+                   lastRedeemedGrantID: lastRedeemedGrantID,
+                   now: now
+               ),
+               let exp = best.expiry {
+                return (exp, best.redemptionID, false)
             }
             return (snapshot.resetCreditExpiry ?? now, snapshot.resetCreditGroups.first?.grantID, false)
         }()
