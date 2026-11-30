@@ -140,6 +140,12 @@ function heartbeatContext(fetchImpl, lockFn = () => {}) {
 }
 
 (async () => {
+  const unsupported = transportContext(() => Promise.resolve({
+    ok: false, status: 404, text: () => Promise.resolve("Not found"),
+  }));
+  await assert.rejects(vm.runInContext("api('/api/spawn/options')", unsupported),
+    error => error.status == 404 && error.message == "Not found");
+
   let pending;
   const hungFetch = () => new Promise(resolve => { pending = resolve; });
   const hung = transportContext(hungFetch);

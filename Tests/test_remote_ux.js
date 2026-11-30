@@ -200,7 +200,7 @@ function node(id, dataset = {}) {
     querySelector() { return this.children.find(child => child.attrs["aria-selected"] == "true"); },
   };
 }
-const ids = ["dd", "ddbtn", "ddlist", "terminalkeys", "terminaltoggle", "readonly", "attach",
+const ids = ["dd", "ddbtn", "ddlist", "sessionhead", "terminalkeys", "terminaltoggle", "readonly", "attach",
   "model", "screen", "modelrefresh", "expand", "send", "clear", "fileinput", "msg", "composeravatar",
   "modelmirror", "modelscreen", "mmlabel", "paircode", "manualhost", "manualtoken", "pairstatus",
   "drawernewbtn", "nsstart"];
@@ -317,6 +317,11 @@ for (const state of ["sending = true; uploading = false", "sending = false; uplo
 }
 run("sending = false; uploading = false; updateComposer({pid:11,provider:'codex',writable:true})");
 assert.equal(nodes["#send"].disabled, false);
+run("agents = [{pid:11,title:'One',provider:'codex',writable:true}]; current = 99; renderAgents()");
+assert.equal(nodes["#send"].disabled, true, "a missing selected session must not enable Send for another agent");
+assert.match(nodes["#sessionhead"].innerHTML, /Selected session unavailable/);
+run("current = 11; renderAgents()");
+assert.equal(nodes["#send"].disabled, false, "selecting a live session enables Send again");
 run("connectionState = 'offline'; updateComposer({pid:11,provider:'codex',writable:true})");
 assert.equal(nodes["#send"].disabled, true);
 assert.equal(nodes["#drawernewbtn"].disabled, true);
@@ -476,7 +481,7 @@ assert.match(css, /@media\(hover:none\) and \(pointer:coarse\)/);
     recentlySpawnedPID: null,
     recentlySpawnedMeta: null,
     spawnSupported: true,
-    spawnProbed: true,
+    agentsRequestSequence: 0,
     pendingSpawnLaunch: null,
     savedSpawnPrompt: "",
     savedSpawnPrompts: [],
