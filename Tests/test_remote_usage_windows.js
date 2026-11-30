@@ -50,6 +50,7 @@ const end = app.indexOf("function renderUsage");
 assert.ok(start > 0 && end > start, "usage window helpers went missing");
 const sandbox = vm.createContext({
   esc: s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+  connectionState: "connected",
 });
 vm.runInContext([
   app.match(/function escAttr\([\s\S]*?\n\}\n/)[0],

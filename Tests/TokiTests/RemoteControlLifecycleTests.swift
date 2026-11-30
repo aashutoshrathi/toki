@@ -81,14 +81,18 @@ final class RemoteControlLifecycleTests: XCTestCase {
         companion: @escaping RemoteControlServer.CompanionProcessFactory,
         tunnel: RemoteControlServer.TunnelProcessFactory? = nil,
         exitWaiter: @escaping RemoteControlServer.ProcessExitWaiter,
-        dispatcher: RemoteControlServer.CallbackDispatcher? = nil
+        dispatcher: RemoteControlServer.CallbackDispatcher? = nil,
+        statusReader: RemoteControlServer.TailscaleStatusReader? = nil,
+        serveRunner: RemoteControlServer.TailscaleServeRunner? = nil
     ) -> RemoteControlServer {
         RemoteControlServer(
-            tailscaleStatusReader: { _ in status },
+            tailscaleStatusReader: statusReader ?? { _ in status },
             companionProcessFactory: companion,
             tunnelProcessFactory: tunnel,
             processExitWaiter: exitWaiter,
-            callbackDispatcher: dispatcher
+            callbackDispatcher: dispatcher,
+            userDefaults: UserDefaults(suiteName: "toki-lifecycle-\(UUID().uuidString)")!,
+            tailscaleServeRunner: serveRunner
         )
     }
 
@@ -360,6 +364,36 @@ final class RemoteControlLifecycleTests: XCTestCase {
             server.lastError,
             "Could not launch Python 3. Install it (xcode-select --install) and try again."
         )
+    }
+
+    func testServeEnablePreflightsFreshSelectedPortAndLeavesConflictsUnchanged() async {
+        var reads: [Int] = []
+        var mutations = 0
+        let conflict = RemoteControlServer.TailscaleStatusSnapshot(
+            name: "mac.example.ts.net", diagnostic: nil, cliAvailable: true,
+            serveState: .conflict, serveHost: nil
+        )
+        let server = makeServer(
+            companion: { _, _, _ in FakeProcess() },
+            exitWaiter: { _, _ in },
+            statusReader: { port in
+                reads.append(port)
+                return conflict
+            },
+            serveRunner: { _ in
+                mutations += 1
+                return nil
+            }
+        )
+
+        server.enableTailscaleServe()
+        for _ in 0..<10 { await Task.yield() }
+
+        XCTAssertFalse(reads.isEmpty)
+        XCTAssertTrue(reads.allSatisfy { $0 == 8766 })
+        XCTAssertEqual(mutations, 0)
+        XCTAssertFalse(server.isEnablingServe)
+        XCTAssertTrue(server.serveSetupFailure?.message.contains("left it unchanged") == true)
     }
 
     func testUnchangedTailscaleSkipStateDoesNotRepublish() async {

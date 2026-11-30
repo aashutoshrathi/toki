@@ -123,6 +123,54 @@ final class RemoteControlServerTests: XCTestCase {
         )
     }
 
+    func testTailscaleHTTPSPortValidationKeepsLocalPortFree() {
+        XCTAssertTrue(RemoteControlServer.isValidTailscaleHTTPSPort(1))
+        XCTAssertTrue(RemoteControlServer.isValidTailscaleHTTPSPort(65_535))
+        XCTAssertFalse(RemoteControlServer.isValidTailscaleHTTPSPort(0))
+        XCTAssertFalse(RemoteControlServer.isValidTailscaleHTTPSPort(65_536))
+        XCTAssertFalse(RemoteControlServer.isValidTailscaleHTTPSPort(8765))
+        XCTAssertEqual(RemoteControlServer.validatedTailscaleHTTPSPort(8765), 8766)
+        XCTAssertNotNil(RemoteControlServer.tailscaleHTTPSPortValidationMessage(8765))
+    }
+
+    func testInvalidSavedTailscaleHTTPSPortRestoresTheDefaultInIsolatedDefaults() {
+        let suite = "toki-remote-port-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(8765, forKey: "toki.remoteControl.tailscaleHTTPSPort")
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let server = RemoteControlServer(
+            tailscaleStatusReader: { _ in
+                .init(name: nil, diagnostic: nil, cliAvailable: false, serveState: .notServing, serveHost: nil)
+            },
+            userDefaults: defaults
+        )
+
+        XCTAssertEqual(server.tailscaleHTTPSPort, 8766)
+        XCTAssertEqual(defaults.integer(forKey: "toki.remoteControl.tailscaleHTTPSPort"), 8766)
+    }
+
+    func testConfiguredTailscaleHTTPSPortPersistsInIsolatedDefaults() {
+        let suite = "toki-remote-port-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let reader: RemoteControlServer.TailscaleStatusReader = { _ in
+            .init(name: nil, diagnostic: nil, cliAvailable: false, serveState: .notServing, serveHost: nil)
+        }
+        let server = RemoteControlServer(tailscaleStatusReader: reader, userDefaults: defaults)
+
+        XCTAssertTrue(server.setTailscaleHTTPSPort(9443))
+        let restored = RemoteControlServer(tailscaleStatusReader: reader, userDefaults: defaults)
+        XCTAssertEqual(restored.tailscaleHTTPSPort, 9443)
+    }
+
+    func testServeArgumentsUseTheSelectedHTTPSPortAndLocalPort() {
+        XCTAssertEqual(
+            RemoteControlServer.tailscaleServeArguments(httpsPort: 9000),
+            ["serve", "--bg", "--https=9000", "http://127.0.0.1:8765"]
+        )
+    }
+
     func testTailscaleIsPreferredAndLocalNetworkIsSecond() {
         XCTAssertEqual(
             RemoteControlServer.orderedHostModes(tailscaleAvailable: true),
@@ -197,7 +245,7 @@ final class RemoteControlServerTests: XCTestCase {
     func testServeStateSurvivesAVersionSkewWarningPrefix() {
         let json = """
         Warning: client version "1.98.5" != tailscaled server version "1.102.2"
-        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
+        {"Web":{"mac.tail1234.ts.net:8766":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
         """
         XCTAssertEqual(serveState(json), .ready)
     }
@@ -205,7 +253,7 @@ final class RemoteControlServerTests: XCTestCase {
     func testServeStateReportsGUIWrapperErrorAsUnreadable() {
         let data = Data("The Tailscale GUI failed to start: The operation couldn’t be completed. (Tailscale.CLIError error 3.)".utf8)
 
-        guard case .unreadable = RemoteControlServer.serveState(from: data, port: 8765) else {
+        guard case .unreadable = RemoteControlServer.serveState(from: data, port: 8766) else {
             return XCTFail("expected unreadable for non-JSON serve output")
         }
     }
@@ -222,7 +270,7 @@ final class RemoteControlServerTests: XCTestCase {
 
         XCTAssertEqual(
             url,
-            "https://rc.toki.aashutosh.dev/#host=my-mac.example-tailnet.ts.net&token=token%20with%20spaces"
+            "https://rc.toki.aashutosh.dev/#host=my-mac.example-tailnet.ts.net:8766&token=token%20with%20spaces"
         )
     }
 
@@ -249,7 +297,31 @@ final class RemoteControlServerTests: XCTestCase {
             port: 8765
         )
 
-        XCTAssertEqual(url, "https://my-mac.example-tailnet.ts.net/?token=abc")
+        XCTAssertEqual(url, "https://my-mac.example-tailnet.ts.net:8766/?token=abc")
+    }
+
+    func testTailscaleURLsUseAConfiguredHTTPSPort() {
+        let direct = RemoteControlServer.makeConnectURL(
+            companionAppMode: .sameHost,
+            hostMode: .tailscale,
+            host: "my-mac.example-tailnet.ts.net",
+            localNetworkHost: nil,
+            token: "abc",
+            port: 8765,
+            tailscaleHTTPSPort: 9443
+        )
+        let hosted = RemoteControlServer.makeConnectURL(
+            companionAppMode: .hosted,
+            hostMode: .tailscale,
+            host: "my-mac.example-tailnet.ts.net",
+            localNetworkHost: nil,
+            token: "abc",
+            port: 8765,
+            tailscaleHTTPSPort: 9443
+        )
+
+        XCTAssertEqual(direct, "https://my-mac.example-tailnet.ts.net:9443/?token=abc")
+        XCTAssertEqual(hosted, "https://rc.toki.aashutosh.dev/#host=my-mac.example-tailnet.ts.net:9443&token=abc")
     }
 
     func testTailscaleFallsBackToDirectTailnetIPWhenDNSNameMissing() {
@@ -392,13 +464,13 @@ final class RemoteControlServerTests: XCTestCase {
         )
     }
 
-    private func serveState(_ json: String, port: Int = 8765) -> RemoteControlServer.ServeState {
+    private func serveState(_ json: String, port: Int = 8766) -> RemoteControlServer.ServeState {
         RemoteControlServer.serveState(from: Data(json.utf8), port: port)
     }
 
     func testServeReadyDetectsHandlerForOurPort() {
         XCTAssertEqual(serveState("""
-        {"TCP":{"443":{"HTTPS":true}},"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
+        {"TCP":{"8766":{"HTTPS":true}},"Web":{"mac.tail1234.ts.net:8766":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
         """), .ready)
     }
 
@@ -407,30 +479,36 @@ final class RemoteControlServerTests: XCTestCase {
         for proxy in ["http://127.0.0.1:8765", "127.0.0.1:8765", "http://localhost:8765",
                       "https://localhost:8765/", "http://[::1]:8765", "http+insecure://127.0.0.1:8765"] {
             XCTAssertEqual(
-                serveState("{\"Web\":{\"mac.tail1234.ts.net:443\":{\"Handlers\":{\"/\":{\"Proxy\":\"\(proxy)\"}}}}}"),
+                serveState("{\"Web\":{\"mac.tail1234.ts.net:8766\":{\"Handlers\":{\"/\":{\"Proxy\":\"\(proxy)\"}}}}}"),
                 .ready,
                 "\(proxy) points at this Mac and should count as served"
             )
         }
     }
 
-    // Ours may not be the only handler on 443; finding it anywhere is what matters.
-    func testServeReadyFindsOurPortOnANonRootPath() {
+    // A second handler on the selected port is a conflict even when Toki has the root proxy.
+    func testServeStateConflictsWhenAnotherHandlerSharesTheSelectedPort() {
         XCTAssertEqual(serveState("""
-        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Text":"hi"},"/toki":{"Proxy":"http://127.0.0.1:8765"}}}}}
-        """), .ready)
+        {"Web":{"mac.tail1234.ts.net:8766":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"},"/toki":{"Proxy":"http://127.0.0.1:8765"}}}}}
+        """), .conflict)
     }
 
     func testServeStateIsNotServingForADifferentPort() {
         XCTAssertEqual(serveState("""
-        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/other":{"Proxy":"http://127.0.0.1:9999"}}}}}
+        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}
         """), .notServing)
     }
 
-    func testServeStateIgnoresHandlersThatAreNotOn443() {
+    func testServeStateIgnoresHandlersThatAreNotOnTheSelectedPort() {
         XCTAssertEqual(serveState("""
         {"Web":{"mac.tail1234.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
         """), .notServing)
+    }
+
+    func testServeStateProtectsTCPOnlyListeners() {
+        XCTAssertEqual(serveState(#"{"TCP":{"8766":{"TCPForward":"127.0.0.1:9999"}}}"#), .conflict)
+        XCTAssertEqual(serveState(#"{"TCP":{"8766":{"HTTPS":true}}}"#), .conflict)
+        XCTAssertEqual(serveState(#"{"TCP":{"443":{"HTTPS":true}}}"#), .notServing)
     }
 
     func testServeStateIsNotServingForAnEmptyConfig() {
@@ -439,7 +517,7 @@ final class RemoteControlServerTests: XCTestCase {
 
     // The distinction the UI was missing: nothing served is a fact, an unreadable status is not.
     func testUnreadableStatusIsNotReportedAsNotServing() {
-        XCTAssertEqual(RemoteControlServer.serveState(from: nil, port: 8765),
+        XCTAssertEqual(RemoteControlServer.serveState(from: nil, port: 8766),
                        .unreadable("Toki couldn't read `tailscale serve status`."))
         guard case .unreadable = serveState("not json at all") else {
             return XCTFail("unparseable output must not read as a working answer")
@@ -448,46 +526,61 @@ final class RemoteControlServerTests: XCTestCase {
 
     func testServeConflictWhenRootServesAnotherApp() {
         XCTAssertEqual(serveState("""
-        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}
+        {"Web":{"mac.tail1234.ts.net:8766":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9999"}}}}}
         """), .conflict)
     }
 
     func testAStaticRootHandlerIsAConflictToo() {
         XCTAssertEqual(serveState("""
-        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Text":"hello"}}}}}
+        {"Web":{"mac.tail1234.ts.net:8766":{"Handlers":{"/":{"Text":"hello"}}}}}
         """), .conflict)
     }
 
     func testNoConflictWhenRootIsOurPort() {
         XCTAssertEqual(serveState("""
-        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
+        {"Web":{"mac.tail1234.ts.net:8766":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
         """), .ready)
     }
 
-    func testNoConflictWhenNothingIsOn443() {
+    func testNoConflictWhenNothingIsOnTheSelectedPort() {
         XCTAssertEqual(serveState("{}"), .notServing)
+    }
+
+    func testSelectedPortTCPHandlerIsAConflictButLegacy443IsIgnored() {
+        XCTAssertEqual(
+            serveState("""
+            {"TCP":{"443":{"HTTPS":true},"8766":{"HTTPS":true}},"Web":{}}
+            """),
+            .conflict
+        )
+        XCTAssertEqual(
+            serveState("""
+            {"TCP":{"443":{"HTTPS":true}},"Web":{}}
+            """),
+            .notServing
+        )
     }
 
     func testAStaticPathRootHandlerIsAConflict() {
         XCTAssertEqual(serveState("""
-        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Path":"/var/www/site"}}}}}
+        {"Web":{"mac.tail1234.ts.net:8766":{"Handlers":{"/":{"Path":"/var/www/site"}}}}}
         """), .conflict)
     }
 
     // When `tailscale status` can't be read, serve's own config still names the Mac.
     func testTheServedHostIsLearnedFromServeStatus() {
         let json = """
-        {"Web":{"mac.tail1234.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
+        {"Web":{"mac.tail1234.ts.net:8766":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
         """
         XCTAssertEqual(
-            RemoteControlServer.servedTailscaleHost(from: Data(json.utf8)),
+            RemoteControlServer.servedTailscaleHost(from: Data(json.utf8), port: 8766),
             "mac.tail1234.ts.net"
         )
     }
 
     func testAServedHostThatIsNotATailnetNameIsIgnored() {
         let json = """
-        {"Web":{"attacker.example.com:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
+        {"Web":{"attacker.example.com:8766":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}
         """
         XCTAssertNil(RemoteControlServer.servedTailscaleHost(from: Data(json.utf8)))
         XCTAssertNil(RemoteControlServer.servedTailscaleHost(from: nil))
@@ -799,14 +892,12 @@ final class RemoteControlServerTests: XCTestCase {
         XCTAssertNil(failure.remedy)
     }
 
-    // Only an unattributable failure earns the second attempt with the older command form; a
-    // refusal Toki understands would refuse that form too.
-    func testAnUnfamiliarFailureIsTheOnlyOneWorthRetrying() {
+    func testUnsupportedHTTPSPortSyntaxGetsAnUpgradeMessageWithoutFallback() {
         let unknown = RemoteControlServer.serveFailure(
             launched: true, exitCode: 1, stderr: "flag provided but not defined: -bg"
         )
-        XCTAssertTrue(unknown.isUnrecognized)
-        XCTAssertEqual(unknown.message, "flag provided but not defined: -bg")
+        XCTAssertFalse(unknown.isUnrecognized)
+        XCTAssertTrue(unknown.message.contains("selected HTTPS port syntax"))
 
         let timedOut = RemoteControlServer.serveFailure(
             launched: true, exitCode: -1, stderr: "timed out after 25s"

@@ -191,6 +191,11 @@ class RemoteControlHostAndOriginTests(unittest.TestCase):
         self.assertTrue(toki_remote.origin_allowed("https://mac.ts.net", "mac.ts.net"))
         self.assertTrue(toki_remote.origin_allowed("http://127.0.0.1:8765", "127.0.0.1:8765"))
 
+    def test_a_custom_port_must_match_between_host_and_origin(self):
+        self.assertTrue(toki_remote.origin_allowed("https://mac.ts.net:8766", "mac.ts.net:8766"))
+        self.assertFalse(toki_remote.origin_allowed("https://mac.ts.net:8765", "mac.ts.net:8766"))
+        self.assertFalse(toki_remote.origin_allowed("https://mac.ts.net", "mac.ts.net:8766"))
+
     def test_any_other_page_may_not_post(self):
         self.assertFalse(toki_remote.origin_allowed("https://evil.example", "mac.ts.net"))
         self.assertFalse(toki_remote.origin_allowed("null", "mac.ts.net"))

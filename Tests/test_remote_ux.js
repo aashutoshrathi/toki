@@ -40,10 +40,10 @@ assert.match(app, /if\s*\(!pid\s*\|\|\s*sending\s*\|\|\s*uploading\)\s*return/);
 assert.match(app, /async function send\(body, pid = current\)/);
 assert.match(app, /await send\(\{ text: message \}, pid\)/);
 assert.match(app, /Sent \\u2713 via/);
-// Optimistic send: the message is echoed and the input cleared before the round trip resolves.
+// Only a composer submission may clear its draft after a confirmed send.
 assert.match(app, /function sendText/);
 assert.match(app, /function submitComposer/);
-assert.match(app, /sendText\(caption\)/);
+assert.match(app, /sendText\(caption, pid, true\)/);
 assert.match(app, /function addEcho/);
 assert.match(app, /pendingEcho/);
 // A typing indicator covers the wait for the reply, and is reconciled against the polled transcript.
@@ -202,13 +202,16 @@ function node(id, dataset = {}) {
 }
 const ids = ["dd", "ddbtn", "ddlist", "terminalkeys", "terminaltoggle", "readonly", "attach",
   "model", "screen", "modelrefresh", "expand", "send", "clear", "fileinput", "msg", "composeravatar",
-  "modelmirror", "modelscreen", "mmlabel", "paircode", "manualhost", "manualtoken", "pairstatus"];
+  "modelmirror", "modelscreen", "mmlabel", "paircode", "manualhost", "manualtoken", "pairstatus",
+  "drawernewbtn", "nsstart"];
 const nodes = Object.fromEntries(ids.map(id => ["#" + id, node(id)]));
 const key = node("key", { key: "enter" });
 const inputIDs = ["attach", "model", "send", "clear", "fileinput", "msg"];
 const navigationIDs = ["terminaltoggle", "expand", "modelrefresh", "screen"];
 const footerControls = [...inputIDs, ...navigationIDs].map(id => nodes["#" + id]).concat(key);
-document.querySelectorAll = () => footerControls;
+document.querySelectorAll = selector => selector == "footer button,footer input,footer textarea"
+  ? footerControls
+  : [];
 Object.defineProperty(nodes["#ddlist"], "innerHTML", {
   set(value) {
     this.markup = value;
@@ -232,10 +235,13 @@ const context = vm.createContext({
     { pid: 33, title: "Read only", provider: "zed", writable: false },
   ],
   current: 11, sending: false, uploading: false, modelMirror: null,
+  connectionState: "connected", authGeneration: 0, TOKEN: "session", started: true,
+  composerRevision: 0,
   MODEL_COMMANDS: { codex: "/model" },
   agentRow: a => a.title, plainTitle: t => t,
   providerLogo: () => "logo", providerLabel: p => p,
   setDocTitle() {}, sizeAgentList() {}, refreshLog() {}, refreshModelMirror() {}, renderT3Open() {},
+  renderHeldPromptBar() {},
   resetTranscript() { resetCount++; }, clearPendingImage() { attachmentClearCount++; },
   setTimeout() { return 1; }, clearTimeout() {},
 });
@@ -311,6 +317,11 @@ for (const state of ["sending = true; uploading = false", "sending = false; uplo
 }
 run("sending = false; uploading = false; updateComposer({pid:11,provider:'codex',writable:true})");
 assert.equal(nodes["#send"].disabled, false);
+run("connectionState = 'offline'; updateComposer({pid:11,provider:'codex',writable:true})");
+assert.equal(nodes["#send"].disabled, true);
+assert.equal(nodes["#drawernewbtn"].disabled, true);
+assert.equal(nodes["#nsstart"].disabled, true);
+run("connectionState = 'connected'; updateComposer({pid:11,provider:'codex',writable:true})");
 run("updateComposer({pid:33,provider:'zed',writable:false})");
 for (const id of inputIDs) assert.equal(nodes["#" + id].disabled, true);
 assert.equal(key.disabled, true);
@@ -472,6 +483,11 @@ assert.match(css, /@media\(hover:none\) and \(pointer:coarse\)/);
     heldSessionPrompts: new Map(),
     heldBarSig: null,
     statusTimer: null,
+    composerRevision: 0,
+    authGeneration: 0,
+    TOKEN: "session",
+    connectionState: "connected",
+    started: true,
     api: async () => nextAgents,
     notifyAttention() {},
     renderAgents() {},
