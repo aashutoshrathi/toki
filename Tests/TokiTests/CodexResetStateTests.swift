@@ -76,7 +76,7 @@ final class CodexResetStateTests: XCTestCase {
         XCTAssertFalse(updated.metrics.contains(where: { $0.label == "Resets" }))
     }
 
-    func testResetPreservesExpiryWhenCreditsRemain() {
+    func testResetClearsUnknownSurvivorExpiryUntilRefresh() {
         let expiry = Date().addingTimeInterval(3 * 24 * 3600)
         let snapshot = AccountSnapshot(
             id: "codex",
@@ -93,9 +93,36 @@ final class CodexResetStateTests: XCTestCase {
         let updated = codexSnapshotAfterReset(snapshot, resetsQuota: true)
 
         XCTAssertEqual(updated.resetCreditsAvailable, 1)
-        XCTAssertEqual(updated.resetCreditExpiry, expiry)
+        XCTAssertNil(updated.resetCreditExpiry)
         let resetsMetric = updated.metrics.first(where: { $0.label == "Resets" })
         XCTAssertNotNil(resetsMetric)
-        XCTAssertTrue(resetsMetric?.value.hasPrefix("1 available · expires ") ?? false)
+        XCTAssertEqual(resetsMetric?.value, "1 available")
+    }
+
+    func testResetRemovesOnlyTheConsumedGrantAndRecomputesTheNextExpiry() {
+        let soon = Date(timeIntervalSince1970: 2_000_000_100)
+        let later = Date(timeIntervalSince1970: 2_000_000_200)
+        let snapshot = AccountSnapshot(
+            id: "codex",
+            name: "Codex",
+            provider: .codex,
+            primary: "11% left",
+            subtitle: "OpenAI Codex",
+            remainingRatio: 0.11,
+            resetCreditsAvailable: 2,
+            resetCreditExpiry: soon,
+            resetCreditGrants: [
+                ResetGrantItem(id: "soon", redemptionID: "credit-soon", label: "Soon", kind: .standard, count: 1, expiry: soon, isNext: true),
+                ResetGrantItem(id: "later", redemptionID: "credit-later", label: "Later", kind: .standard, count: 1, expiry: later)
+            ],
+            metrics: [MetricLine(label: "Resets", value: "2 available · expires soon")]
+        )
+
+        let updated = codexSnapshotAfterReset(snapshot, resetsQuota: true, consumedID: "credit-soon")
+
+        XCTAssertEqual(updated.resetCreditsAvailable, 1)
+        XCTAssertEqual(updated.resetCreditGrants.map(\.redemptionID), ["credit-later"])
+        XCTAssertEqual(updated.resetCreditExpiry, later)
+        XCTAssertTrue(updated.metrics.first(where: { $0.label == "Resets" })?.value.hasPrefix("1 available · expires ") ?? false)
     }
 }

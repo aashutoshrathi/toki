@@ -37,4 +37,11 @@ struct ResetNotAttempted: LocalizedError {
 struct RedeemedReset: Equatable, Sendable {
     let outcome: String
     let creditExpiry: Date?
+    let creditID: String?
+
+    init(outcome: String, creditExpiry: Date?, creditID: String? = nil) {
+        self.outcome = outcome
+        self.creditExpiry = creditExpiry
+        self.creditID = creditID
+    }
 }
