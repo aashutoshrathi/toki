@@ -288,7 +288,9 @@ async function api(p, o) {
       }
       // A generic 403 may be a transient network-policy mismatch; only bad-token ends the session.
       if (r.status == 403 && detail.includes("bad token") && generation == authGeneration && TOKEN == requestToken) lockApp();
-      throw new Error(detail);
+      const error = new Error(detail);
+      error.status = r.status;
+      throw error;
     }
     const body = await requestDeadline(() => r.json(), scope, "Request timed out");
     if (generation != authGeneration) throw new Error("Stale session");
@@ -1070,14 +1072,15 @@ function renderAgents() {
     if (typeof renderEmptyState == "function") renderEmptyState();
     return;
   }
-  const cur = agents.find(a => a.pid == current) || agents[0];
-  const otherWaiting = agents.filter(a => a.pid != cur.pid && a.attention);
+  const cur = agents.find(a => a.pid == current) || (current == null ? agents[0] : null);
+  const otherWaiting = agents.filter(a => a.pid != current && a.attention);
   const attBadge = otherWaiting.length
     ? '<span class="att-badge" aria-label="' + otherWaiting.length + ' waiting">' + otherWaiting.length + "</span>"
     : "";
   btn.innerHTML = ham + attBadge;
   btn.setAttribute("aria-label", otherWaiting.length ? "Open sessions (" + otherWaiting.length + " waiting)" : "Open sessions");
-  if (head) head.innerHTML = agentRow(cur);
+  if (head) head.innerHTML = cur ? agentRow(cur)
+    : '<span class="t"><span class="ttl">Selected session unavailable</span></span>';
   if (jump) {
     if (otherWaiting.length) {
       const next = otherWaiting[0];
@@ -1510,7 +1513,8 @@ function savePrefs(patch) {
 }
 
 let spawnSupported = false;
-let spawnProbed = false;
+let spawnProbe = null;
+let agentsRequestSequence = 0;
 let spawnOptionsCache = null;
 let pendingSpawnLaunch = null;
 let savedSpawnPrompt = "";
@@ -1627,34 +1631,46 @@ function findStartupHandoff(meta, excludePid) {
 }
 
 async function fetchSpawnOptions(dir = "") {
+  const generation = authGeneration;
   const qs = dir ? "?dir=" + encodeURIComponent(dir) : "";
   const data = await api("/api/spawn/options" + qs);
+  if (generation != authGeneration) throw new Error("Stale session");
   spawnSupported = true;
   if (!dir) spawnOptionsCache = data;
   return data;
 }
 
 async function probeSpawnSupport() {
-  if (spawnSupported || spawnProbed) return;
-  spawnProbed = true;
+  if (!spawnProbe || spawnProbe.generation != authGeneration) {
+    spawnProbe = { generation: authGeneration, pending: false, done: false, retryAt: 0 };
+  }
+  const probe = spawnProbe;
+  if (spawnSupported || probe.pending || probe.done || Date.now() < probe.retryAt) return;
+  probe.pending = true;
   try {
     await fetchSpawnOptions();
-    renderAgents();
-  } catch (e) {}
+    if (probe.generation == authGeneration) renderAgents();
+  } catch (e) {
+    probe.done = e.status == 404 || e.status == 405;
+    probe.retryAt = Date.now() + 5000;
+  } finally {
+    probe.pending = false;
+  }
 }
 
 async function refreshAgents(options = {}) {
+  const sequence = ++agentsRequestSequence;
   const generation = options.generation == null ? authGeneration : options.generation;
   const requestToken = TOKEN;
   const result = await api("/api/agents", options.heartbeat ? {
     __heartbeat: true,
     __timeout: HEARTBEAT_TIMEOUT_MS,
   } : undefined);
-  if (generation != authGeneration || requestToken != TOKEN) return false;
+  if (generation != authGeneration || requestToken != TOKEN || sequence != agentsRequestSequence) return false;
   if (!Array.isArray(result)) throw new Error("Invalid agents response");
   agents = result;
   if (agents.some(a => a.spawn)) spawnSupported = true;
-  else if (!agents.length && !spawnProbed) probeSpawnSupport();
+  else if (!agents.length) probeSpawnSupport();
   let prev = current;
   notifyAttention(agents);
   const livePids = new Set(agents.map(a => a.pid));
@@ -1752,7 +1768,8 @@ async function refreshAgents(options = {}) {
       }
     }
   }
-  if (!switched && agents.length && !agents.some(a => a.pid == prev)) {
+  if (!switched && agents.length && !agents.some(a => a.pid == prev) &&
+      (prev == null || !hasComposerDraft())) {
     current = agents[0].pid;
     resetTranscript();
     clearPendingImage();
@@ -2134,8 +2151,9 @@ function renderEmptyState() {
       : "";
     log.innerHTML = '<div class="empty-state">' +
       '<svg width="42" height="42" aria-hidden="true"><use href="#toki-mark"/></svg>' +
-      '<h3>No active agents</h3>' +
-      '<p>Start a coding agent on your Mac or launch one right from here.</p>' + cta + "</div>";
+      (current != null && hasComposerDraft()
+        ? '<h3>Selected session unavailable</h3><p>Your draft is kept. Choose a session from the menu to continue.</p>'
+        : '<h3>No active agents</h3><p>Start a coding agent on your Mac or launch one right from here.</p>') + cta + "</div>";
     return;
   }
   if (loadingLog) {
@@ -2148,6 +2166,7 @@ function renderEmptyState() {
 }
 
 function resetTranscript() {
+  hideAutocomplete();
   logEpoch++;
   logSession = null;
   logInflight = false;
@@ -2862,6 +2881,9 @@ function renderAutocomplete(items, onPick) {
     hideAutocomplete();
     return;
   }
+  const pid = current;
+  const generation = authGeneration;
+  const request = acReqId;
   menu.innerHTML = items.map((item, idx) =>
     '<button type="button" class="ac-item" role="option" data-ac="' + idx + '">' +
     '<span class="ac-main">' + esc(item.label) + "</span>" +
@@ -2870,9 +2892,11 @@ function renderAutocomplete(items, onPick) {
   menu.hidden = false;
   menu.querySelectorAll(".ac-item").forEach(btn => {
     btn.onclick = () => {
+      const valid = current == pid && generation == authGeneration && request == acReqId &&
+        agents.some(a => a.pid == pid && a.writable);
       const picked = items[Number(btn.dataset.ac)];
       hideAutocomplete();
-      if (picked) onPick(picked);
+      if (valid && picked) onPick(picked);
     };
   });
 }
