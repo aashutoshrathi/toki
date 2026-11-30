@@ -21,6 +21,8 @@ One Line: Start and close agent sessions from your phone, with a redesigned Remo
 - **The new app still works with an older Toki.** A phone that opens the redesigned app against a Mac running an earlier version hides the features that server does not support.
 
 ### Fixed
+- **Session launches keep the right history.** Slow terminal lookups no longer hide a new session's own transcript, and launches without an immediate PID or TTY protect newly discovered sessions from older conversations in the same folder.
+- **Remote Control handles more edge cases.** Malformed Claude project history is skipped, file suggestions retain Unicode filenames, expired authentication dismisses open sheets, and unchanged quota panels keep keyboard focus during polling.
 - **Remote Control keeps commands and drafts with their intended session.** Switching sessions dismisses stale suggestions, older session-list responses cannot undo a new selection, and a missing session keeps its draft until it returns or you choose another. New session discovery retries after temporary connection failures.
 - **Codex reset credits show their own expiration dates.** The confirmation sheet lists each credit separately instead of grouping the queue under the first credit’s deadline. Missing expiration details are shown as not provided, and redeeming a credit updates the remaining dates.
 - **Remote Control shares Tailscale with other apps.** A configurable HTTPS port defaults to 8766, and connection links retain that port. Setup refuses occupied ports and leaves existing Serve routes intact.

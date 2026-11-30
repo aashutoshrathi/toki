@@ -398,6 +398,21 @@ vm.runInContext(`renderUsage({accounts:[{id:"a",name:"Codex",remaining:0.5}],sta
 assert.doesNotMatch(nodes["#usagesummary"].textContent, /out of date/);
 assert.equal(nodes["#usagetoggle"].classes.stale, false);
 
+// Unchanged agent polls must retain the usage panel's focused control and DOM.
+let usageWrites = 0;
+let usageMarkup = nodes["#usage"].innerHTML;
+let focusedReset = true;
+Object.defineProperty(nodes["#usage"], "innerHTML", {
+  get() { return usageMarkup; },
+  set(value) { usageWrites++; usageMarkup = value; focusedReset = false; },
+});
+vm.runInContext("renderUsage(lastUsage)", render);
+assert.equal(usageWrites, 0, "unchanged usage must not replace its DOM on an agent poll");
+assert.equal(focusedReset, true);
+vm.runInContext(`renderUsage({accounts:[{id:"a",name:"Codex",remaining:0.25}],stale:false})`, render);
+assert.equal(usageWrites, 1, "changed quota must still render");
+assert.match(usageMarkup, /25% left/);
+
 // plainTitle masks like dispTitle but does not HTML-escape, since it feeds textContent.
 const titleSources = ["maskText", "plainTitle"].map(name => {
   const found = app.match(new RegExp("^function " + name + "\\([\\s\\S]*?^}", "m"));

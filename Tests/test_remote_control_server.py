@@ -1533,6 +1533,122 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertIn(key, toki_remote.REX_KEYS)
             self.assertIn(key, toki_remote.SYS_EVENTS_MODIFIED_KEYS)
 
+    def test_slow_rex_discovery_accepts_the_transcript_created_during_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            transcript = Path(d) / "own.jsonl"
+            now = [time.time()]
+            def fake_shell(cmd, **kwargs):
+                if "run" in cmd:
+                    transcript.write_text('{"type":"user"}\n')
+                    return json.dumps({"block_ids": ["block:01a2235f-2ede-7737-ba33-954d4da6ddc5"]})
+                if "process" in cmd:
+                    now[0] += 4
+                    return json.dumps({"foreground": {"pid": 5867}})
+                return "ttys012\n"
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/mock/codex"), \
+                 mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": "rex"}]), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value="/mock/rex"), \
+                 mock.patch.object(toki_remote, "shell", side_effect=fake_shell), \
+                 mock.patch.object(toki_remote.time, "time", side_effect=lambda: now[0]), \
+                 mock.patch.object(toki_remote, "_pid_alive", return_value=True):
+                result, error, status = toki_remote.spawn_session("codex", d, host="rex")
+                self.assertEqual(status, 200, error)
+                row = {"pid": result["pid"], "provider": "codex", "cwd": d,
+                       "tty": "ttys012", "session": str(transcript)}
+                guarded = toki_remote._apply_spawned_session_guards([row], now=now[0] + 60)
+                self.assertEqual(guarded[0]["session"], str(transcript))
+                self.assertEqual(toki_remote.SPAWNED_BOUNDS, [])
+
+    def test_pidless_launches_guard_new_agents_but_not_existing_or_other_workspaces(self):
+        for host in ("iterm", "terminal", "ghostty"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as d:
+                toki_remote.SPAWNED_BOUNDS.clear()
+                toki_remote.SPAWNED_AGENTS.clear()
+                with mock.patch.object(toki_remote, "find_provider_binary", return_value="/mock/claude"), \
+                     mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": host}]), \
+                     mock.patch.object(toki_remote, "shell", return_value="11\n12\n"), \
+                     mock.patch.object(toki_remote, "osascript", return_value=True), \
+                     mock.patch.object(toki_remote, "osascript_out", return_value="terminal-id"), \
+                     mock.patch.object(toki_remote, "_pid_alive", return_value=True):
+                    result, error, status = toki_remote.spawn_session("claude", d, host=host)
+                    self.assertEqual(status, 200, error)
+                    self.assertIsNone(result["pid"])
+                    old = {"pid": 11, "provider": "claude", "cwd": d, "session": "old"}
+                    new = {"pid": 21, "provider": "claude", "cwd": d, "session": "old"}
+                    other = {"pid": 22, "provider": "claude", "cwd": d + "-other", "session": "other"}
+                    with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                        guarded = toki_remote._apply_spawned_session_guards([old, new, other])
+                        self.assertEqual(guarded[0]["session"], "old")
+                        self.assertIsNone(guarded[1]["session"])
+                        self.assertEqual(guarded[2]["session"], "other")
+                        later = dict(new, session="old")
+                        self.assertIsNone(toki_remote._apply_spawned_session_guards([later], now=time.time() + 60)[0]["session"])
+                    with mock.patch.object(toki_remote, "_session_predates", return_value=False):
+                        fresh = dict(new, session="own")
+                        self.assertEqual(toki_remote._apply_spawned_session_guards([fresh])[0]["session"], "own")
+                        self.assertEqual(toki_remote.SPAWNED_BOUNDS, [])
+
+    def test_claude_project_reader_skips_nonobject_and_deep_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            transcript = Path(d) / "history.jsonl"
+            transcript.write_text('[1,2]\nnull\n' + '[' * 2000 + '0' + ']' * 2000 + '\n' + json.dumps({"cwd": d}) + '\n')
+            self.assertEqual(toki_remote._claude_session_cwd(transcript), d)
+
+    def test_pending_launch_guards_wait_for_discovery_and_do_not_rebind_claimed_pids(self):
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.path.realpath(d)
+            for timestamp in (100, 100):
+                toki_remote._register_spawned_agent({
+                    "pid": None, "provider": "claude", "cwd": cwd, "tty": None,
+                    "spawned_at": timestamp, "known_pids": {11},
+                })
+            self.assertEqual(toki_remote.SPAWNED_AGENTS, [], "unknown launchers must not create fake selectable rows")
+            self.assertEqual(toki_remote._apply_spawned_session_guards([], now=106), [])
+            self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 2)
+            rows = [{"pid": pid, "provider": "claude", "cwd": cwd, "session": "own"} for pid in (21, 22)]
+            with mock.patch.object(toki_remote, "_pid_alive", return_value=True), \
+                 mock.patch.object(toki_remote, "_session_predates", side_effect=lambda provider, session, cutoff: cutoff > 102):
+                for now in (106, 107):
+                    guarded = toki_remote._apply_spawned_session_guards([dict(row) for row in rows], now=now)
+                    self.assertEqual([a["session"] for a in guarded], ["own", "own"])
+            toki_remote._apply_spawned_session_guards([], now=140)
+            self.assertEqual(toki_remote.SPAWNED_BOUNDS, [], "unmatched launch guards expire")
+
+    def test_later_pidless_launch_does_not_inherit_an_earlier_launch_cutoff(self):
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.path.realpath(d)
+            for timestamp, known in ((100, {11}), (110, {11, 21})):
+                toki_remote._register_spawned_agent({
+                    "pid": None, "provider": "claude", "cwd": cwd, "tty": None,
+                    "spawned_at": timestamp, "known_pids": known,
+                })
+            rows = [{"pid": pid, "provider": "claude", "cwd": cwd, "session": "A"} for pid in (21, 22)]
+            with mock.patch.object(toki_remote, "_pid_alive", return_value=True), \
+                 mock.patch.object(toki_remote, "_session_predates", side_effect=lambda provider, session, cutoff: 101 < cutoff):
+                guarded = toki_remote._apply_spawned_session_guards(rows, now=111)
+                self.assertEqual(guarded[0]["session"], "A")
+                self.assertIsNone(guarded[1]["session"], "B must not show A's transcript")
+
+    def test_pidless_launcher_does_not_start_if_process_snapshot_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/mock/claude"), \
+                 mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": "terminal"}]), \
+                 mock.patch.object(toki_remote, "shell", return_value=None), \
+                 mock.patch.object(toki_remote, "osascript") as launch:
+                result, error, status = toki_remote.spawn_session("claude", d, host="terminal")
+            self.assertEqual(status, 503)
+            launch.assert_not_called()
+            self.assertEqual(toki_remote.SPAWNED_BOUNDS, [])
+
+    def test_workspace_files_preserves_git_paths_with_unicode_quotes_and_newlines(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = ["café.js", 'say"hello.js', "two\nlines.js"]
+            def fake_git(cmd, **kwargs):
+                self.assertIn("-z", cmd)
+                return "\0".join(paths) + "\0"
+            with mock.patch.object(toki_remote.subprocess, "check_output", side_effect=fake_git):
+                self.assertEqual(toki_remote.workspace_files(d), paths)
+
     def test_ghostty_and_terminal_send_ctrl_c_and_shift_tab(self):
         captured = []
         with mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (captured.append(src), True)[1]):
