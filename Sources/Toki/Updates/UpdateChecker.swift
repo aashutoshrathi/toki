@@ -127,10 +127,10 @@ final class UpdateChecker: ObservableObject {
         self.installHandler = installHandler
         self.notificationHandler = notificationHandler
         self.channel = UpdateChannel(rawValue: defaults.string(forKey: updateChannelKey) ?? "") ?? .stable
-        let automaticEnabled = defaults.object(forKey: automaticUpdatesEnabledKey) as? Bool ?? false
+        let automaticEnabled = defaults.object(forKey: automaticUpdatesEnabledKey) as? Bool ?? true
         self.automaticUpdatesEnabled = automaticEnabled
         if defaults.object(forKey: automaticUpdatesEnabledKey) == nil {
-            defaults.set(false, forKey: automaticUpdatesEnabledKey)
+            defaults.set(true, forKey: automaticUpdatesEnabledKey)
         }
         let normalizedCurrentVersion = Self.normalizedVersion(currentVersion)
         self.completedUpdateVersion = defaults.string(forKey: completedUpdateVersionKey)
