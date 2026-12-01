@@ -41,6 +41,7 @@ NAMED_KEYS = ("enter", "esc", "up", "down", "tab", "ctrl_c", "shift_tab")
 AUTO_ACCEPTED_EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 SPAWNED_AGENTS = []
 SPAWNED_BOUNDS = []
+SPAWNED_RECENT_PIDS = {}
 SPAWNED_AGENTS_LOCK = threading.Lock()
 SPAWNED_AGENT_TTL = 60.0
 MAX_TMUX_CMD_BYTES = 12000
@@ -900,9 +901,13 @@ def codex_session_cwd(path):
                     break
                 try:
                     j = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(j, dict):
                     continue
                 payload = j.get("payload") or {}
+                if not isinstance(payload, dict):
+                    continue
                 if j.get("type") in ("session_meta", "turn_context") and payload.get("cwd"):
                     cwd = payload["cwd"]
                     break
@@ -2709,7 +2714,9 @@ def _claude_session_cwd(path):
                     break
                 try:
                     j = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(j, dict):
                     continue
                 cwd = j.get("cwd")
                 if isinstance(cwd, str) and cwd.startswith("/"):
@@ -2875,9 +2882,23 @@ def _register_spawned_agent(entry):
         "title": entry.get("title") or os.path.basename((entry.get("cwd") or "").rstrip(os.sep)) or entry.get("provider"),
         "model": entry.get("model"),
         "spawned_at": entry.get("spawned_at", time.time()),
+        "known_pids": entry.get("known_pids"),
     }
     with SPAWNED_AGENTS_LOCK:
-        SPAWNED_AGENTS.append(entry)
+        now = time.time()
+        for pid, at in list(SPAWNED_RECENT_PIDS.items()):
+            if now - at > 60:
+                del SPAWNED_RECENT_PIDS[pid]
+        if bound["known_pids"] is not None:
+            bound["known_pids"].update(SPAWNED_RECENT_PIDS)
+        if bound["pid"] is not None:
+            SPAWNED_RECENT_PIDS[bound["pid"]] = now
+            for pending in SPAWNED_BOUNDS:
+                if pending.get("known_pids") is not None:
+                    pending["known_pids"].add(bound["pid"])
+            bound["known_pids"] = None
+        if bound["pid"] is not None or bound["tty"]:
+            SPAWNED_AGENTS.append(entry)
         SPAWNED_BOUNDS.append(bound)
 
 
@@ -2917,17 +2938,67 @@ def _apply_spawned_session_guards(agents, ps_rows=None, now=None):
             rows_by_tty.setdefault(r["tty"], []).append(r)
     with SPAWNED_AGENTS_LOCK:
         active_bounds = []
+        for pid, at in list(SPAWNED_RECENT_PIDS.items()):
+            if now - at > 60:
+                del SPAWNED_RECENT_PIDS[pid]
         for b in SPAWNED_BOUNDS:
+            pid, tty = b.get("pid"), b.get("tty")
             age = now - b.get("spawned_at", 0)
-            tty = b.get("tty")
-            pid = b.get("pid")
             if tty and tty in rows_by_tty and (pid is None or not _pid_alive(pid)):
                 for r in rows_by_tty[tty]:
                     if r.get("provider") == b.get("provider"):
                         if pid is None or age <= 10.0:
-                            pid = r["pid"]
-                            b["pid"] = pid
+                            b["pid"] = r["pid"]
+                            SPAWNED_RECENT_PIDS[r["pid"]] = now
                         break
+        protected_pids = {b["pid"] for b in SPAWNED_BOUNDS if b.get("pid") is not None}
+        protected_pids.update(SPAWNED_RECENT_PIDS)
+        for b in SPAWNED_BOUNDS:
+            if b.get("known_pids") is not None:
+                b["known_pids"].update(protected_pids)
+                if b.get("pid") is not None:
+                    b["known_pids"] = None
+        for b in sorted(SPAWNED_BOUNDS, key=lambda b: b.get("spawned_at", 0), reverse=True):
+            age = now - b.get("spawned_at", 0)
+            tty = b.get("tty")
+            pid = b.get("pid")
+            if pid is None and not tty and b.get("known_pids") is not None and age <= 30.0:
+                candidates = [a for a in agents
+                              if isinstance(a.get("pid"), int) and not isinstance(a["pid"], bool)
+                              and a["pid"] > 0 and a.get("process") is not False
+                              and a["pid"] not in protected_pids
+                              and a["pid"] not in b["known_pids"]
+                              and a.get("provider") == b.get("provider")
+                              and a.get("cwd") and os.path.realpath(a["cwd"]) == b.get("cwd")]
+                if candidates:
+                    candidate = max(candidates, key=lambda a: a["pid"])
+                    claimed_pid = candidate["pid"]
+                    ambiguous = len(candidates) > 1 or any(
+                        other is not b and other.get("pid") is None and not other.get("tty")
+                        and other.get("known_pids") is not None
+                        and claimed_pid not in other["known_pids"]
+                        and other.get("provider") == b.get("provider") and other.get("cwd") == b.get("cwd")
+                        for other in SPAWNED_BOUNDS)
+                    if len(candidates) > 1:
+                        cutoff = b.get("guard_cutoff", b["spawned_at"])
+                        candidate_pids = {a["pid"] for a in candidates}
+                        for other in SPAWNED_BOUNDS:
+                            if (other.get("pid") is None and not other.get("tty")
+                                    and other.get("known_pids") is not None
+                                    and candidate_pids - other["known_pids"]
+                                    and other.get("provider") == b.get("provider") and other.get("cwd") == b.get("cwd")):
+                                other["guard_cutoff"] = max(other.get("guard_cutoff", other["spawned_at"]), cutoff)
+                                other["ambiguous"] = True
+                    ambiguous = ambiguous or b.get("ambiguous", False)
+                    protected_pids.add(claimed_pid)
+                    SPAWNED_RECENT_PIDS[claimed_pid] = now
+                    for pending in SPAWNED_BOUNDS:
+                        if pending.get("known_pids") is not None:
+                            pending["known_pids"].add(claimed_pid)
+                    active_bounds.append(dict(b, pid=claimed_pid, tty=candidate.get("tty"), known_pids=None,
+                                              title=(os.path.basename(b["cwd"].rstrip(os.sep)) or b["provider"]) if ambiguous else b["title"],
+                                              model=None if ambiguous else b["model"]))
+                    continue
             if pid is None:
                 if age > 30.0:
                     continue
@@ -2955,7 +3026,7 @@ def _apply_spawned_session_guards(agents, ps_rows=None, now=None):
                 break
         if not matched:
             continue
-        cutoff = matched.get("spawned_at", 0) - 2.0
+        cutoff = matched.get("guard_cutoff", matched.get("spawned_at", 0)) - 2.0
         if agent.get("session"):
             if _session_predates(agent.get("provider"), agent.get("session"), cutoff):
                 agent["session"] = None
@@ -3099,9 +3170,17 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     if chosen_host == "tmux" and encoded_bytes > MAX_TMUX_CMD_BYTES:
         return None, "prompt is too large in UTF-8 bytes for tmux launch", 413
 
+    known_pids = None
+    if chosen_host in ("iterm", "terminal", "ghostty", "rex"):
+        existing = shell(["/bin/ps", "-axo", "pid="], timeout=3)
+        if not existing or not existing.split() or not all(pid.isdigit() for pid in existing.split()):
+            return None, "could not read existing processes; try again", 503
+        known_pids = {int(pid) for pid in existing.split()}
+
     if not _check_spawn_rate_limit():
         return None, "too many sessions started recently; wait a moment and try again", 429
 
+    spawned_at = time.time()
     prompt_forwarded = bool(prompt and provider in ("claude", "codex", "opencode", "antigravity"))
     title = (prompt[:44] + "…" if prompt and len(prompt) > 45 else prompt) or os.path.basename(resolved_cwd.rstrip(os.sep)) or provider
     session_tag = f"toki-{provider}-{secrets.token_hex(3)}"
@@ -3273,7 +3352,7 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
             return None, "could not open Terminal window", 500
         host_bundle = TERMINAL_BUNDLE_ID
 
-    if spawned_pid or spawned_tty:
+    if spawned_pid or spawned_tty or known_pids is not None:
         _register_spawned_agent({
             "pid": spawned_pid or -int(secrets.randbelow(899999) + 100000),
             "provider": provider,
@@ -3286,7 +3365,8 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
             "title": title,
             "command": " ".join(argv),
             "model": model,
-            "spawned_at": time.time(),
+            "spawned_at": spawned_at,
+            "known_pids": known_pids,
         })
 
     print("refresh_agents=1", flush=True)
@@ -3696,10 +3776,10 @@ def workspace_files(cwd, query="", limit=20):
     files = []
     try:
         out = subprocess.check_output(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
-            stderr=subprocess.DEVNULL, cwd=cwd, text=True, timeout=3,
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            stderr=subprocess.DEVNULL, cwd=cwd, text=True, encoding="utf-8", errors="replace", timeout=3,
         )
-        files = [line for line in out.splitlines() if line]
+        files = [name for name in out.split("\0") if name]
     except Exception:
         base_depth = cwd.rstrip(os.sep).count(os.sep)
         for root_dir, dirs, filenames in os.walk(cwd):

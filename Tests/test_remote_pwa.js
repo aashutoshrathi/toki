@@ -398,6 +398,21 @@ vm.runInContext(`renderUsage({accounts:[{id:"a",name:"Codex",remaining:0.5}],sta
 assert.doesNotMatch(nodes["#usagesummary"].textContent, /out of date/);
 assert.equal(nodes["#usagetoggle"].classes.stale, false);
 
+// Unchanged agent polls must retain the usage panel's focused control and DOM.
+let usageWrites = 0;
+let usageMarkup = nodes["#usage"].innerHTML;
+let focusedReset = true;
+Object.defineProperty(nodes["#usage"], "innerHTML", {
+  get() { return usageMarkup; },
+  set(value) { usageWrites++; usageMarkup = value; focusedReset = false; },
+});
+vm.runInContext("renderUsage(lastUsage)", render);
+assert.equal(usageWrites, 0, "unchanged usage must not replace its DOM on an agent poll");
+assert.equal(focusedReset, true);
+vm.runInContext(`renderUsage({accounts:[{id:"a",name:"Codex",remaining:0.25}],stale:false})`, render);
+assert.equal(usageWrites, 1, "changed quota must still render");
+assert.match(usageMarkup, /25% left/);
+
 // plainTitle masks like dispTitle but does not HTML-escape, since it feeds textContent.
 const titleSources = ["maskText", "plainTitle"].map(name => {
   const found = app.match(new RegExp("^function " + name + "\\([\\s\\S]*?^}", "m"));
@@ -415,3 +430,21 @@ vm.runInContext("renderUsage({accounts:[]})", render);
 assert.equal(nodes["#usagetoggle"].hidden, true);
 
 console.log("remote pwa + qr + ux tests passed");
+
+(async () => {
+  render.renderUsage({accounts:[{id:"a",name:"Codex",remaining:0.25,resets:1}],stale:false});
+  const timers = [];
+  render.redeeming = false;
+  render.confirm = () => true;
+  render.api = async () => ({ok: true});
+  render.setStatus = () => {};
+  render.setTimeout = (fn, delay) => { timers.push({fn, delay}); return timers.length; };
+  render.refreshUsage = () => render.renderUsage(render.lastUsage);
+  vm.runInContext(app.match(/^async function redeemReset\([\s\S]*?^}/m)[0], render);
+  const button = {disabled: false, setAttribute() {}, removeAttribute() {}};
+  await render.redeemReset("a", button);
+  assert.equal(button.disabled, true);
+  const before = usageWrites;
+  timers.find(t => t.delay === 2500).fn();
+  assert.equal(usageWrites, before + 1, "a completed reset must redraw even unchanged quota to release the busy button");
+})().catch(e => { console.error(e); process.exitCode = 1; });

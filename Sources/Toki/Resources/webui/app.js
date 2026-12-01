@@ -317,6 +317,11 @@ function lockApp() {
   $("#pairinstructions").textContent = "Enter the six-digit code shown by Toki on your Mac to reconnect.";
   setPairStatus("");
   setAgentListOpen(false);
+  closeModelPicker();
+  closeNewSession();
+  closeModelMirror();
+  pendingConfirmAction = null;
+  $("#confirm").hidden = true;
   $("#paircode").focus();
 }
 
@@ -496,7 +501,10 @@ async function redeemReset(accountID, button) {
   try {
     await api("/api/reset", { method: "POST", body: JSON.stringify({ id: accountID }) });
     setStatus("Reset sent to your Mac ✓", "success");
-    setTimeout(refreshUsage, 2500);
+    setTimeout(() => {
+      $("#usage")._usageMarkup = null;
+      refreshUsage();
+    }, 2500);
   } catch (e) {
     button.disabled = false;
     setStatus("Couldn’t redeem: " + e.message, "error");
@@ -620,7 +628,7 @@ function renderUsage(data) {
   const ordered = focus && accounts.length > 1
     ? [focus, ...accounts.filter(a => a !== focus)]
     : accounts;
-  panel.innerHTML = '<p class="u-scope">Provider account usage, shared across sessions.</p>' + ordered.map(a => {
+  const markup = '<p class="u-scope">Provider account usage, shared across sessions.</p>' + ordered.map(a => {
     const activeCls = (focus && a === focus && cur && accounts.length > 1) ? " active" : "";
     if (Array.isArray(a.windows) && a.windows.length) {
       return '<div class="u-windows' + (a.error ? " err" : "") + activeCls + '" data-testid="UsageWindows"><div class="u-w-name">' +
@@ -641,6 +649,10 @@ function renderUsage(data) {
   }).join("") + (data.stale
     ? '<div class="u-stale">Toki stopped sending updates, so this may be out of date.</div>'
     : "");
+  if (panel._usageMarkup != markup) {
+    panel.innerHTML = markup;
+    panel._usageMarkup = markup;
+  }
 }
 
 async function refreshUsage() {
