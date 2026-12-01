@@ -11,7 +11,7 @@ internal static class ProviderSetupView {
                 "Install Claude Code or sign in to your existing installation, then refresh.",
                 "Claude Code setup guide", "https://code.claude.com/docs/en/setup#install-on-native-windows"),
             ProviderSetup.CodexInstall => (
-                "Install the Codex CLI and sign in, then reopen Toki.",
+                "Install the Codex CLI and sign in, then refresh Toki.",
                 "Codex CLI setup guide", "https://developers.openai.com/codex/cli"),
             ProviderSetup.CodexSignIn => (
                 "Open Codex and sign in, then refresh.",

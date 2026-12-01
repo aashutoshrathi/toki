@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Toki.Core.Codex;
 
 namespace Toki.Core.Tests;
@@ -28,7 +29,7 @@ internal static class CodexBinaryTests {
                 "not found");
         });
 
-        TestHarness.Run("codex resolver rejects cmd shim", () => {
+        TestHarness.Run("codex resolver rejects a launcher without the adjacent npm package", () => {
             using var temp = new TempDirectory();
             var shim = Path.Combine(temp.Path, "codex.cmd");
             File.WriteAllText(shim, "@echo off");
@@ -37,7 +38,7 @@ internal static class CodexBinaryTests {
                     new AppSettings(CodexExecutable: shim),
                     new Dictionary<string, string?>(),
                     temp.Path),
-                ".cmd");
+                "next to this launcher");
         });
 
         TestHarness.Run("codex resolver runs explicit js entry with node", () => {
@@ -110,6 +111,69 @@ internal static class CodexBinaryTests {
                 new Dictionary<string, string?> { ["PATH"] = prefix }, temp.Path);
             TestHarness.Equal(node, launch.ExecutablePath);
             TestHarness.Equal(js, launch.Arguments[0]);
+        });
+
+        TestHarness.Run("codex data folder is not accepted as the CLI location", () => {
+            using var temp = new TempDirectory();
+            var data = Path.Combine(temp.Path, ".codex");
+            Directory.CreateDirectory(data);
+            TestHarness.Throws<ProviderException>(
+                () => CodexBinaryResolver.Resolve(new AppSettings(CodexExecutable: data),
+                    new Dictionary<string, string?>(), temp.Path),
+                "Codex data folder");
+        });
+
+        TestHarness.Run("codex resolver finds standalone install without PATH when the data folder is specified", () => {
+            using var temp = new TempDirectory();
+            var data = Path.Combine(temp.Path, ".codex");
+            var executable = Path.Combine(data, "packages", "standalone", "current", "bin", "codex.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(executable)!);
+            File.WriteAllText(executable, "fake");
+            var launch = CodexBinaryResolver.Resolve(new AppSettings(CodexHome: data),
+                new Dictionary<string, string?>(), temp.Path);
+            TestHarness.Equal(executable, launch.ExecutablePath);
+        });
+
+        TestHarness.Run("codex resolver detects the official Windows install directory without PATH", () => {
+            using var temp = new TempDirectory();
+            var executable = Path.Combine(temp.Path, "Programs", "OpenAI", "Codex", "bin", "codex.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(executable)!);
+            File.WriteAllText(executable, "fake");
+            var launch = CodexBinaryResolver.Resolve(new AppSettings(CodexHome: Path.Combine(temp.Path, ".codex")),
+                new Dictionary<string, string?> { ["LOCALAPPDATA"] = temp.Path }, temp.Path);
+            TestHarness.Equal(executable, launch.ExecutablePath);
+        });
+
+        TestHarness.Run("codex resolver accepts an explicit CLI installation folder", () => {
+            using var temp = new TempDirectory();
+            var bin = Directory.CreateDirectory(Path.Combine(temp.Path, "bin"));
+            var executable = Path.Combine(bin.FullName, "codex.exe");
+            File.WriteAllText(executable, "fake");
+            var launch = CodexBinaryResolver.Resolve(new AppSettings(CodexExecutable: temp.Path),
+                new Dictionary<string, string?>(), temp.Path);
+            TestHarness.Equal(executable, launch.ExecutablePath);
+        });
+
+        TestHarness.Run("codex npm shim resolves to the native Arm64 binary without running the script", () => {
+            using var temp = new TempDirectory();
+            var shim = Path.Combine(temp.Path, "codex.cmd");
+            File.WriteAllText(shim, "fake launcher");
+            var package = Path.Combine(temp.Path, "node_modules", "@openai");
+            var arm64 = Path.Combine(package, "codex", "node_modules", "@openai", "codex-win32-arm64",
+                "vendor", "aarch64-pc-windows-msvc", "bin", "codex.exe");
+            var x64 = Path.Combine(package, "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe");
+            foreach (var executable in new[] { arm64, x64 }) {
+                Directory.CreateDirectory(Path.GetDirectoryName(executable)!);
+                File.WriteAllText(executable, "fake");
+            }
+            var settings = new AppSettings(CodexExecutable: shim);
+            var environment = new Dictionary<string, string?>();
+            var native = CodexBinaryResolver.Resolve(settings, environment, temp.Path, Architecture.Arm64);
+            TestHarness.Equal(arm64, native.ExecutablePath);
+            TestHarness.Equal(0, native.Arguments.Count);
+            TestHarness.Equal(x64, CodexBinaryResolver.Resolve(settings, environment, temp.Path, Architecture.X64).ExecutablePath);
+            File.Delete(arm64);
+            TestHarness.Equal(x64, CodexBinaryResolver.Resolve(settings, environment, temp.Path, Architecture.Arm64).ExecutablePath);
         });
 
         TestHarness.Run("codex resolver reports not installed", () => {

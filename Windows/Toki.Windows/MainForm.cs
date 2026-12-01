@@ -61,7 +61,7 @@ internal sealed partial class MainForm : Form {
         MinimumSize = new Size(760, 600);
         Name = "TokiMainForm";
         StartPosition = FormStartPosition.CenterScreen;
-        Text = "Toki - Windows Preview 4.0.0-preview.8";
+        Text = "Toki - Windows Preview 4.0.0-preview.9";
 
         _brandIcon = BrandIcon.Load();
         _brandImage = _brandIcon.ToBitmap();
@@ -568,23 +568,26 @@ internal sealed partial class MainForm : Form {
             dialog.StartPosition = FormStartPosition.CenterScreen;
         }
         _openSettings = dialog;
+        DialogResult result;
         try {
-            if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Settings is not { } settings) {
-                return;
-            }
-            if (TrySaveSettings(settings)) {
-                if (dialog.LaunchAtLoginEnabled is { } enabled) {
-                    try {
-                        LaunchAtLogin.SetEnabled(enabled);
-                    } catch (Exception) {
-                        MessageBox.Show(this, "Preferences were saved, but the startup registration could not be changed. Keep Toki in a permanent folder with a short path, and check Windows Startup apps and your account permissions.", "Launch at sign-in", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    }
-                }
-                await RefreshUsageAsync();
-            }
+            result = dialog.ShowDialog(this);
         } finally {
             _openSettings = null;
         }
+        if (_exitRequested || result != DialogResult.OK || dialog.Settings is not { } settings || !TrySaveSettings(settings)) {
+            return;
+        }
+        if (dialog.LaunchAtLoginEnabled is { } enabled) {
+            try {
+                LaunchAtLogin.SetEnabled(enabled);
+            } catch (Exception) {
+                MessageBox.Show(this, "Preferences were saved, but the startup registration could not be changed. Keep Toki in a permanent folder with a short path, and check Windows Startup apps and your account permissions.", "Launch at sign-in", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        if (!Visible) {
+            ShowFlyout();
+        }
+        await RefreshUsageAsync();
     }
 
     private void DoNotDisturbMenuItem_Click(object? sender, EventArgs e) {

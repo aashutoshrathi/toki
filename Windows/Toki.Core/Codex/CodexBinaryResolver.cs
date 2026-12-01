@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace Toki.Core.Codex;
 
 internal sealed record CodexLaunch(
@@ -8,15 +10,17 @@ internal sealed record CodexLaunch(
 
 internal static class CodexBinaryResolver {
     internal const string NotFoundMessage =
-        "Codex isn't installed where Toki can run it. Install the Codex CLI so `codex` is on your PATH, or set the Codex executable in Toki settings.";
+        "The Codex CLI isn't installed where Toki can find it. Install the CLI and sign in, or choose the CLI location in Toki Settings. The .codex folder stores account data.";
 
     internal static CodexLaunch Resolve(
         AppSettings settings,
         IReadOnlyDictionary<string, string?> environment,
-        string homeDirectory) {
+        string homeDirectory,
+        Architecture? architecture = null) {
+        var platform = architecture ?? RuntimeInformation.OSArchitecture;
         var explicitPath = PathHelpers.Clean(settings.CodexExecutable);
         if (explicitPath is not null) {
-            return ResolveExplicit(explicitPath, environment, homeDirectory);
+            return ResolveExplicit(explicitPath, environment, homeDirectory, platform);
         }
         foreach (var directory in SearchDirectories(environment)) {
             var candidate = Path.Combine(directory, "codex.exe");
@@ -24,17 +28,14 @@ internal static class CodexBinaryResolver {
                 return new CodexLaunch(candidate, Array.Empty<string>(), "PATH " + candidate);
             }
         }
-        foreach (var packageDirectory in NpmPackageDirectories(environment, homeDirectory)) {
-            var native = FindNativeVendorBinary(packageDirectory);
-            if (native is not null) {
-                return new CodexLaunch(native, Array.Empty<string>(), "npm " + native);
+        foreach (var directory in StandaloneDirectories(settings, environment, homeDirectory)) {
+            if (FindExecutableIn(directory) is { } executable) {
+                return new CodexLaunch(executable, [], "standalone " + executable);
             }
-            var js = Path.Combine(packageDirectory, "bin", "codex.js");
-            if (IsRegularFile(js)) {
-                var node = FindNode(environment);
-                if (node is not null) {
-                    return new CodexLaunch(node, new[] { js }, "npm " + js);
-                }
+        }
+        foreach (var packageDirectory in NpmPackageDirectories(environment, homeDirectory)) {
+            if (ResolveNpmPackage(packageDirectory, environment, platform, "npm") is { } launch) {
+                return launch;
             }
         }
         throw new ProviderException(NotFoundMessage, ProviderSetup.CodexInstall);
@@ -76,7 +77,7 @@ internal static class CodexBinaryResolver {
             if (root is null) {
                 return;
             }
-            var directory = Path.Combine(root, "node_modules", "@openai", "codex");
+            var directory = NpmPackageAt(root);
             if (!directories.Contains(directory, StringComparer.OrdinalIgnoreCase)) {
                 directories.Add(directory);
             }
@@ -131,30 +132,101 @@ internal static class CodexBinaryResolver {
         }
     }
 
-    private static CodexLaunch ResolveExplicit(
-        string rawPath,
-        IReadOnlyDictionary<string, string?> environment,
-        string homeDirectory) {
+    internal static CodexLaunch ResolveExplicit(string rawPath, IReadOnlyDictionary<string, string?> environment,
+        string homeDirectory, Architecture? architecture = null) {
         var path = PathHelpers.ExpandPath(rawPath, homeDirectory);
-        if (!Path.IsPathRooted(path) || PathHelpers.HasControlCharacters(path)) {
-            throw new ProviderException("The Codex executable set in Toki settings must be an absolute path.");
+        if (!Path.IsPathFullyQualified(path) || PathHelpers.HasControlCharacters(path)) {
+            throw new ProviderException("The Codex CLI location must be an absolute Windows path.");
         }
-        var extension = Path.GetExtension(path);
-        if (extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || extension.Equals(".bat", StringComparison.OrdinalIgnoreCase)) {
-            throw new ProviderException(
-                "Toki cannot run a .cmd or .bat shim directly. Set the Codex executable to codex.exe or the npm codex.js entry instead.");
+        var platform = architecture ?? RuntimeInformation.OSArchitecture;
+        if (Path.GetFileName(Path.TrimEndingDirectorySeparator(path)).Equals(".codex", StringComparison.OrdinalIgnoreCase)) {
+            throw new ProviderException("Use the .codex folder in Codex data folder. Leave CLI location blank for automatic discovery or choose codex.exe.");
+        }
+        if (Directory.Exists(path)) {
+            var executable = FindExecutableIn(path);
+            if (executable is not null) {
+                return new CodexLaunch(executable, [], "settings " + executable);
+            }
+            var package = Path.GetFileName(Path.TrimEndingDirectorySeparator(path)).Equals("codex", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Path.GetFileName(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(path))), "@openai", StringComparison.OrdinalIgnoreCase)
+                ? path : NpmPackageAt(path);
+            return ResolveNpmPackage(package, environment, platform, "settings")
+                ?? throw new ProviderException("No Codex CLI was found in that folder. Choose the folder containing codex.exe or the CLI file itself.");
         }
         if (!IsRegularFile(path)) {
-            throw new ProviderException("The Codex executable set in Toki settings was not found: " + path);
+            throw new ProviderException("The Codex CLI location set in Toki settings was not found: " + path);
+        }
+        var extension = Path.GetExtension(path);
+        if (extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase)) {
+            if (Path.GetFileNameWithoutExtension(path).Equals("codex", StringComparison.OrdinalIgnoreCase)
+                && ResolveNpmPackage(NpmPackageAt(Path.GetDirectoryName(path)!), environment, platform, "settings") is { } launch) {
+                return launch;
+            }
+            throw new ProviderException("Toki could not find the Codex npm package next to this launcher. Choose codex.exe or codex.js.");
         }
         if (extension.Equals(".js", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".mjs", StringComparison.OrdinalIgnoreCase)
             || extension.Equals(".cjs", StringComparison.OrdinalIgnoreCase)) {
-            var node = FindNode(environment)
-                ?? throw new ProviderException("The Codex executable set in Toki settings is a JavaScript entry, but Node.js was not found on PATH.");
-            return new CodexLaunch(node, new[] { path }, "settings " + path);
+            var directory = Path.GetDirectoryName(path)!;
+            if (Path.GetFileName(path).Equals("codex.js", StringComparison.OrdinalIgnoreCase)
+                && Path.GetFileName(directory).Equals("bin", StringComparison.OrdinalIgnoreCase)) {
+                var packageDirectory = Path.GetDirectoryName(directory);
+                if (packageDirectory is not null
+                    && Path.GetFileName(packageDirectory).Equals("codex", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(Path.GetFileName(Path.GetDirectoryName(packageDirectory)), "@openai", StringComparison.OrdinalIgnoreCase)
+                    && ResolveNpmPackage(packageDirectory, environment, platform, "settings") is { } launch) {
+                    return launch;
+                }
+            }
+            var node = FindNode(environment);
+            if (node is null) {
+                throw new ProviderException("This Codex CLI requires Node.js. Install Node.js or choose a native codex.exe.");
+            }
+            return new CodexLaunch(node, [path], "settings " + path);
         }
-        return new CodexLaunch(path, Array.Empty<string>(), "settings " + path);
+        if (!extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)) {
+            throw new ProviderException("Choose the Codex CLI file (.exe or npm launcher) or its installation folder.");
+        }
+        return new CodexLaunch(path, [], "settings " + path);
+    }
+
+    private static string NpmPackageAt(string prefix) => Path.Combine(prefix, "node_modules", "@openai", "codex");
+
+    private static string? FindExecutableIn(string directory) {
+        var executable = Path.Combine(directory, "codex.exe");
+        if (IsRegularFile(executable)) {
+            return executable;
+        }
+        executable = Path.Combine(directory, "bin", "codex.exe");
+        return IsRegularFile(executable) ? executable : null;
+    }
+
+    private static IEnumerable<string> StandaloneDirectories(AppSettings settings,
+        IReadOnlyDictionary<string, string?> environment, string homeDirectory) {
+        if (PathHelpers.Clean(environment.GetValueOrDefault("CODEX_INSTALL_DIR")) is { } custom
+            && Path.IsPathFullyQualified(custom) && !PathHelpers.HasControlCharacters(custom)) {
+            yield return custom;
+        }
+        var localAppData = PathHelpers.Clean(environment.GetValueOrDefault("LOCALAPPDATA"))
+            ?? Path.Combine(homeDirectory, "AppData", "Local");
+        if (Path.IsPathFullyQualified(localAppData) && !PathHelpers.HasControlCharacters(localAppData)) {
+            yield return Path.Combine(localAppData, "Programs", "OpenAI", "Codex", "bin");
+            yield return Path.Combine(localAppData, "Microsoft", "WinGet", "Links");
+        }
+        yield return Path.Combine(CodexHome(settings, environment, homeDirectory), "packages", "standalone", "current");
+    }
+
+    private static CodexLaunch? ResolveNpmPackage(string packageDirectory,
+        IReadOnlyDictionary<string, string?> environment, Architecture platform, string source) {
+        var executable = FindNativeVendorBinary(packageDirectory, platform);
+        if (executable is not null) {
+            return new CodexLaunch(executable, [], source + " " + executable);
+        }
+        var entry = Path.Combine(packageDirectory, "bin", "codex.js");
+        if (IsRegularFile(entry) && FindNode(environment) is { } node) {
+            return new CodexLaunch(node, [entry], source + " " + entry);
+        }
+        return null;
     }
 
     private static string RequireAbsoluteDirectory(string rawDirectory, string homeDirectory, string label) {
@@ -165,24 +237,26 @@ internal static class CodexBinaryResolver {
         return directory;
     }
 
-    private static string? FindNativeVendorBinary(string packageDirectory) {
-        var platformPackage = Path.GetFullPath(Path.Combine(packageDirectory, "..", "codex-win32-x64"));
-        var nestedPlatformPackage = Path.Combine(packageDirectory, "node_modules", "@openai", "codex-win32-x64");
-        var candidates = new[] {
-            Path.Combine(platformPackage, "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe"),
-            Path.Combine(nestedPlatformPackage, "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe"),
-            Path.Combine(packageDirectory, "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe"),
-            Path.Combine(platformPackage, "vendor", "x86_64-pc-windows-msvc", "codex", "codex.exe"),
-            Path.Combine(nestedPlatformPackage, "vendor", "x86_64-pc-windows-msvc", "codex", "codex.exe"),
-            Path.Combine(packageDirectory, "vendor", "x86_64-pc-windows-msvc", "codex", "codex.exe"),
-            Path.Combine(platformPackage, "codex.exe"),
-            Path.Combine(packageDirectory, "bin", "codex.exe")
-        };
-        foreach (var candidate in candidates) {
-            if (IsRegularFile(candidate)) {
-                return candidate;
+    private static string? FindNativeVendorBinary(string packageDirectory, Architecture platform) {
+        var targets = platform == Architecture.Arm64
+            ? new[] { ("arm64", "aarch64"), ("x64", "x86_64") }
+            : new[] { ("x64", "x86_64") };
+        var packageParent = Path.GetDirectoryName(packageDirectory);
+        foreach (var (architecture, target) in targets) {
+            var name = "codex-win32-" + architecture;
+            var nested = Path.Combine(packageDirectory, "node_modules", "@openai", name);
+            var sibling = packageParent is null ? nested : Path.Combine(packageParent, name);
+            foreach (var root in new[] { nested, sibling, packageDirectory }) {
+                var vendor = Path.Combine(root, "vendor", target + "-pc-windows-msvc");
+                var executable = FindExecutableIn(vendor) ?? FindExecutableIn(Path.Combine(vendor, "codex"));
+                if (executable is not null) {
+                    return executable;
+                }
+                if (root != packageDirectory && FindExecutableIn(root) is { } packageExecutable) {
+                    return packageExecutable;
+                }
             }
         }
-        return null;
+        return FindExecutableIn(packageDirectory);
     }
 }

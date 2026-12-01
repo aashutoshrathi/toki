@@ -1,4 +1,5 @@
 using Toki.Core;
+using Toki.Core.Codex;
 
 namespace Toki.Windows;
 
@@ -59,7 +60,7 @@ internal sealed class SettingsDialog : Form {
         var heading = Theme.CreateLabel("Provider paths", 13, Theme.Text, true);
         heading.Margin = new Padding(3, 0, 3, 4);
         content.Controls.Add(heading, 0, 0);
-        var hint = Theme.CreateLabel("Leave paths blank to find providers automatically.", 9, Theme.MutedText);
+        var hint = Theme.CreateLabel("Leave paths blank for automatic discovery. Codex uses a CLI for usage and a separate data folder for sign-in and history.", 9, Theme.MutedText);
         hint.Margin = new Padding(3, 0, 3, 10);
         content.Controls.Add(hint, 0, 1);
 
@@ -83,8 +84,10 @@ internal sealed class SettingsDialog : Form {
         ConfigureTextBox(_codexExecutableTextBox, "CodexExecutableTextBox", settings.CodexExecutable);
 
         AddDirectoryRow(fields, 0, "&Claude directory", _claudeDirectoryTextBox, "ClaudeConfigDirectory");
-        AddDirectoryRow(fields, 1, "Codex &home", _codexHomeTextBox, "CodexHome");
-        AddExecutableRow(fields, 2, "Codex &executable", _codexExecutableTextBox);
+        _codexHomeTextBox.PlaceholderText = "%USERPROFILE%\\.codex";
+        _codexExecutableTextBox.PlaceholderText = "CLI file or installation folder";
+        AddDirectoryRow(fields, 1, "Codex &data folder", _codexHomeTextBox, "CodexHome");
+        AddExecutableRow(fields, 2, "Codex &CLI location", _codexExecutableTextBox);
         content.Controls.Add(fields, 0, 2);
 
         var options = new FlowLayoutPanel {
@@ -253,8 +256,8 @@ internal sealed class SettingsDialog : Form {
             using var dialog = new OpenFileDialog {
                 CheckFileExists = true,
                 CheckPathExists = true,
-                Filter = "Codex executable or npm entry|*.exe;*.js;*.mjs;*.cjs|All files|*.*",
-                Title = "Select Codex executable"
+                Filter = "Codex CLI or npm launcher|*.exe;*.js;*.mjs;*.cjs;*.cmd;*.ps1|All files|*.*",
+                Title = "Select Codex CLI file"
             };
             if (File.Exists(textBox.Text)) {
                 dialog.FileName = textBox.Text;
@@ -277,7 +280,7 @@ internal sealed class SettingsDialog : Form {
             ShowValidationError(error, _claudeDirectoryTextBox);
             return;
         }
-        if (!TryValidateDirectory(codexHome, "Codex home", out codexHome, out error)) {
+        if (!TryValidateDirectory(codexHome, "Codex data folder", out codexHome, out error)) {
             ShowValidationError(error, _codexHomeTextBox);
             return;
         }
@@ -338,23 +341,15 @@ internal sealed class SettingsDialog : Form {
         }
 
         try {
-            if (!Path.IsPathFullyQualified(value)) {
-                error = "Codex executable must be an absolute path.";
-                return false;
-            }
-            var extension = Path.GetExtension(value);
-            if (extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || extension.Equals(".bat", StringComparison.OrdinalIgnoreCase)) {
-                error = "Choose codex.exe or codex.js, not a .cmd or .bat launcher.";
-                return false;
-            }
-            if (!File.Exists(value)) {
-                error = "Codex executable does not exist or is not a file.";
-                return false;
-            }
-            normalized = Path.GetFullPath(value);
+            CodexBinaryResolver.ResolveExplicit(value, EnvironmentSnapshot.Read(),
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            normalized = Path.GetFullPath(PathHelpers.ExpandPath(value, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)));
             return true;
-        } catch (Exception) {
-            error = "Codex executable is not a valid file path.";
+        } catch (ProviderException ex) {
+            error = ex.Message;
+            return false;
+        } catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException or NotSupportedException) {
+            error = "Codex CLI location is not a valid Windows path.";
             normalized = null;
             return false;
         }
