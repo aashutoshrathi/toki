@@ -61,7 +61,7 @@ internal sealed partial class MainForm : Form {
         MinimumSize = new Size(680, 440);
         Name = "TokiMainForm";
         StartPosition = FormStartPosition.CenterScreen;
-        Text = "Toki - Windows Preview 4.0.0-preview.10";
+        Text = "Toki - Windows Preview 4.0.0-preview.11";
 
         _brandIcon = BrandIcon.Load();
         _brandImage = _brandIcon.ToBitmap();

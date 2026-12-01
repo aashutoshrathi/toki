@@ -104,7 +104,11 @@ class WindowsRemoteTests(unittest.TestCase):
         self.assertEqual(403, self.request("POST", "/api/pair?token=wrong", {"code": self.code})[0])
         self.assertEqual(403, self.request("POST", "/api/pair?token=" + self.link_token, {"code": "wrong"})[0])
         self.assertEqual(403, self.request("POST", "/api/pair?token=" + self.link_token, {"code": self.code}, origin="https://example.com")[0])
-        self.pair()
+        self.assertEqual(403, self.request("POST", "/api/pair?token=" + self.link_token,
+                                           {"code": self.code}, origin=f"https://127.0.0.1:{self.port}")[0])
+        token = self.pair()
+        self.assertEqual(200, self.request("GET", "/api/usage", token=token)[0])
+        self.assertEqual(403, self.request("GET", "/api/usage?token=" + token, token="invalid")[0])
 
     def test_02_usage_and_transcripts(self):
         token = self.pair()
