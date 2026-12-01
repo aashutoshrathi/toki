@@ -636,44 +636,65 @@ enum ActiveAgentScanner {
         )
     }
 
-    // The environment a Codex process was launched with, read via `ps -E`. CODEX_HOME maps a
-    // session to the account that signed it in; when it is absent the process used the default
-    // home (~/.codex). A nil return means the read itself failed - the caller then keeps the
+    // The environment a Codex process was launched with. CODEX_HOME maps a session to the
+    // account that signed it in; when it is absent the process used the default home
+    // (~/.codex). A nil return means the read itself failed - the caller then keeps the
     // session provider-scoped rather than guessing.
     private static func codexHome(ofPID pid: Int32) -> String? {
-        // `-ww` keeps ps from truncating the environment at the terminal width.
-        guard let output = Shell.output("/bin/ps", ["-E", "-ww", "-p", String(pid), "-o", "command="]) else {
-            return nil
-        }
-        return codexHome(fromPSOutput: output)
+        guard let environment = processEnvironment(pid: pid) else { return nil }
+        return codexHome(environment: environment)
     }
 
-    // Separated from the `ps` call so the parsing is testable without a live process.
-    static func codexHome(fromPSOutput output: String) -> String? {
-        // `ps -E` appends the environment after argv with no separator, so a token alone cannot
-        // prove one exists: an argument like `--config=value` contains "=" too. Environment
-        // names are plain uppercase identifiers, and the standard ones (PATH, HOME, ...) are
-        // present in any real environment but can never be spelled as an argv token, so they
-        // are the proof that macOS actually returned it.
-        var variables: [String: String] = [:]
-        for token in output.split(separator: " ", omittingEmptySubsequences: true) {
-            guard let separator = token.firstIndex(of: "=") else { continue }
-            let name = token[token.startIndex..<separator]
-            guard isEnvironmentName(name) else { continue }
-            variables[String(name)] = String(token[token.index(after: separator)...])
+    // `ps -E` glues the environment onto argv with spaces, so a prompt containing
+    // "PATH=/usr/bin" looks like a readable environment and a CODEX_HOME with a space is cut
+    // in half. KERN_PROCARGS2 returns the exact NUL-separated argv and environment instead.
+    private static func processEnvironment(pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) == 0 else { return nil }
+        return environment(fromProcArgs2: Array(buffer.prefix(size)))
+    }
+
+    // Layout: argc, the executable path, NUL padding, argc argv strings, then the environment,
+    // every string NUL terminated. Separated from the sysctl call so the boundaries are testable.
+    static func environment(fromProcArgs2 buffer: [UInt8]) -> [String]? {
+        let headerSize = MemoryLayout<Int32>.size
+        guard buffer.count >= headerSize else { return nil }
+        let argc = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        guard argc >= 0 else { return nil }
+        var index = headerSize
+        func nextString() -> String? {
+            guard index < buffer.count else { return nil }
+            var end = index
+            while end < buffer.count, buffer[end] != 0 { end += 1 }
+            // No terminator means the buffer was cut short: a partial read, not a value.
+            guard end < buffer.count else { return nil }
+            let value = String(decoding: buffer[index..<end], as: UTF8.self)
+            index = end + 1
+            return value
         }
-        let standard: Set<String> = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR"]
-        guard !standard.isDisjoint(with: variables.keys) else { return nil }
-        if let codexHome = variables["CODEX_HOME"] {
-            return codexHome.isEmpty ? nil : expandedPath(codexHome)
+        guard nextString() != nil else { return nil }
+        while index < buffer.count, buffer[index] == 0 { index += 1 }
+        for _ in 0..<Int(argc) {
+            guard nextString() != nil else { return nil }
+        }
+        var environment: [String] = []
+        while index < buffer.count {
+            guard let entry = nextString() else { break }
+            if !entry.isEmpty { environment.append(entry) }
+        }
+        return environment
+    }
+
+    static func codexHome(environment: [String]) -> String? {
+        for entry in environment where entry.hasPrefix("CODEX_HOME=") {
+            let value = String(entry.dropFirst("CODEX_HOME=".count))
+            return value.isEmpty ? nil : expandedPath(value)
         }
         // A readable environment with no CODEX_HOME means the process used the default home.
         return expandedPath("~/.codex")
-    }
-
-    private static func isEnvironmentName(_ name: Substring) -> Bool {
-        guard let first = name.first, first.isUppercase || first == "_" else { return false }
-        return name.allSatisfy { $0.isUppercase || $0.isNumber || $0 == "_" }
     }
 
     // `session` is Claude's assigned transcript; every field it backs is read from that one file

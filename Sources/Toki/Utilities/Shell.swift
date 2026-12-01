@@ -80,14 +80,15 @@ enum SecureStore {
         }
         do {
             if FileManager.default.fileExists(atPath: resolved.path) {
-                // replaceItemAt keeps the destination's mode, so tighten the old file first.
-                // Otherwise the replacement inherits the loose mode for as long as it takes the
-                // chmod below to land.
-                try? FileManager.default.setAttributes(
-                    [.posixPermissions: 0o600],
-                    ofItemAtPath: resolved.path
+                // replaceItemAt keeps the destination's metadata by default, which would publish
+                // the new secret at whatever mode the old file had. Take the replacement's own
+                // 0o600 metadata instead, so no moment of the swap is readable by others.
+                _ = try FileManager.default.replaceItemAt(
+                    resolved,
+                    withItemAt: temporary,
+                    backupItemName: nil,
+                    options: .usingNewMetadataOnly
                 )
-                _ = try FileManager.default.replaceItemAt(resolved, withItemAt: temporary)
             } else {
                 try FileManager.default.moveItem(at: temporary, to: resolved)
             }

@@ -172,24 +172,38 @@ final class AgentDisambiguationTests: XCTestCase {
     // `ps -E` glues the environment onto argv, so "=" alone proves nothing: an argument like
     // --config=value has one too, and mistaking it for a readable environment makes the scan
     // claim the default ~/.codex home when macOS actually hid the environment.
-    func testCodexHomeIsNotGuessedFromAnArgumentThatLooksLikeAnAssignment() {
-        XCTAssertNil(ActiveAgentScanner.codexHome(fromPSOutput: "/opt/homebrew/bin/codex --config=value"))
-        XCTAssertNil(ActiveAgentScanner.codexHome(fromPSOutput: "codex --profile=work --sandbox=read-only"))
-        // A lone uppercase assignment could be an argument; real environments carry PATH.
-        XCTAssertNil(ActiveAgentScanner.codexHome(fromPSOutput: "codex FOO=bar"))
-    }
-
-    func testCodexHomeReadsARealEnvironment() {
+    func testCodexHomeIgnoresArgumentsThatLookLikeAssignments() {
+        // A prompt can contain "PATH=/usr/bin"; only the real environment counts.
         XCTAssertEqual(
-            ActiveAgentScanner.codexHome(fromPSOutput: "codex PATH=/usr/bin:/bin HOME=/Users/x"),
+            ActiveAgentScanner.codexHome(environment: ["PATH=/usr/bin", "HOME=/Users/x"]),
             expandedPath("~/.codex")
         )
+        // A real CODEX_HOME keeps its spaces, and needs no PATH beside it.
         XCTAssertEqual(
-            ActiveAgentScanner.codexHome(
-                fromPSOutput: "codex PATH=/usr/bin CODEX_HOME=/Users/x/.codex-work"
-            ),
-            expandedPath("/Users/x/.codex-work")
+            ActiveAgentScanner.codexHome(environment: ["CODEX_HOME=/Users/x/.codex work"]),
+            expandedPath("/Users/x/.codex work")
         )
+        XCTAssertNil(ActiveAgentScanner.codexHome(environment: ["CODEX_HOME="]))
+    }
+
+    func testProcArgsParsingKeepsArgumentsOutOfTheEnvironment() {
+        var bytes: [UInt8] = []
+        withUnsafeBytes(of: Int32(2)) { bytes.append(contentsOf: $0) }
+        bytes.append(contentsOf: Array("codex\0".utf8))
+        bytes.append(contentsOf: [0, 0]) // alignment padding ps leaves after the path
+        bytes.append(contentsOf: Array("codex\0".utf8))
+        bytes.append(contentsOf: Array("--prompt=PATH=/usr/bin\0".utf8))
+        bytes.append(contentsOf: Array("PATH=/usr/bin\0".utf8))
+        bytes.append(contentsOf: Array("CODEX_HOME=/Users/x/.codex work\0".utf8))
+
+        let environment = ActiveAgentScanner.environment(fromProcArgs2: bytes)
+        XCTAssertEqual(environment, ["PATH=/usr/bin", "CODEX_HOME=/Users/x/.codex work"])
+        XCTAssertEqual(
+            environment.flatMap(ActiveAgentScanner.codexHome(environment:)),
+            expandedPath("/Users/x/.codex work")
+        )
+        // A buffer that stops before the environment is a failed read, not an empty one.
+        XCTAssertNil(ActiveAgentScanner.environment(fromProcArgs2: Array(bytes.prefix(20))))
     }
 }
 
