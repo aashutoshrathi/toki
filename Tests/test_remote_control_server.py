@@ -1517,6 +1517,7 @@ class ExtendedMobileBackendTests(unittest.TestCase):
         with toki_remote.SPAWNED_AGENTS_LOCK:
             toki_remote.SPAWNED_AGENTS.clear()
             toki_remote.SPAWNED_BOUNDS.clear()
+            toki_remote.SPAWNED_RECENT_PIDS.clear()
         with toki_remote.SPAWN_RATE_LOCK:
             toki_remote.SPAWN_TIMESTAMPS.clear()
         with toki_remote.AGY_MODELS_LOCK:
@@ -1538,6 +1539,8 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             transcript = Path(d) / "own.jsonl"
             now = [time.time()]
             def fake_shell(cmd, **kwargs):
+                if cmd == ["/bin/ps", "-axo", "pid="]:
+                    return "11\n"
                 if "run" in cmd:
                     transcript.write_text('{"type":"user"}\n')
                     return json.dumps({"block_ids": ["block:01a2235f-2ede-7737-ba33-954d4da6ddc5"]})
@@ -1563,6 +1566,7 @@ class ExtendedMobileBackendTests(unittest.TestCase):
         for host in ("iterm", "terminal", "ghostty"):
             with self.subTest(host=host), tempfile.TemporaryDirectory() as d:
                 toki_remote.SPAWNED_BOUNDS.clear()
+                toki_remote.SPAWNED_RECENT_PIDS.clear()
                 toki_remote.SPAWNED_AGENTS.clear()
                 with mock.patch.object(toki_remote, "find_provider_binary", return_value="/mock/claude"), \
                      mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": host}]), \
@@ -1611,8 +1615,77 @@ class ExtendedMobileBackendTests(unittest.TestCase):
                 for now in (106, 107):
                     guarded = toki_remote._apply_spawned_session_guards([dict(row) for row in rows], now=now)
                     self.assertEqual([a["session"] for a in guarded], ["own", "own"])
-            toki_remote._apply_spawned_session_guards([], now=140)
-            self.assertEqual(toki_remote.SPAWNED_BOUNDS, [], "unmatched launch guards expire")
+            self.assertEqual(toki_remote.SPAWNED_BOUNDS, [], "both launches must be consumed without orphan guards")
+
+    def test_satisfied_explicit_launch_cannot_be_claimed_by_pending_guard(self):
+        for use_tty in (False, True):
+            with self.subTest(use_tty=use_tty), tempfile.TemporaryDirectory() as d:
+                toki_remote.SPAWNED_BOUNDS.clear()
+                toki_remote.SPAWNED_RECENT_PIDS.clear()
+                cwd = os.path.realpath(d)
+                toki_remote._register_spawned_agent(dict(pid=None, tty=None, provider="claude",
+                    cwd=cwd, spawned_at=100, known_pids={11}))
+                toki_remote._register_spawned_agent(dict(pid=None if use_tty else 21,
+                    tty="ttys001" if use_tty else None, provider="claude", cwd=cwd, spawned_at=102))
+                row = dict(pid=21, tty="ttys001", provider="claude", cwd=cwd, session="own")
+                with mock.patch.object(toki_remote, "_pid_alive", return_value=True), mock.patch.object(toki_remote, "_session_predates", return_value=False):
+                    toki_remote._apply_spawned_session_guards([dict(row)], ps_rows=[row], now=103)
+                with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                    result = toki_remote._apply_spawned_session_guards([dict(row)], now=104)
+                self.assertEqual(result[0]["session"], "own")
+                self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 1)
+                self.assertIsNone(toki_remote.SPAWNED_BOUNDS[0]["pid"])
+
+    def test_delayed_registration_excludes_a_satisfied_explicit_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.path.realpath(d)
+            with mock.patch.object(toki_remote.time, "time", return_value=102):
+                toki_remote._register_spawned_agent(dict(pid=21, tty=None, provider="claude", cwd=cwd, spawned_at=102))
+            row = dict(pid=21, provider="claude", cwd=cwd, session="own")
+            with mock.patch.object(toki_remote, "_session_predates", return_value=False):
+                toki_remote._apply_spawned_session_guards([dict(row)], now=103)
+            self.assertEqual(toki_remote.SPAWNED_BOUNDS, [])
+            with mock.patch.object(toki_remote.time, "time", return_value=104):
+                toki_remote._register_spawned_agent(dict(pid=None, tty=None, provider="claude", cwd=cwd,
+                    spawned_at=100, known_pids={11}))
+            with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                result = toki_remote._apply_spawned_session_guards([dict(row)], now=105)
+            self.assertEqual(result[0]["session"], "own")
+            self.assertIsNone(toki_remote.SPAWNED_BOUNDS[0]["pid"])
+
+    def test_unambiguous_pending_launch_keeps_metadata_and_releases_pid_snapshot(self):
+        toki_remote._register_spawned_agent(dict(pid=None, tty=None, provider="claude", cwd="/",
+            title="my prompt", model="model-x", spawned_at=100, known_pids={11}))
+        rows = [dict(pid=True, provider="claude", cwd="/", session="old"),
+                dict(pid=99, process=False, provider="claude", cwd="/", session="old"),
+                dict(pid=21, provider="claude", cwd="/", session="old")]
+        with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+            result = toki_remote._apply_spawned_session_guards(rows, now=101)
+        self.assertEqual(result[0]["session"], "old")
+        self.assertEqual(result[1]["session"], "old")
+        self.assertEqual(result[2]["title"], "my prompt")
+        self.assertEqual(result[2]["_spawned_model"], "model-x")
+        self.assertIsNone(toki_remote.SPAWNED_BOUNDS[0]["known_pids"])
+
+    def test_codex_project_reader_skips_malformed_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            transcript = Path(d) / "history.jsonl"
+            transcript.write_text('[1]\n' + '[' * 2000 + '0' + ']' * 2000 + '\n' +
+                json.dumps({"type": "session_meta", "payload": [1]}) + '\n' +
+                json.dumps({"type": "session_meta", "payload": {"cwd": d}}) + '\n')
+            self.assertEqual(toki_remote.codex_session_cwd(str(transcript)), d)
+
+    def test_workspace_files_real_git_names(self):
+        import shutil
+        import subprocess
+        if not shutil.which("git"):
+            self.skipTest("git unavailable")
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", d], check=True)
+            names = ["café.js", 'say"hello.js', "two\nlines.js"]
+            for name in names:
+                (Path(d) / name).write_text("")
+            self.assertEqual(set(toki_remote.workspace_files(d)), set(names))
 
     def test_later_pidless_launch_does_not_inherit_an_earlier_launch_cutoff(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1628,6 +1701,19 @@ class ExtendedMobileBackendTests(unittest.TestCase):
                 guarded = toki_remote._apply_spawned_session_guards(rows, now=111)
                 self.assertEqual(guarded[0]["session"], "A")
                 self.assertIsNone(guarded[1]["session"], "B must not show A's transcript")
+
+    def test_ambiguous_launches_use_newest_cutoff_without_orphan_guards(self):
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.path.realpath(d)
+            for timestamp in (100, 110):
+                toki_remote._register_spawned_agent(dict(pid=None, tty=None, provider="claude", cwd=cwd,
+                    spawned_at=timestamp, known_pids={11}, title="prompt", model="model-x"))
+            rows = [dict(pid=pid, provider="claude", cwd=cwd, session="old") for pid in (21, 22)]
+            with mock.patch.object(toki_remote, "_session_predates", side_effect=lambda provider, session, cutoff: 101 < cutoff):
+                result = toki_remote._apply_spawned_session_guards(rows, now=111)
+            self.assertEqual([a["session"] for a in result], [None, None])
+            self.assertEqual({b["pid"] for b in toki_remote.SPAWNED_BOUNDS}, {21, 22})
+            self.assertTrue(all(b["model"] is None for b in toki_remote.SPAWNED_BOUNDS))
 
     def test_pidless_launcher_does_not_start_if_process_snapshot_fails(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1837,6 +1923,8 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             seen_cmds = []
             def fake_shell(cmd, timeout=5, input_text=None):
                 seen_cmds.append(cmd)
+                if cmd == ["/bin/ps", "-axo", "pid="]:
+                    return "11\n"
                 if "run" in cmd:
                     return json.dumps({
                         "window_id": "window:01a2235f-2ef1-787b-a2d9-de9fdb3651b5",
@@ -1859,7 +1947,7 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(res["host"], "rex")
             self.assertEqual(res["pid"], 5867)
-            self.assertIn("run", seen_cmds[0])
+            self.assertIn("run", seen_cmds[1])
             merged = toki_remote.merge_spawned_agents([], [])
             self.assertEqual(len(merged), 1)
             self.assertEqual(merged[0]["pid"], 5867)

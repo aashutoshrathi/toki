@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 3.4.6" src="https://img.shields.io/badge/version-3.4.6-2f80ed">
+  <img alt="Version 3.4.7" src="https://img.shields.io/badge/version-3.4.7-2f80ed">
   <img alt="Downloads" src="https://img.shields.io/github/downloads/aashutoshrathi/toki/total">
   <img alt="Stars" src="https://img.shields.io/github/stars/aashutoshrathi/toki">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111">
@@ -39,7 +39,7 @@ Start work from your phone and let Toki keep itself updated:
 - **Antigravity:** two sessions in the same folder no longer share a transcript.
 - **Optional automatic updates:** enable the setting to install and restart without asking, follow Stable or Beta, and confirm success after restart. It is off by default.
 
-See the [full 3.4.7 changelog](CHANGELOG.md#347---2026-11-29) for details.
+See the [full 3.4.7 changelog](CHANGELOG.md#347---2026-12-01) for details.
 
 ## What Toki does
 

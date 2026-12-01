@@ -430,3 +430,21 @@ vm.runInContext("renderUsage({accounts:[]})", render);
 assert.equal(nodes["#usagetoggle"].hidden, true);
 
 console.log("remote pwa + qr + ux tests passed");
+
+(async () => {
+  render.renderUsage({accounts:[{id:"a",name:"Codex",remaining:0.25,resets:1}],stale:false});
+  const timers = [];
+  render.redeeming = false;
+  render.confirm = () => true;
+  render.api = async () => ({ok: true});
+  render.setStatus = () => {};
+  render.setTimeout = (fn, delay) => { timers.push({fn, delay}); return timers.length; };
+  render.refreshUsage = () => render.renderUsage(render.lastUsage);
+  vm.runInContext(app.match(/^async function redeemReset\([\s\S]*?^}/m)[0], render);
+  const button = {disabled: false, setAttribute() {}, removeAttribute() {}};
+  await render.redeemReset("a", button);
+  assert.equal(button.disabled, true);
+  const before = usageWrites;
+  timers.find(t => t.delay === 2500).fn();
+  assert.equal(usageWrites, before + 1, "a completed reset must redraw even unchanged quota to release the busy button");
+})().catch(e => { console.error(e); process.exitCode = 1; });

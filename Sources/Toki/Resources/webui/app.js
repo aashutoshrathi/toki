@@ -319,6 +319,9 @@ function lockApp() {
   setAgentListOpen(false);
   closeModelPicker();
   closeNewSession();
+  closeModelMirror();
+  pendingConfirmAction = null;
+  $("#confirm").hidden = true;
   $("#paircode").focus();
 }
 
@@ -498,7 +501,10 @@ async function redeemReset(accountID, button) {
   try {
     await api("/api/reset", { method: "POST", body: JSON.stringify({ id: accountID }) });
     setStatus("Reset sent to your Mac ✓", "success");
-    setTimeout(refreshUsage, 2500);
+    setTimeout(() => {
+      $("#usage")._usageMarkup = null;
+      refreshUsage();
+    }, 2500);
   } catch (e) {
     button.disabled = false;
     setStatus("Couldn’t redeem: " + e.message, "error");
