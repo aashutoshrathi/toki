@@ -168,6 +168,57 @@ final class AgentDisambiguationTests: XCTestCase {
         // dd-hh:mm:ss
         XCTAssertEqual(ActiveAgentScanner.startDate(fromETime: "1-00:00:00")!.timeIntervalSince(now), -86400, accuracy: 2)
     }
+
+    // `ps -E` glues the environment onto argv, so "=" alone proves nothing: an argument like
+    // --config=value has one too, and mistaking it for a readable environment makes the scan
+    // claim the default ~/.codex home when macOS actually hid the environment.
+    func testCodexHomeIgnoresArgumentsThatLookLikeAssignments() {
+        // A prompt can contain "PATH=/usr/bin"; only the real environment counts.
+        XCTAssertEqual(
+            ActiveAgentScanner.codexHome(environment: ["PATH=/usr/bin", "HOME=/Users/x"]),
+            expandedPath("~/.codex")
+        )
+        // A real CODEX_HOME keeps its spaces, and needs no PATH beside it.
+        XCTAssertEqual(
+            ActiveAgentScanner.codexHome(environment: ["CODEX_HOME=/Users/x/.codex work"]),
+            expandedPath("/Users/x/.codex work")
+        )
+        XCTAssertNil(ActiveAgentScanner.codexHome(environment: ["CODEX_HOME="]))
+    }
+
+    func testProcArgsParsingKeepsArgumentsOutOfTheEnvironment() {
+        func procArgs(environment: [String], terminated: Bool = true) -> [UInt8] {
+            var bytes: [UInt8] = []
+            withUnsafeBytes(of: Int32(2)) { bytes.append(contentsOf: $0) }
+            bytes.append(contentsOf: Array("codex\0".utf8))
+            bytes.append(contentsOf: [0, 0]) // alignment padding ps leaves after the path
+            bytes.append(contentsOf: Array("codex\0".utf8))
+            bytes.append(contentsOf: Array("--prompt=PATH=/usr/bin\0".utf8))
+            for (index, entry) in environment.enumerated() {
+                bytes.append(contentsOf: Array(entry.utf8))
+                if terminated || index < environment.count - 1 { bytes.append(0) }
+            }
+            return bytes
+        }
+
+        let bytes = procArgs(environment: ["PATH=/usr/bin", "CODEX_HOME=/Users/x/.codex work"])
+        let environment = ActiveAgentScanner.environment(fromProcArgs2: bytes)
+        XCTAssertEqual(environment, ["PATH=/usr/bin", "CODEX_HOME=/Users/x/.codex work"])
+        XCTAssertEqual(
+            environment.flatMap(ActiveAgentScanner.codexHome(environment:)),
+            expandedPath("/Users/x/.codex work")
+        )
+        // A buffer that stops before the environment is a failed read, not an empty one.
+        XCTAssertNil(ActiveAgentScanner.environment(fromProcArgs2: Array(bytes.prefix(20))))
+        // The kernel omits the environment for some processes; that must stay unknown.
+        XCTAssertNil(ActiveAgentScanner.environment(fromProcArgs2: procArgs(environment: [])))
+        // An entry with no terminator is a truncated read, not a value.
+        XCTAssertNil(
+            ActiveAgentScanner.environment(
+                fromProcArgs2: procArgs(environment: ["PATH=/usr/bin"], terminated: false)
+            )
+        )
+    }
 }
 
 // Guards the click regression: promoting blocked agents to the top re-ordered the list while

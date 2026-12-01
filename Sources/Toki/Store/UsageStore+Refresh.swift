@@ -1,13 +1,19 @@
 import Foundation
 
 extension UsageStore {
-    func refresh(keepsExistingSnapshots: Bool = true, minimumRefreshInterval: TimeInterval? = nil) {
+    func refresh(
+        keepsExistingSnapshots: Bool = true,
+        minimumRefreshInterval: TimeInterval? = nil,
+        queueIfBusy: Bool = false
+    ) {
         guard isNetworkAvailable else {
             logDebug("Refresh skipped - internet connection unavailable")
             return
         }
-        guard let config, !isRefreshing else {
-            if isRefreshing { logDebug("Refresh skipped - already in progress") }
+        guard let config else { return }
+        if isRefreshing {
+            if queueIfBusy { refreshAfterCurrent = true }
+            logDebug("Refresh skipped - already in progress")
             return
         }
         isRefreshing = true
@@ -20,24 +26,52 @@ extension UsageStore {
         let currentState = usageState
         let previousSnapshots = snapshots
         let startedForConnectivityGeneration = connectivityGeneration
+        let startedForConfigGeneration = configGeneration
+        let startedAt = Date()
 
         Task {
             defer {
                 isRefreshing = false
                 if refreshAfterReconnect || refreshAfterCurrent, isNetworkAvailable {
                     refreshAfterReconnect = false
-                    refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 0)
+                    // While a manual reset is running, its completion launches the queued
+                    // refresh. Starting one now would observe the reset mid-flight, discard
+                    // its own result, and loop.
+                    if !manualResetPending.contains(where: { manualResetCompletedAt[$0] == nil }) {
+                        refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 0)
+                    }
                 }
             }
             let response = await UsageFetcher.fetch(
                 config: config,
                 state: currentState,
                 previousSnapshots: previousSnapshots,
-                minimumRefreshInterval: minimumRefreshInterval
+                minimumRefreshInterval: minimumRefreshInterval,
+                allowsKeychain: allowsKeychainReads
             )
             guard isNetworkAvailable,
-                  connectivityGeneration == startedForConnectivityGeneration else {
-                logDebug("Refresh result discarded - connectivity changed during fetch")
+                  connectivityGeneration == startedForConnectivityGeneration,
+                  configGeneration == startedForConfigGeneration else {
+                logDebug("Refresh result discarded - config or connectivity changed during fetch")
+                return
+            }
+            // A reset that started while this fetch was in flight makes its snapshots stale.
+            // A reset still running is also not safe to observe yet. Discard the whole result
+            // rather than writing pre-reset data back over the optimistic state, and queue a
+            // replacement so unrelated accounts are not left stale until the next timer tick.
+            let resetInFlight = manualResetPending.contains { manualResetCompletedAt[$0] == nil }
+            let resetStartedAfterFetch = manualResetPending.contains {
+                (manualResetAt[$0] ?? .distantPast) > startedAt
+            }
+            // A fetch that began before the reset finished cannot describe the post-reset
+            // account, even if it returns after completion.
+            let resetCompletedAfterFetch = manualResetPending.contains {
+                if let completed = manualResetCompletedAt[$0] { return startedAt < completed }
+                return false
+            }
+            if resetInFlight || resetStartedAfterFetch || resetCompletedAfterFetch {
+                logDebug("Refresh result discarded - a manual reset is in flight")
+                refreshAfterCurrent = true
                 return
             }
             for key in response.apiCallKeys {
@@ -59,7 +93,19 @@ extension UsageStore {
             snapshots = sorted
             lastUpdated = Date()
             updateDerivedState(for: sorted)
-            autoRedeemResets(in: sorted, at: Date())
+            autoRedeemResets(in: sorted, at: startedAt)
+            // This refresh started after the reset completed. Release the guard only when the
+            // account came back with a fresh, non-error reading; a cached 429 substitute or a
+            // failed row must keep auto-redeem blocked.
+            for id in manualResetPending where (manualResetCompletedAt[id] ?? .distantFuture) < startedAt {
+                if let snapshot = sorted.first(where: { $0.id == id }),
+                   !snapshot.isError,
+                   !snapshot.isCached {
+                    manualResetPending.remove(id)
+                    manualResetAt.removeValue(forKey: id)
+                    manualResetCompletedAt.removeValue(forKey: id)
+                }
+            }
             refreshServiceStatus(for: sorted)
         }
     }

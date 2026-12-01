@@ -48,23 +48,33 @@ enum SecretResolver {
         }
 
         try process.run()
-        // Read pipes concurrently to avoid deadlock if child writes more than pipe buffer (64KB).
+        // Accumulate as bytes arrive rather than waiting for EOF. A background grandchild can
+        // inherit the pipe and keep it open after the command exits; readDataToEndOfFile would
+        // then discard output the command already produced.
         let outputData = OSAllocatedUnfairLock(initialState: Data())
         let errorData = OSAllocatedUnfairLock(initialState: Data())
         let pipeGroup = DispatchGroup()
         let outputReader = outputPipe.fileHandleForReading
         let errorReader = errorPipe.fileHandleForReading
         pipeGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let data = outputReader.readDataToEndOfFile()
-            outputData.withLock { $0 = data }
-            pipeGroup.leave()
+        outputReader.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                pipeGroup.leave()
+            } else {
+                outputData.withLock { $0.append(data) }
+            }
         }
         pipeGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let data = errorReader.readDataToEndOfFile()
-            errorData.withLock { $0 = data }
-            pipeGroup.leave()
+        errorReader.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                pipeGroup.leave()
+            } else {
+                errorData.withLock { $0.append(data) }
+            }
         }
 
         // Bounded so a hung process can't block Toki indefinitely.
@@ -79,9 +89,13 @@ enum SecretResolver {
                 _ = exitSemaphore.wait(timeout: .now() + 1)
             }
             _ = pipeGroup.wait(timeout: .now() + 2)
+            outputReader.readabilityHandler = nil
+            errorReader.readabilityHandler = nil
             throw LocalizedErrorMessage("API key command timed out")
         }
         _ = pipeGroup.wait(timeout: .now() + 2)
+        outputReader.readabilityHandler = nil
+        errorReader.readabilityHandler = nil
 
         let rawOutput = outputData.withLock { $0 }
         let rawError = errorData.withLock { $0 }

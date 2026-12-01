@@ -27,6 +27,22 @@ final class AgentSessionResolverTests: XCTestCase {
         XCTAssertNil(AgentSessionResolver.claudeTitle(fromSessionContents: #"{"type":"user","message":"hi"}"#))
     }
 
+    func testCommandWorkingDirectoryOnlyTrustsAnExistingDecodedPath() throws {
+        // Claude's folder encoding turns every non-alphanumeric into a dash, so the test
+        // path must be alphanumeric only: the machine temp dir has an underscore in it,
+        // and a dash or underscore anywhere makes the decode unrecoverable.
+        let directory = URL(fileURLWithPath: "/tmp")
+            .appendingPathComponent("tokitest\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let encoded = AgentSessionResolver.projectFolderName(directory.path)
+        let command = "claude --resume /Users/x/.claude/projects/\(encoded)/session.jsonl"
+        XCTAssertEqual(AgentSessionResolver.workingDirectory(fromCommand: command), directory.path)
+
+        let missing = "claude --resume /Users/x/.claude/projects/-does-not-exist-\(UUID().uuidString)/session.jsonl"
+        XCTAssertNil(AgentSessionResolver.workingDirectory(fromCommand: missing))
+    }
+
     func testProjectFolderNameMatchesClaudeCode() {
         XCTAssertEqual(AgentSessionResolver.projectFolderName("/Users/x/.t3/worktrees/go/main"), "-Users-x--t3-worktrees-go-main")
         XCTAssertEqual(AgentSessionResolver.projectFolderName("/tmp/🚀"), "-tmp---")

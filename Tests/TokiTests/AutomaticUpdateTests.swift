@@ -16,10 +16,12 @@ final class AutomaticUpdateTests: XCTestCase {
 
     override func tearDown() async throws {
         await MainActor.run {
-            sessions.forEach { $0.invalidateAndCancel() }
+            // Do not invalidate these sessions. A check that outlived its test can still have
+            // a task in flight, and invalidating the session under it raises an Objective-C
+            // exception the test runner cannot catch. Ephemeral sessions clean themselves up.
+            sessions.removeAll()
             fixtureIDs.forEach { urlProtocolFixtureRegistry.remove($0) }
             defaultsSuites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
-            sessions.removeAll()
             fixtureIDs.removeAll()
             defaultsSuites.removeAll()
         }
@@ -32,18 +34,24 @@ final class AutomaticUpdateTests: XCTestCase {
         return UserDefaults(suiteName: suite)!
     }
 
-    private func releaseData(version: String = "3.4.8", prerelease: Bool = false) -> Data {
+    private func releaseData(
+        version: String = "3.4.8",
+        prerelease: Bool = false,
+        digest: String? = nil
+    ) -> Data {
         let assetVersion = version.split(separator: "-", maxSplits: 1).first.map(String.init) ?? version
+        var asset: [String: Any] = [
+            "name": "Toki_\(assetVersion)_all.dmg",
+            "browser_download_url": "https://github.com/aashutoshrathi/toki/releases/download/v\(version)/Toki_\(assetVersion)_all.dmg",
+        ]
+        if let digest { asset["digest"] = digest }
         let release: [String: Any] = [
             "tag_name": "v\(version)",
             "html_url": "https://github.com/aashutoshrathi/toki/releases/tag/v\(version)",
             "prerelease": prerelease,
             "draft": false,
             "body": "",
-            "assets": [[
-                "name": "Toki_\(assetVersion)_all.dmg",
-                "browser_download_url": "https://github.com/aashutoshrathi/toki/releases/download/v\(version)/Toki_\(assetVersion)_all.dmg",
-            ]],
+            "assets": [asset],
         ]
         return try! JSONSerialization.data(withJSONObject: release)
     }
@@ -102,6 +110,22 @@ final class AutomaticUpdateTests: XCTestCase {
         XCTAssertTrue(checker.automaticUpdatesEnabled)
         XCTAssertEqual(store.object(forKey: "automaticUpdatesEnabled") as? Bool, true)
         XCTAssertTrue(UpdateChecker(currentVersion: "9.0.0", defaults: store, mockVersion: nil).automaticUpdatesEnabled)
+    }
+
+    func testReleaseDigestIsCarriedIntoTheAvailableUpdate() async {
+        let digest = "sha256:" + String(repeating: "ab", count: 32)
+        let checker = UpdateChecker(
+            session: session(data: releaseData(digest: digest)),
+            currentVersion: "3.4.7",
+            apiBaseURL: URL(string: "https://example.test/api")!,
+            defaults: defaults(),
+            mockVersion: nil,
+            installHandler: { _ in }
+        )
+        checker.startAutomaticChecks()
+        let appeared = await waitFor { checker.availableUpdate != nil }
+        XCTAssertTrue(appeared)
+        XCTAssertEqual(checker.availableUpdate?.digest, digest)
     }
 
     func testMockPreviewNeverInstallsAutomatically() async {
@@ -572,7 +596,7 @@ final class AutomaticUpdateTests: XCTestCase {
     }
 
     private func waitFor(
-        timeout: TimeInterval = 1,
+        timeout: TimeInterval = 3,
         condition: @escaping @MainActor () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)

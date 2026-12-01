@@ -70,8 +70,17 @@ final class UsageStore: ObservableObject {
     var providerScanTask: Task<Void, Never>?
     let connectivityMonitor = ConnectivityMonitor()
     var connectivityGeneration = 0
+    var configGeneration = 0
     var refreshAfterReconnect = false
     var refreshAfterCurrent = false
+    /// When a manual reset was requested, keyed by account. A refresh that started before the
+    /// reset must not auto-redeem against the pre-reset snapshot it is about to write back.
+    var manualResetAt: [String: Date] = [:]
+    var manualResetCompletedAt: [String: Date] = [:]
+    var manualResetPending: Set<String> = []
+    /// Last non-error quota reading per row, so a loading/error refresh does not look like
+    /// the account recovered and re-fire the low-quota alert.
+    var lastValidRatios: [String: Double] = [:]
     var expiringResetTimer: Timer?
     var autoRedeemRetryTimes: [String: Date] = [:]
     var serviceStatusCheckedAt: Date?

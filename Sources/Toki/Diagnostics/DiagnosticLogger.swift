@@ -39,7 +39,11 @@ final class DiagnosticLogger: @unchecked Sendable {
                 observer(summary)
             }
             do {
-                try fileManager.createDirectory(at: logDirectoryURL, withIntermediateDirectories: true)
+                try fileManager.createDirectory(
+                    at: logDirectoryURL,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
                 try rotateIfNeeded()
                 let timestamp = ISO8601DateFormatter().string(from: Date())
                 var line = "\(timestamp) \(level.rawValue) [\(safeToken(component))] \(safeToken(code))"
@@ -49,8 +53,16 @@ final class DiagnosticLogger: @unchecked Sendable {
                 line += "\n"
                 let data = Data(line.utf8)
                 if !fileManager.fileExists(atPath: currentLogURL.path) {
-                    try data.write(to: currentLogURL, options: .atomic)
+                    // Create owner-only from the first byte; createFile would write the line
+                    // while the file still carried the default umask.
+                    let handle = try SecureStore.createOwnerOnlyFile(at: currentLogURL)
+                    try handle.write(contentsOf: data)
+                    try handle.close()
                 } else {
+                    try? fileManager.setAttributes(
+                        [.posixPermissions: 0o600],
+                        ofItemAtPath: currentLogURL.path
+                    )
                     let handle = try FileHandle(forWritingTo: currentLogURL)
                     try handle.seekToEnd()
                     try handle.write(contentsOf: data)
@@ -84,6 +96,9 @@ final class DiagnosticLogger: @unchecked Sendable {
         let firstArchive = logDirectoryURL.appendingPathComponent("toki.log.1")
         try? fileManager.removeItem(at: firstArchive)
         try fileManager.moveItem(at: currentLogURL, to: firstArchive)
+        for url in archiveURLs {
+            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
     }
 
     private func pruneExpiredArchives() {
@@ -112,12 +127,19 @@ final class DiagnosticLogger: @unchecked Sendable {
         }.reduce(into: "", { $0.append($1) })
     }
 
-    private func redacted(_ value: String) -> String {
+    // Internal rather than private so the redaction rules can be tested directly.
+    func redacted(_ value: String) -> String {
         var result = value
         let home = fileManager.homeDirectoryForCurrentUser.path
         result = result.replacingOccurrences(of: home, with: "~")
         result = replacingMatches(in: result, pattern: #"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#, with: "<redacted-email>")
         result = replacingMatches(in: result, pattern: #"(?i)(bearer|token|secret|api[_-]?key|password)\s*[:=]?\s*[^\s,;]+"#, with: "$1=<redacted>")
+        // Provider-prefixed keys and JWTs first: the generic patterns below either miss the
+        // hyphenated prefixes or only redact part of a JWT.
+        result = replacingMatches(in: result, pattern: #"\b(sk-ant-[A-Za-z0-9_-]{10,}|sk-proj-[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{10,})\b"#, with: "<redacted-credential>")
+        // Any JWT shape, including one with an empty or tiny payload ("e30" for {}): the
+        // claims length says nothing about whether the token is real.
+        result = replacingMatches(in: result, pattern: #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])"#, with: "<redacted-jwt>")
         result = replacingMatches(in: result, pattern: #"(?i)\b(sk-[A-Za-z0-9]{20,}|[A-Za-z0-9+/]{40,}={0,2})\b"#, with: "<redacted-credential>")
         result = replacingMatches(in: result, pattern: #"https?://[^\s?#]+[?][^\s]+"#, with: "<redacted-url-query>")
         result = replacingMatches(in: result, pattern: #"\b[0-9a-fA-F]{24,}\b"#, with: "<redacted-id>")

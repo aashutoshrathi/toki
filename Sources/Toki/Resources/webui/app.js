@@ -3,6 +3,9 @@ const PARAMS = new URLSearchParams(location.hash.slice(1) || location.search);
 
 // Installed PWAs relaunch at start_url without the fragment, so restore the last connection.
 const CONN_KEY = "toki-conn";
+// The user's explicit consent to the legacy query transport. Bound to one connection and one
+// session, so it can never be inherited by another Mac or a freshly paired session.
+const LEGACY_AUTH_KEY = "toki.legacyAuth";
 
 function savedConn() {
   try {
@@ -136,6 +139,10 @@ function clearSession() {
   try {
     sessionStorage.removeItem(SESSION_KEY);
   } catch (e) {}
+  // Consent belongs to the session it was granted for; a new one has to ask again.
+  try {
+    localStorage.removeItem(LEGACY_AUTH_KEY);
+  } catch (e) {}
 }
 
 let TOKEN = loadSession();
@@ -166,12 +173,16 @@ function dispLinked(t) {
   return privacyMode ? maskText(t) : linkify(t);
 }
 
-// Headers keep session tokens out of history and proxy logs. Hosted UI and Mac versions can drift,
-// so servers before 2.6.0 still get their query-token fallback after a safe GET probe.
+// Headers keep session tokens out of history and proxy logs. A Mac running Toki older than 2.6.0
+// cannot read the header, so the page offers an explicit legacy sign-in instead of guessing: a
+// refused header is also what a connection reset looks like.
 let tokenTransport = null;
 let transportProbe = null;
 let transportProbeGeneration = null;
 let authGeneration = 0;
+// Set when the header was refused while the server answered: consistent with a server that
+// predates Bearer, but also with a connection reset. Only the user may settle it.
+let legacyAuthRequired = false;
 let connectionState = "reconnecting";
 const HEARTBEAT_TIMEOUT_MS = 3000;
 const GET_TIMEOUT_MS = 8000;
@@ -214,6 +225,12 @@ function requestDeadline(task, scope, message = "Request timed out") {
 }
 
 function tokenedRequest(p, o, inQuery, scope) {
+  // The opt-in can be revoked, or cleared by a lock, while this tab is open. Re-check it here so
+  // a cached query transport can never outlive the user's consent.
+  if (inQuery && !legacyAuthEnabled()) {
+    tokenTransport = null;
+    inQuery = false;
+  }
   const url = API_BASE + p +
     (inQuery ? (p.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN) : "");
   const opts = Object.assign({}, o || {});
@@ -227,24 +244,97 @@ function tokenedRequest(p, o, inQuery, scope) {
   return requestDeadline(() => fetch(url, opts), scope);
 }
 
+// Credential-free: does the browser let this page send an Authorization header at all? A dummy
+// token answers it without exposing the session token. Any response means the preflight allowed
+// the header, so the server understands Bearer even if it rejected the token.
+async function headerRequestReachesServer(scope) {
+  try {
+    await requestDeadline(
+      () => fetch(API_BASE + "/api/agents", {
+        headers: { Authorization: "Bearer toki-probe" },
+        signal: scope.signal,
+      }),
+      scope
+    );
+    return true;
+  } catch (blocked) {
+    return false;
+  }
+}
+
+// The connection this page is talking to. Consent for one Mac must never apply to another.
+function connectionIdentity() {
+  if (API_BASE) return API_BASE;
+  try {
+    return typeof location !== "undefined" ? location.origin : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+// Lives only in this document's memory. A duplicated tab, a restored session or a reload gets a
+// fresh one, so consent can never be copied into a tab the user did not grant it in.
+const LEGACY_AUTH_NONCE = Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+// The user's explicit choice, remembered for this document, this connection and this session
+// only. Nothing else may put the session token in a URL: a refused header is not proof, because
+// a connection reset looks the same.
+function legacyAuthEnabled() {
+  try {
+    if (typeof localStorage === "undefined") return false;
+    const raw = localStorage.getItem(LEGACY_AUTH_KEY);
+    if (!raw) return false;
+    const record = JSON.parse(raw);
+    return !!record
+      && record.nonce === LEGACY_AUTH_NONCE
+      && record.host === connectionIdentity()
+      && record.session === TOKEN;
+  } catch (e) {
+    return false;
+  }
+}
+
+function grantLegacyAuth() {
+  try {
+    localStorage.setItem(
+      LEGACY_AUTH_KEY,
+      JSON.stringify({ nonce: LEGACY_AUTH_NONCE, host: connectionIdentity(), session: TOKEN })
+    );
+  } catch (e) {}
+}
+
 // Probe with GET: old servers either return 403 same-origin or fail the header preflight cross-origin.
 async function resolveTokenTransport(generation, scope) {
   if (tokenTransport) return tokenTransport;
+  if (legacyAuthEnabled()) {
+    if (generation == authGeneration) tokenTransport = "query";
+    return tokenTransport;
+  }
   try {
-    const probe = await tokenedRequest("/api/agents", undefined, false, scope);
-    if (probe.status != 403) {
-      if (generation == authGeneration) tokenTransport = "header";
-      return tokenTransport;
-    }
-  } catch (blocked) {}
+    // Any answer at all proves the browser was allowed to send Authorization, which means the
+    // server understands Bearer. A 403 then means the token is bad or expired -- not that the
+    // header is unsupported -- so the token must never be retried in the URL.
+    await tokenedRequest("/api/agents", undefined, false, scope);
+    if (generation == authGeneration) tokenTransport = "header";
+    return tokenTransport;
+  } catch (rejected) {
+    // The request never left: the preflight was refused, or the network failed.
+  }
+  // Credential-free: is the server reachable at all? Without that, a dropped request says
+  // nothing about which transport it supports.
   try {
-    const probe = await tokenedRequest("/api/agents", undefined, true, scope);
-    if (probe.ok) {
-      if (generation == authGeneration) tokenTransport = "query";
-      return tokenTransport;
-    }
-  } catch (unreachable) {}
-  // Do not latch query mode on ambiguous failure; that would keep exposing tokens in URLs.
+    await requestDeadline(
+      () => fetch(API_BASE + "/api/agents", { signal: scope.signal }),
+      scope
+    );
+  } catch (unreachable) {
+    return "header";
+  }
+  // Reachable, but the header request did not leave. The dummy token settles whether that was
+  // the browser refusing Authorization or a one-off failure -- but a reset looks the same, so
+  // this is a hint, not proof. Ask the user rather than guessing with their token.
+  if (await headerRequestReachesServer(scope)) return "header";
+  legacyAuthRequired = true;
   return "header";
 }
 
@@ -278,7 +368,15 @@ async function api(p, o) {
     const transport = await requestDeadline(() => tokenTransportOnce(generation, scope), scope);
     if (generation != authGeneration) throw new Error("Stale session");
     const requestToken = TOKEN;
-    const r = await tokenedRequest(p, o, transport === "query", scope);
+    let r;
+    try {
+      r = await tokenedRequest(p, o, transport === "query", scope);
+    } catch (error) {
+      // The header never left. If the transport probe could not rule out an older server,
+      // offer the explicit legacy sign-in instead of retrying with the token in a URL.
+      if (legacyAuthRequired && generation == authGeneration) showLegacyAuthPrompt();
+      throw error;
+    }
     if (!r.ok) {
       let detail = "Request failed (" + r.status + ")";
       try {
@@ -287,7 +385,12 @@ async function api(p, o) {
         if (error.message == "Request timed out") detail = error.message;
       }
       // A generic 403 may be a transient network-policy mismatch; only bad-token ends the session.
-      if (r.status == 403 && detail.includes("bad token") && generation == authGeneration && TOKEN == requestToken) lockApp();
+      if (r.status == 403 && detail.includes("bad token") && generation == authGeneration && TOKEN == requestToken) {
+        // The server answered the Bearer request, so it does understand the header: the session
+        // is simply expired. Drop any stale legacy prompt and go back to pairing.
+        legacyAuthRequired = false;
+        lockApp();
+      }
       const error = new Error(detail);
       error.status = r.status;
       throw error;
@@ -306,6 +409,10 @@ function lockApp() {
   tokenTransport = null;
   transportProbe = null;
   transportProbeGeneration = null;
+  legacyAuthRequired = false;
+  // A new pairing must not inherit the old session's consent to put tokens in URLs.
+  try { localStorage.removeItem(LEGACY_AUTH_KEY); } catch (e) {}
+  $("#legacyauth").hidden = true;
   connectionState = "authRequired";
   TOKEN = "";
   clearSession();
@@ -323,6 +430,33 @@ function lockApp() {
   pendingConfirmAction = null;
   $("#confirm").hidden = true;
   $("#paircode").focus();
+}
+
+// The header was refused while the server answered. That is consistent with a Toki older than
+// 2.6.0, but a connection reset looks the same, so the user decides instead of the page guessing
+// with their session token. The token is kept: only the transport changes.
+function showLegacyAuthPrompt() {
+  if (connectionState == "authRequired") return;
+  legacyAuthRequired = true;
+  document.body.classList.add("locked");
+  $("#paircontrols").hidden = true;
+  $("#connectmethods").hidden = true;
+  $("#pairtitle").textContent = "Older Toki on this Mac?";
+  $("#pairinstructions").textContent =
+    "Toki could not confirm that this Mac accepts the secure sign-in. If it runs Toki 2.5 or older, use the legacy sign-in. That puts your session token in request URLs, so only do it for a Mac you trust.";
+  $("#legacyauth").hidden = false;
+  setPairStatus("");
+}
+
+// Bearer authentication worked after all, so the prompt was a false alarm: put the app back.
+function dismissLegacyAuthPrompt() {
+  legacyAuthRequired = false;
+  $("#legacyauth").hidden = true;
+  if (document.body.classList.contains("locked")) {
+    document.body.classList.remove("locked");
+    $("#paircontrols").hidden = false;
+    $("#connectmethods").hidden = true;
+  }
 }
 
 function invalidLink(message) {
@@ -347,6 +481,9 @@ let connectionEpoch = 0;
 function setConnected(ok) {
   if (ok) {
     connectionState = "connected";
+    // The header worked, so a legacy prompt raised earlier was a false alarm. Dismiss it even
+    // though the transport probe may already have cleared the flag.
+    if (!$("#legacyauth").hidden) dismissLegacyAuthPrompt();
     $("#conn").hidden = true;
   } else if (!document.body.classList.contains("locked")) {
     connectionState = "reconnecting";
@@ -702,6 +839,7 @@ function heartbeat() {
 
 function startApp() {
   document.body.classList.remove("locked");
+  $("#legacyauth").hidden = true;
   updateAlertsButton();
   if (started) {
     heartbeat();
@@ -714,6 +852,17 @@ function startApp() {
   setInterval(pollLog, 2500);
   setInterval(pollUsage, 20000);
 }
+
+// The user's explicit opt-in for a Mac running Toki older than 2.6.0. Remembered for this
+// browser so the prompt appears once, and only after the header was actually refused.
+$("#legacyauth").addEventListener("click", () => {
+  grantLegacyAuth();
+  legacyAuthRequired = false;
+  $("#legacyauth").hidden = true;
+  document.body.classList.remove("locked");
+  connectionState = "reconnecting";
+  heartbeat();
+});
 
 $("#usagetoggle").addEventListener("click", () => {
   usageOpen = !usageOpen;

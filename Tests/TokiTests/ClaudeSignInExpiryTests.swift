@@ -326,6 +326,46 @@ final class ClaudeSignInExpiryTests: XCTestCase {
         }
     }
 
+    // MARK: - claude-swap identity
+
+    func testSwapTokenIsVerifiedBeforeUsage() async throws {
+        var swap = record(credentials: credentialBlob(expiresAt: 3600))
+        swap.isSwapRecord = true
+        swap.organizationUUID = "org-1"
+        var profiles = 0
+        var requests = 0
+        _ = try await ClaudeCodeUsageClient.usageJSON(for: swap, reread: { $0 }, profile: { token in
+            profiles += 1
+            XCTAssertEqual(token, "live-token")
+            return self.profile()
+        }, request: { _ in
+            requests += 1
+            return [:]
+        })
+        XCTAssertEqual(profiles, 1)
+        XCTAssertEqual(requests, 1)
+    }
+
+    func testSwapTokenIdentityMismatchIsRejected() async throws {
+        var swap = record(credentials: credentialBlob(expiresAt: 3600))
+        swap.isSwapRecord = true
+        swap.organizationUUID = "org-1"
+        do {
+            _ = try await ClaudeCodeUsageClient.usageJSON(for: swap, reread: { $0 }, profile: { _ in
+                self.profile(email: "other@b.com")
+            }, request: { _ in
+                XCTFail("A mismatched swap token must not be used")
+                return [:]
+            })
+            XCTFail("expected identity verification failure")
+        } catch {
+            XCTAssertTrue(
+                error.localizedDescription.contains("different or unknown account identity"),
+                error.localizedDescription
+            )
+        }
+    }
+
     // MARK: - Throttle: an expired sibling must not un-throttle a working account
 
     private func snapshot(expired: Bool) -> AccountSnapshot {
