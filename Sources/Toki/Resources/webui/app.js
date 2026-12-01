@@ -219,6 +219,12 @@ function requestDeadline(task, scope, message = "Request timed out") {
 }
 
 function tokenedRequest(p, o, inQuery, scope) {
+  // The opt-in can be revoked, or cleared by a lock, while this tab is open. Re-check it here so
+  // a cached query transport can never outlive the user's consent.
+  if (inQuery && !legacyAuthEnabled()) {
+    tokenTransport = null;
+    inQuery = false;
+  }
   const url = API_BASE + p +
     (inQuery ? (p.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN) : "");
   const opts = Object.assign({}, o || {});
@@ -365,6 +371,8 @@ function lockApp() {
   transportProbe = null;
   transportProbeGeneration = null;
   legacyAuthRequired = false;
+  // A new pairing must not inherit the old session's consent to put tokens in URLs.
+  try { localStorage.removeItem(LEGACY_AUTH_KEY); } catch (e) {}
   $("#legacyauth").hidden = true;
   connectionState = "authRequired";
   TOKEN = "";
@@ -390,14 +398,26 @@ function lockApp() {
 // with their session token. The token is kept: only the transport changes.
 function showLegacyAuthPrompt() {
   if (connectionState == "authRequired") return;
+  legacyAuthRequired = true;
   document.body.classList.add("locked");
   $("#paircontrols").hidden = true;
   $("#connectmethods").hidden = true;
-  $("#pairtitle").textContent = "Older Toki on this Mac";
+  $("#pairtitle").textContent = "Older Toki on this Mac?";
   $("#pairinstructions").textContent =
-    "This Mac runs a Toki version that needs the legacy sign-in. Your session stays on this device.";
+    "Toki could not confirm that this Mac accepts the secure sign-in. If it runs Toki 2.5 or older, use the legacy sign-in. That puts your session token in request URLs, so only do it for a Mac you trust.";
   $("#legacyauth").hidden = false;
   setPairStatus("");
+}
+
+// Bearer authentication worked after all, so the prompt was a false alarm: put the app back.
+function dismissLegacyAuthPrompt() {
+  legacyAuthRequired = false;
+  $("#legacyauth").hidden = true;
+  if (document.body.classList.contains("locked")) {
+    document.body.classList.remove("locked");
+    $("#paircontrols").hidden = false;
+    $("#connectmethods").hidden = true;
+  }
 }
 
 function invalidLink(message) {
@@ -423,7 +443,7 @@ function setConnected(ok) {
   if (ok) {
     connectionState = "connected";
     // The header worked, so the earlier refusal was not an older server after all.
-    legacyAuthRequired = false;
+    if (legacyAuthRequired) dismissLegacyAuthPrompt();
     $("#conn").hidden = true;
   } else if (!document.body.classList.contains("locked")) {
     connectionState = "reconnecting";

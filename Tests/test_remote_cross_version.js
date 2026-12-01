@@ -356,6 +356,7 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
     globalThis.localStorage = {
       getItem: key => (key === "toki.legacyAuth" ? "1" : null),
       setItem() {},
+      removeItem() {},
     };
     try {
       const agents = await mod.api("/api/agents");
@@ -364,6 +365,19 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       assert.ok(
         requested.some(url => url.includes("token=")),
         "the opt-in should use the query token"
+      );
+
+      // Revoking the opt-in must stop the query transport at once, even though it is cached.
+      const leakedBefore = requested.filter(url => url.includes("token=")).length;
+      globalThis.localStorage.getItem = () => null;
+      try {
+        await mod.api("/api/agents");
+      } catch {}
+      assert.equal(mod.legacy, false, "revoking the opt-in must drop the query transport");
+      assert.equal(
+        requested.filter(url => url.includes("token=")).length,
+        leakedBefore,
+        "a revoked opt-in must not keep sending the token in URLs"
       );
     } finally {
       delete globalThis.localStorage;
