@@ -41,7 +41,8 @@ extension UsageStore {
                 config: config,
                 state: currentState,
                 previousSnapshots: previousSnapshots,
-                minimumRefreshInterval: minimumRefreshInterval
+                minimumRefreshInterval: minimumRefreshInterval,
+                allowsKeychain: allowsKeychainReads
             )
             guard isNetworkAvailable,
                   connectivityGeneration == startedForConnectivityGeneration,
@@ -50,10 +51,16 @@ extension UsageStore {
                 return
             }
             // A reset that started while this fetch was in flight makes its snapshots stale.
-            // Discard the whole result rather than writing pre-reset data back over the
-            // optimistic state; the queued refresh will read the post-reset account.
-            if manualResetPending.contains(where: { (manualResetAt[$0] ?? .distantPast) > startedAt }) {
-                logDebug("Refresh result discarded - a manual reset started during fetch")
+            // A reset still running is also not safe to observe yet. Discard the whole result
+            // rather than writing pre-reset data back over the optimistic state, and queue a
+            // replacement so unrelated accounts are not left stale until the next timer tick.
+            let resetInFlight = manualResetPending.contains { manualResetCompletedAt[$0] == nil }
+            let resetStartedAfterFetch = manualResetPending.contains {
+                (manualResetAt[$0] ?? .distantPast) > startedAt
+            }
+            if resetInFlight || resetStartedAfterFetch {
+                logDebug("Refresh result discarded - a manual reset is in flight")
+                refreshAfterCurrent = true
                 return
             }
             for key in response.apiCallKeys {
@@ -76,13 +83,16 @@ extension UsageStore {
             lastUpdated = Date()
             updateDerivedState(for: sorted)
             autoRedeemResets(in: sorted, at: startedAt)
-            // This refresh started after the manual reset. Release the guard only when the
-            // account actually came back with a fresh, non-error reading; a cached or failed
-            // row must keep auto-redeem blocked.
-            for id in manualResetPending where (manualResetAt[id] ?? .distantFuture) < startedAt {
-                if let snapshot = sorted.first(where: { $0.id == id }), !snapshot.isError {
+            // This refresh started after the reset completed. Release the guard only when the
+            // account came back with a fresh, non-error reading; a cached 429 substitute or a
+            // failed row must keep auto-redeem blocked.
+            for id in manualResetPending where (manualResetCompletedAt[id] ?? .distantFuture) < startedAt {
+                if let snapshot = sorted.first(where: { $0.id == id }),
+                   !snapshot.isError,
+                   !snapshot.isCached {
                     manualResetPending.remove(id)
                     manualResetAt.removeValue(forKey: id)
+                    manualResetCompletedAt.removeValue(forKey: id)
                 }
             }
             refreshServiceStatus(for: sorted)

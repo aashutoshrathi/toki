@@ -3,11 +3,15 @@ import Foundation
 enum ClaudeCodeAccountDiscovery {
     private static let backupDir = "~/.claude-swap-backup"
 
-    static func discover(config: AccountConfig, labels: [AccountLabelConfig]) -> [ClaudeCodeAccountRecord] {
+    static func discover(
+        config: AccountConfig,
+        labels: [AccountLabelConfig],
+        allowsKeychain: Bool = true
+    ) -> [ClaudeCodeAccountRecord] {
         discover(
             customCredentialFilePath: ClaudeCodeCredentialReader.customCredentialFilePath,
-            swapRecords: { readSequence().map { records(from: $0, labels: labels) } },
-            fallbackRecord: { fallbackRecord(config: config, labels: labels) }
+            swapRecords: { readSequence().map { records(from: $0, labels: labels, allowsKeychain: allowsKeychain) } },
+            fallbackRecord: { fallbackRecord(config: config, labels: labels, allowsKeychain: allowsKeychain) }
         )
     }
 
@@ -23,9 +27,16 @@ enum ClaudeCodeAccountDiscovery {
         return [fallbackRecord()]
     }
 
-    static func fallbackRecord(config: AccountConfig, labels: [AccountLabelConfig]) -> ClaudeCodeAccountRecord {
+    static func fallbackRecord(
+        config: AccountConfig,
+        labels: [AccountLabelConfig],
+        allowsKeychain: Bool = true
+    ) -> ClaudeCodeAccountRecord {
         do {
-            let bundle = try ClaudeCodeCredentialReader.readCredentials(account: config)
+            let bundle = try ClaudeCodeCredentialReader.readCredentials(
+                account: config,
+                allowsKeychain: allowsKeychain
+            )
             let email = ClaudeCodeCredentialReader.emailIdentifier(from: bundle.credentials)
             let orgName = ClaudeCodeCredentialReader.organizationName(from: bundle.credentials)
             let orgUUID = ClaudeCodeCredentialReader.organizationUUID(from: bundle.credentials)
@@ -60,12 +71,21 @@ enum ClaudeCodeAccountDiscovery {
         }
     }
 
-    private static func records(from sequence: ClaudeSwapSequence, labels: [AccountLabelConfig]) -> [ClaudeCodeAccountRecord] {
+    private static func records(
+        from sequence: ClaudeSwapSequence,
+        labels: [AccountLabelConfig],
+        allowsKeychain: Bool
+    ) -> [ClaudeCodeAccountRecord] {
         let orderedNumbers = sequence.sequence ?? sequence.accounts.keys.compactMap(Int.init).sorted()
         return orderedNumbers.compactMap { number in
             guard let metadata = sequence.accounts["\(number)"] else { return nil }
             let active = sequence.activeAccountNumber == number
-            let credentialResult = credentials(for: number, metadata: metadata, active: active)
+            let credentialResult = credentials(
+                for: number,
+                metadata: metadata,
+                active: active,
+                allowsKeychain: allowsKeychain
+            )
             return ClaudeCodeAccountRecord(
                 id: "claude-\(number)-\(metadata.email)",
                 name: metadata.email,
@@ -88,26 +108,36 @@ enum ClaudeCodeAccountDiscovery {
         }
     }
 
-    private static func resolveLabel(email: String?, organizationName: String?, organizationUUID: String?, labels: [AccountLabelConfig]) -> AccountPresentation? {
-        guard let email else { return nil }
-        let normalizedEmail = email.lowercased()
-        let matches = labels.filter { $0.email.lowercased() == normalizedEmail }
-        let match = matches.first(where: { label in
-            label.organizationUuid != nil && label.organizationUuid == organizationUUID
-        }) ?? matches.first(where: { label in
-            label.organizationName != nil && label.organizationName == organizationName
-        }) ?? matches.first(where: { label in
-            label.organizationUuid == nil && label.organizationName == nil
-        })
-
-        guard let match else { return nil }
+    static func resolveLabel(
+        email: String?,
+        organizationName: String?,
+        organizationUUID: String?,
+        labels: [AccountLabelConfig]
+    ) -> AccountPresentation? {
+        guard let email,
+              let index = claudeLabelMatchIndex(
+                  email: email,
+                  organizationName: organizationName,
+                  organizationUUID: organizationUUID,
+                  labels: labels
+              ) else {
+            return nil
+        }
+        let match = labels[index]
         return AccountPresentation(nickname: match.nickname, emoji: match.emoji, color: match.color)
     }
 
-    private static func credentials(for number: Int, metadata: ClaudeSwapAccount, active: Bool) -> (credentials: String?, source: String, error: String?) {
+    private static func credentials(
+        for number: Int,
+        metadata: ClaudeSwapAccount,
+        active: Bool,
+        allowsKeychain: Bool
+    ) -> (credentials: String?, source: String, error: String?) {
         if active {
             do {
-                let activeBundle = try ClaudeCodeCredentialReader.readSignedInCredentials()
+                let activeBundle = try ClaudeCodeCredentialReader.readSignedInCredentials(
+                    allowsKeychain: allowsKeychain
+                )
                 return (activeBundle.credentials, "\(activeBundle.source) active", nil)
             } catch {
                 DiagnosticLogger.shared.record(.error, component: "claude_discovery", code: "active_credentials_failed", detail: diagnosticErrorDetail(error))
@@ -115,6 +145,9 @@ enum ClaudeCodeAccountDiscovery {
             }
         }
 
+        guard allowsKeychain else {
+            return (nil, "claude-swap \(number)", "Keychain reads are not approved yet")
+        }
         let keychainAccount = "account-\(number)-\(metadata.email)"
         do {
             let credentials = try ClaudeCodeCredentialReader.readKeychain(service: "claude-swap", account: keychainAccount)

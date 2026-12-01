@@ -19,7 +19,8 @@ enum UsageFetcher {
         config: AppConfig,
         state: UsageState,
         previousSnapshots: [AccountSnapshot],
-        minimumRefreshInterval: TimeInterval?
+        minimumRefreshInterval: TimeInterval?,
+        allowsKeychain: Bool = true
     ) async -> UsageFetchResponse {
         let accounts = accountsIncludingAutoDetected(config.accounts)
         // uniquingKeysWith (not uniqueKeysWithValues) so duplicate account ids never trap.
@@ -45,7 +46,8 @@ enum UsageFetcher {
                             previousByID: previousByID,
                             lastCalledAt: state.apiLastCalledAt,
                             now: fetchedAt,
-                            minimumRefreshInterval: minimumRefreshInterval
+                            minimumRefreshInterval: minimumRefreshInterval,
+                            allowsKeychain: allowsKeychain
                         )
                     )
                 }
@@ -218,7 +220,8 @@ enum UsageFetcher {
         previousByID: [String: AccountSnapshot],
         lastCalledAt: [String: Date],
         now: Date,
-        minimumRefreshInterval: TimeInterval?
+        minimumRefreshInterval: TimeInterval?,
+        allowsKeychain: Bool
     ) async -> AccountFetchResult {
         let cacheKey = apiCacheKey(for: account)
         let cursorLogin = account.provider == .cursor ? CursorAuth.read() : nil
@@ -239,7 +242,11 @@ enum UsageFetcher {
             let snapshots: [AccountSnapshot]
             switch account.provider {
             case .claudeCode:
-                snapshots = try await ClaudeCodeUsageClient(account: account, labels: config.accountLabels ?? []).snapshots()
+                snapshots = try await ClaudeCodeUsageClient(
+                    account: account,
+                    labels: config.accountLabels ?? [],
+                    allowsKeychain: allowsKeychain
+                ).snapshots()
             case .chatgpt, .claude, .manual:
                 snapshots = [consumerSnapshot(for: account, state: state)]
             case .copilot, .zed:
@@ -284,10 +291,13 @@ enum UsageFetcher {
                         previous.map { (previousKey(for: $0), $0) },
                         uniquingKeysWith: { _, latest in latest }
                     )
-                    let merged = snapshots.map { snapshot in
-                        isRateLimited(snapshot)
-                            ? (previousByID[previousKey(for: snapshot)] ?? snapshot)
-                            : snapshot
+                    let merged = snapshots.map { snapshot -> AccountSnapshot in
+                        guard isRateLimited(snapshot),
+                              var previous = previousByID[previousKey(for: snapshot)] else {
+                            return snapshot
+                        }
+                        previous.isCached = true
+                        return previous
                     }
                     return AccountFetchResult(snapshots: merged, apiCallKeys: attemptedKeys)
                 }

@@ -50,8 +50,16 @@ extension UsageStore {
             manualResetPending.insert(accountID)
         }
         let expectedIdentity = snapshot.codexIdentity
+        let allowsKeychain = allowsKeychainReads
+        let expectedEmail = emailAddress(in: snapshot)
+        let expectedOrganizationUUID = snapshot.organizationUUID
         Task {
-            defer { resettingAccountIDs.remove(accountID) }
+            defer {
+                resettingAccountIDs.remove(accountID)
+                if condition == nil {
+                    manualResetCompletedAt[accountID] = Date()
+                }
+            }
             let result = await Task.detached { () -> Result<RedeemedReset, Error> in
                 do {
                     if account.provider == .claudeCode {
@@ -59,7 +67,10 @@ extension UsageStore {
                             account: account,
                             recordID: accountID,
                             creditID: creditID,
-                            condition: condition
+                            condition: condition,
+                            allowsKeychain: allowsKeychain,
+                            expectedEmail: expectedEmail,
+                            expectedOrganizationUUID: expectedOrganizationUUID
                         ))
                     }
                     return .success(try await CodexAppServerClient.consumeRateLimitResetCredit(
@@ -359,37 +370,18 @@ extension UsageStore {
             var labels = config.accountLabels ?? []
             let orgUUID = snapshot.organizationUUID
             let orgName = organizationName(in: snapshot)
-            let sameEmail = labels.indices.filter {
-                labels[$0].email.caseInsensitiveCompare(email) == .orderedSame
-            }
-            let match: Int?
-            if let orgUUID, !orgUUID.isEmpty {
-                let uuidMatches = sameEmail.filter { labels[$0].organizationUuid == orgUUID }
-                match = uuidMatches.count == 1 ? uuidMatches[0] : nil
-            } else if let orgName, !orgName.isEmpty {
-                let nameMatches = sameEmail.filter {
-                    labels[$0].organizationName?.caseInsensitiveCompare(orgName) == .orderedSame
-                }
-                // A name is only safe when it is unique and no sibling label names a
-                // different workspace under the same email.
-                let conflicting = sameEmail.contains {
-                    labels[$0].organizationName != nil
-                        && labels[$0].organizationName?.caseInsensitiveCompare(orgName) != .orderedSame
-                }
-                match = nameMatches.count == 1 && !conflicting ? nameMatches[0] : nil
-            } else {
-                // With no organization to disambiguate, only an unscoped label is safe to
-                // edit, and only when there is exactly one.
-                let unscoped = sameEmail.filter {
-                    labels[$0].organizationUuid == nil && labels[$0].organizationName == nil
-                }
-                match = unscoped.count == 1 ? unscoped[0] : nil
-            }
+            let match = claudeLabelMatchIndex(
+                email: email,
+                organizationName: orgName,
+                organizationUUID: orgUUID,
+                labels: labels
+            )
             if let match {
                 labels[match].nickname = trimmed
                 if labels[match].organizationUuid == nil { labels[match].organizationUuid = orgUUID }
                 if labels[match].organizationName == nil { labels[match].organizationName = orgName }
-            } else if sameEmail.isEmpty || orgUUID != nil || orgName != nil {
+            } else if orgUUID != nil || orgName != nil {
+                // A scoped identity with no matching label is a new workspace, so append one.
                 labels.append(AccountLabelConfig(
                     email: email,
                     organizationUuid: orgUUID,
@@ -399,6 +391,8 @@ extension UsageStore {
                     color: nil
                 ))
             } else {
+                // No organization to disambiguate and no unambiguous label: decline rather
+                // than rename a workspace the user did not point at.
                 return
             }
             config.accountLabels = labels
