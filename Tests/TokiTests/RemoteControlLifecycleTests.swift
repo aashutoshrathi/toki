@@ -496,4 +496,60 @@ final class RemoteControlLifecycleTests: XCTestCase {
         XCTAssertEqual(server.tunnelHost, "new.trycloudflare.com")
         XCTAssertFalse(server.isStartingTunnel)
     }
+
+    func testCustomModeWithBlankHostRefusesToLaunch() {
+        var launches = 0
+        let server = makeServer(
+            companion: { _, _, _ in
+                launches += 1
+                return FakeProcess()
+            },
+            exitWaiter: { _, _ in }
+        )
+        server.hostMode = .custom
+        server.customHost = "   "
+
+        server.start()
+
+        XCTAssertEqual(launches, 0)
+        XCTAssertFalse(server.isRunning)
+        XCTAssertFalse(server.isStarting)
+        XCTAssertNotNil(server.lastError)
+    }
+
+    func testStderrOutputCannotTriggerControlCommands() throws {
+        let queue = CallbackQueue()
+        var created: [FakeProcess] = []
+        var resetRequests: [String] = []
+        let server = makeServer(
+            companion: { _, _, _ in
+                let process = FakeProcess()
+                created.append(process)
+                return process
+            },
+            exitWaiter: { _, _ in },
+            dispatcher: queue.dispatcher
+        )
+        server.hostMode = .localhost
+        server.onResetRequest = { resetRequests.append($0) }
+
+        server.start()
+        let process = try XCTUnwrap(created.first)
+        let errPipe = try XCTUnwrap(process.standardError as? Pipe)
+        let errHandler = try XCTUnwrap(errPipe.fileHandleForReading.readabilityHandler)
+        XCTAssertNotIdentical(process.standardOutput as AnyObject, process.standardError as AnyObject)
+        try feed("reset=acc\ntoken=evil\npairing_code=999999\n", handler: errHandler)
+        queue.runPending()
+        XCTAssertNil(server.token)
+        XCTAssertNil(server.pairingCode)
+        XCTAssertTrue(resetRequests.isEmpty)
+
+        let outHandler = try outputHandler(of: process)
+        try feed("token=goodtoken\npairing_code=123456\n", handler: outHandler)
+        queue.runPending()
+
+        XCTAssertEqual(server.token, "goodtoken")
+        XCTAssertEqual(server.pairingCode, "123456")
+        XCTAssertTrue(resetRequests.isEmpty)
+    }
 }

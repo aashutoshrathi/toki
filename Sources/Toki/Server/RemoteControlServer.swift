@@ -429,7 +429,10 @@ final class RemoteControlServer: ObservableObject {
                 components?.percentEncodedFragment = parameters.percentEncodedQuery
                 return components?.url?.absoluteString
             }
-            return tailscaleDirectURL(ip: tailscaleIP, port: port, token: token)
+            if hostMode == .tailscale {
+                return tailscaleDirectURL(ip: tailscaleIP, port: port, token: token)
+            }
+            return nil
         }
     }
 
@@ -542,6 +545,13 @@ final class RemoteControlServer: ObservableObject {
         }
         let scriptURL = script ?? URL(fileURLWithPath: "/toki_remote.py")
 
+        if hostMode == .custom,
+           customHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            isStarting = false
+            lastError = "Enter a hostname or IP before starting Remote Control in Custom mode."
+            return
+        }
+
         let reach = Self.reach(for: hostMode)
         let arguments = [
             "python3", "-u", scriptURL.path,
@@ -573,21 +583,41 @@ final class RemoteControlServer: ObservableObject {
         }
 
         let output = Pipe()
+        let errorPipe = Pipe()
         let input = Pipe()
         task.standardInput = input
         task.standardOutput = output
-        task.standardError = output
+        task.standardError = errorPipe
         output.fileHandleForReading.readabilityHandler = { [weak self, weak task] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8),
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8),
                   let dispatcher = self?.callbackDispatcher else { return }
             dispatcher { [weak self, weak task] in
                 guard let self, let task, self.process === task else { return }
                 self.parseOutput(text)
             }
         }
+        errorPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            if let text = String(data: data, encoding: .utf8) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    DiagnosticLogger.shared.record(.warning, component: "remote", code: "server_stderr", detail: String(trimmed.prefix(240)))
+                }
+            }
+        }
         task.terminationHandler = { [weak self, weak task] proc in
             let status = proc.terminationStatus
+            (proc.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+            (proc.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
             guard let dispatcher = self?.callbackDispatcher else { return }
             dispatcher { [weak self, weak task] in
                 guard let self, let task, self.process === task, proc === task else { return }
@@ -601,6 +631,7 @@ final class RemoteControlServer: ObservableObject {
         } catch {
             task.terminationHandler = nil
             output.fileHandleForReading.readabilityHandler = nil
+            errorPipe.fileHandleForReading.readabilityHandler = nil
             process = nil
             isStarting = false
             lastError = "Could not launch Python 3. Install it (xcode-select --install) and try again."
@@ -627,6 +658,7 @@ final class RemoteControlServer: ObservableObject {
         guard let task = process else { return }
         task.terminationHandler = nil
         (task.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        (task.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         process = nil
         stopSnapshotPublishing()
         isRunning = false
@@ -826,6 +858,9 @@ final class RemoteControlServer: ObservableObject {
 
     private func parseOutput(_ text: String) {
         outputBuffer += text
+        if outputBuffer.count > 1_000_000 {
+            outputBuffer.removeAll(keepingCapacity: false)
+        }
         while let newline = outputBuffer.firstIndex(of: "\n") {
             let line = String(outputBuffer[..<newline])
             outputBuffer.removeSubrange(...newline)
@@ -1455,6 +1490,7 @@ final class RemoteControlServer: ObservableObject {
         guard let task = tunnelProcess else { return }
         task.terminationHandler = nil
         (task.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
+        (task.standardError as? Pipe)?.fileHandleForReading.readabilityHandler = nil
         tunnelProcess = nil
         if task.isRunning {
             task.terminate()

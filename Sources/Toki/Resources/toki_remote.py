@@ -2344,7 +2344,7 @@ def capture_screen(tty, route=None, host=None, pid=None, rex_block=None, rex_ser
 def send_tmux_input(tmux, pane, text, key, raw, socket=None):
     if key:
         return shell(tmux_cmd(tmux, socket, "send-keys", "-t", pane, TMUX_KEYS[key])) is not None
-    ok = shell(tmux_cmd(tmux, socket, "send-keys", "-t", pane, "-l", text)) is not None
+    ok = shell(tmux_cmd(tmux, socket, "send-keys", "-t", pane, "-l", "--", text)) is not None
     if raw:
         return ok
     time.sleep(SUBMIT_DELAY)
@@ -3148,7 +3148,10 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
         if model and not SAFE_MODEL_RE.fullmatch(model):
             return None, "invalid model name", 400
     if prompt is not None:
-        if not isinstance(prompt, str) or "\x00" in prompt:
+        if not isinstance(prompt, str) or any(
+            (ord(ch) < 32 and ch not in "\n\r\t") or ord(ch) == 127
+            for ch in prompt
+        ):
             return None, "invalid prompt", 400
         prompt = prompt.strip() or None
         if prompt and len(prompt) > MAX_SEND_CHARS:
@@ -3320,12 +3323,12 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
         sh = _login_shell()
         # iTerm2 splits profile `command` into argv and applies backslash unescaping on it, so pass
         # [cwd, argv] as pure ASCII base64 (zero backslashes/quotes/escapes) decoded inside the
-        # login shell before os.chdir + os.execv.
+        # login shell before os.chdir + os.execvp.
         py = sys.executable or "/usr/bin/python3"
         payload = base64.b64encode(json.dumps([resolved_cwd, argv]).encode("utf-8")).decode("ascii")
         runner = (
             f'exec {shlex.quote(py)} -c '
-            '"import base64,json,os,sys;d,a=json.loads(base64.b64decode(sys.argv[1]));os.chdir(d);os.execv(a[0],a)" '
+            '"import base64,json,os,sys;d,a=json.loads(base64.b64decode(sys.argv[1]));os.chdir(d);os.execvp(a[0],a)" '
             '"$1"'
         )
         shell_cmd = shlex.join([sh, "-ilc", runner, "_", payload])
@@ -3342,7 +3345,12 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
             return None, "could not open iTerm2 tab", 500
         host_bundle = ITERM_BUNDLE_ID
     elif chosen_host == "terminal":
-        shell_cmd = f"cd {shlex.quote(resolved_cwd)} && exec {shlex.join(argv)}"
+        # Terminal.app `do script` writes text straight into an interactive PTY, so encode
+        # [cwd, argv] as pure ASCII base64 rather than typing raw prompt bytes into the shell.
+        py = sys.executable or "/usr/bin/python3"
+        payload = base64.b64encode(json.dumps([resolved_cwd, argv]).encode("utf-8")).decode("ascii")
+        py_script = "import base64,json,os,sys;d,a=json.loads(base64.b64decode(sys.argv[1]));os.chdir(d);os.execvp(a[0],a)"
+        shell_cmd = f"exec {shlex.quote(py)} -c {shlex.quote(py_script)} {shlex.quote(payload)}"
         ok = osascript(
             f'tell application id "{TERMINAL_BUNDLE_ID}"\n'
             f'  do script {applescript_str(shell_cmd)}\n'
@@ -3673,10 +3681,12 @@ def agent_can_close(agent):
     return True
 
 
-def close_session(pid, close_token=None):
+def close_session(pid, close_token=None, require_token=False):
     """Safely terminate a standalone agent process and close its pane/block/tab when possible."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None, "invalid session id", 400
+    if require_token and close_token is None:
+        return None, "closeToken required", 400
     if close_token is not None and (not isinstance(close_token, str) or not re.fullmatch(r"[0-9a-f]{24}", close_token)):
         return None, "invalid close token", 400
     agent = next((a for a in discover_agents() if a.get("pid") == pid), None)
@@ -3989,6 +3999,29 @@ def device_name(user_agent):
     return kind
 
 
+def parse_forwarded_for(forwarded_for):
+    """Parse X-Forwarded-For strictly. Returns (client_ip_or_none, is_valid)."""
+    raw = (forwarded_for or "").strip()
+    if not raw:
+        return None, True
+    hops = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            return None, False
+        try:
+            addr = ipaddress.ip_address(token)
+        except ValueError:
+            return None, False
+        if getattr(addr, "ipv4_mapped", None):
+            addr = addr.ipv4_mapped
+        hops.append(addr)
+    for addr in reversed(hops):
+        if not addr.is_loopback:
+            return str(addr), True
+    return str(hops[-1]), True
+
+
 def client_ip(peer, forwarded_for):
     """The device's address, and whether it is really a proxy standing in for one.
 
@@ -4001,16 +4034,14 @@ def client_ip(peer, forwarded_for):
         direct = ipaddress.ip_address(peer)
     except ValueError:
         return peer, False
+    if getattr(direct, "ipv4_mapped", None):
+        direct = direct.ipv4_mapped
     if not direct.is_loopback:
         return peer, False
-    first = (forwarded_for or "").split(",")[0].strip()
-    if not first:
+    forwarded, valid = parse_forwarded_for(forwarded_for)
+    if not valid or forwarded is None:
         return peer, True
-    try:
-        ipaddress.ip_address(first)
-    except ValueError:
-        return peer, True
-    return first, False
+    return forwarded, False
 
 
 def int_param(q, name, default=0):
@@ -4116,10 +4147,20 @@ def request_allowed(peer, forwarded_for, policy=None):
         return False
     if policy in ("any", "tunnel"):
         return True
-    origin_ip, proxied = client_ip(peer, forwarded_for)
-    if proxied or origin_ip == peer:
+    try:
+        direct = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    if getattr(direct, "ipv4_mapped", None):
+        direct = direct.ipv4_mapped
+    if not direct.is_loopback:
         return True
-    return peer_allowed(origin_ip, policy)
+    forwarded, valid = parse_forwarded_for(forwarded_for)
+    if not valid:
+        return False
+    if forwarded is None:
+        return True
+    return peer_allowed(forwarded, policy)
 
 
 def split_host(host_header):
@@ -4153,7 +4194,24 @@ def host_allowed(host_header, extra=None):
     return host in (ALLOWED_HOSTS if extra is None else extra)
 
 
-def origin_allowed(origin, host_header):
+def _normalized_authority(raw):
+    text = (raw or "").strip().lower()
+    if not text:
+        return ""
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return text.rstrip(".")
+        host = text[:end + 1]
+        rest = text[end + 1:]
+        return host + rest
+    if ":" in text and text.count(":") == 1:
+        host, port = text.rsplit(":", 1)
+        return f"{host.rstrip('.')}:{port}"
+    return text.rstrip(".")
+
+
+def origin_allowed(origin, host_header, expected_scheme=None):
     """Whether a browser at this Origin may make a state-changing call.
 
     No Origin at all means a non-browser client (curl, a native app), which no website can forge
@@ -4163,9 +4221,22 @@ def origin_allowed(origin, host_header):
         return True
     if origin == HOSTED_ORIGIN:
         return True
-    stripped = origin.split("://", 1)[-1].lower().rstrip(".")
-    host = (host_header or "").strip().lower().rstrip(".")
-    return bool(host) and stripped == host
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if expected_scheme is not None and scheme != expected_scheme.lower():
+        return False
+    if parsed.username or parsed.password or parsed.params or parsed.query or parsed.fragment:
+        return False
+    if parsed.path not in ("", "/"):
+        return False
+    origin_auth = _normalized_authority(parsed.netloc)
+    host_auth = _normalized_authority(host_header)
+    return bool(host_auth) and origin_auth == host_auth
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 WEBUI_DIR = os.path.join(_SCRIPT_DIR, "webui")
@@ -4324,8 +4395,28 @@ class Handler(BaseHTTPRequestHandler):
             match["ip"] = ip
             return True
 
+    def _effective_scheme(self):
+        try:
+            direct = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return "http"
+        if getattr(direct, "ipv4_mapped", None):
+            direct = direct.ipv4_mapped
+        if direct.is_loopback:
+            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if xfp in ("http", "https"):
+                return xfp
+            host = split_host(self.headers.get("Host")).lower().rstrip(".")
+            if host.endswith(".ts.net") or host.endswith(".trycloudflare.com"):
+                return "https"
+        return "http"
+
     def _pair(self, q):
-        if not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+        if not origin_allowed(
+            self.headers.get("Origin"),
+            self.headers.get("Host"),
+            expected_scheme=self._effective_scheme(),
+        ):
             return self._json({"error": "cross-origin request not allowed"}, 403)
         link_token = q.get("token", [""])[0]
         if not secrets.compare_digest(link_token, TOKEN):
@@ -4609,7 +4700,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "bad json"}, 400)
         if not isinstance(body, dict):
             return self._json({"error": "bad json"}, 400)
-        result, err, code = close_session(body.get("pid"), close_token=body.get("closeToken"))
+        result, err, code = close_session(
+            body.get("pid"),
+            close_token=body.get("closeToken"),
+            require_token=True,
+        )
         if err:
             return self._json({"error": err}, code)
         self._json(result, 200)
@@ -4676,7 +4771,11 @@ class Handler(BaseHTTPRequestHandler):
         if url.path not in ("/api/send", "/api/upload", "/api/reset", "/api/open", "/api/spawn", "/api/close"):
             return self._json({"error": "not found"}, 404)
         # Simple POSTs skip CORS preflight; still bind state changes to an allowed origin.
-        if not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+        if not origin_allowed(
+            self.headers.get("Origin"),
+            self.headers.get("Host"),
+            expected_scheme=self._effective_scheme(),
+        ):
             return self._json({"error": "cross-origin request not allowed"}, 403)
         if url.path == "/api/upload":
             return self._upload()

@@ -405,6 +405,20 @@ final class RemoteControlServerTests: XCTestCase {
         XCTAssertNil(url)
     }
 
+    func testHostedLocalhostDoesNotFallBackToTailscaleIP() {
+        let url = RemoteControlServer.makeConnectURL(
+            companionAppMode: .hosted,
+            hostMode: .localhost,
+            host: "localhost",
+            localNetworkHost: "192.168.1.10",
+            tailscaleIP: "100.101.102.103",
+            token: "abc",
+            port: 8765
+        )
+
+        XCTAssertNil(url)
+    }
+
     func testStatusDiagnosticReportsDisconnectedBackend() {
         let json = #"{"BackendState":"Stopped","Self":{"DNSName":""}}"#
         let message = RemoteControlServer.statusDiagnostic(from: Data(json.utf8))

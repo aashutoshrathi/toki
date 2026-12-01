@@ -1134,7 +1134,7 @@ class RexRemoteControlTests(unittest.TestCase):
         self.assertEqual(how, "tmux")
         self.assertEqual(screen, "pane output")
         self.assertEqual(calls, [
-            ["/opt/homebrew/bin/tmux", "-S", "/private/tmp/tmux-501/work", "send-keys", "-t", "%7", "-l", "hello"],
+            ["/opt/homebrew/bin/tmux", "-S", "/private/tmp/tmux-501/work", "send-keys", "-t", "%7", "-l", "--", "hello"],
             ["/opt/homebrew/bin/tmux", "-S", "/private/tmp/tmux-501/work", "send-keys", "-t", "%7", "Enter"],
             ["/opt/homebrew/bin/tmux", "-S", "/private/tmp/tmux-501/work", "capture-pane", "-e", "-p", "-t", "%7"],
         ])
@@ -2410,6 +2410,78 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             by_id = {p["id"]: p for p in captured["obj"]["providers"]}
             self.assertEqual(set(by_id.keys()), {"claude", "codex", "antigravity"})
             self.assertIn("gemini-4-neon-valid", by_id["antigravity"]["models"])
+
+
+class RemoteControlHardeningTests(unittest.TestCase):
+    def setUp(self):
+        with toki_remote.SPAWN_RATE_LOCK:
+            toki_remote.SPAWN_TIMESTAMPS.clear()
+
+    def test_malformed_and_spoofed_xff_hops_are_rejected(self):
+        for bad in ("garbage", "garbage, 203.0.113.5", ", 100.64.0.1", "100.64.0.1, "):
+            for policy in ("loopback", "tailnet", "private"):
+                self.assertFalse(toki_remote.request_allowed("127.0.0.1", bad, policy), (bad, policy))
+        # Rightmost untrusted hop wins when an appending proxy relays a spoofed header.
+        self.assertFalse(toki_remote.request_allowed("127.0.0.1", "100.64.0.1, 203.0.113.5", "tailnet"))
+        self.assertFalse(toki_remote.request_allowed("127.0.0.1", "203.0.113.5, 127.0.0.1", "tailnet"))
+        self.assertTrue(toki_remote.request_allowed("127.0.0.1", "100.64.0.1, 127.0.0.1", "tailnet"))
+        # Tunnel mode remains exempt by design.
+        self.assertTrue(toki_remote.request_allowed("127.0.0.1", "garbage", "tunnel"))
+
+    def test_terminal_spawn_uses_base64_and_rejects_control_chars(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
+                 mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None), \
+                 mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: p == d or p == "/System/Applications/Utilities/Terminal.app"), \
+                 mock.patch.object(toki_remote.sys, "platform", "darwin"):
+                res, err, code = toki_remote.spawn_session("claude", d, prompt="hi\x03id", host="terminal")
+                self.assertIsNone(res)
+                self.assertEqual(code, 400)
+                with toki_remote.SPAWN_RATE_LOCK:
+                    self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
+
+                scripts = []
+                with mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (scripts.append(src), True)[1]), \
+                     mock.patch.object(toki_remote, "shell", return_value="11\n"):
+                    res, err, code = toki_remote.spawn_session("claude", d, prompt="line1\n\tquote ' \" $HOME", host="terminal")
+                self.assertIsNone(err)
+                self.assertEqual(code, 200)
+                self.assertIn("base64.b64decode", scripts[0])
+                self.assertNotIn("$HOME", scripts[0])
+
+    def test_send_tmux_input_passes_end_of_options_before_leading_hyphen(self):
+        seen = []
+        with mock.patch.object(toki_remote, "shell", side_effect=lambda cmd, timeout=5, input_text=None: (seen.append(cmd), "")[1]), \
+             mock.patch.object(toki_remote.time, "sleep"):
+            ok = toki_remote.send_tmux_input("/opt/homebrew/bin/tmux", "%1", "- [ ] check", None, raw=False)
+        self.assertTrue(ok)
+        self.assertEqual(seen[0][-3:], ["-l", "--", "- [ ] check"])
+
+    def test_origin_allowed_enforces_scheme_and_authority(self):
+        self.assertFalse(toki_remote.origin_allowed("javascript://mac.ts.net", "mac.ts.net"))
+        self.assertFalse(toki_remote.origin_allowed("https://mac.ts.net/path", "mac.ts.net"))
+        self.assertFalse(toki_remote.origin_allowed("https://user@mac.ts.net", "mac.ts.net"))
+        self.assertFalse(toki_remote.origin_allowed("http://mac.ts.net", "mac.ts.net", expected_scheme="https"))
+        self.assertTrue(toki_remote.origin_allowed("https://mac.ts.net", "mac.ts.net", expected_scheme="https"))
+
+    def test_http_close_requires_close_token_and_rejects_recycled_pid(self):
+        handler = toki_remote.Handler.__new__(toki_remote.Handler)
+        captured = {}
+        handler._read_body = lambda: json.dumps({"pid": 9003}).encode()
+        handler._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+        handler._close()
+        self.assertEqual(captured["code"], 400)
+        self.assertIn("closeToken", captured["obj"]["error"])
+
+        ro_proc = {"pid": 9003, "provider": "codex", "tty": None, "command": "/opt/homebrew/bin/codex"}
+        tok = toki_remote.close_identity(9003, "codex", "/opt/homebrew/bin/codex")
+        captured.clear()
+        handler._read_body = lambda: json.dumps({"pid": 9003, "closeToken": tok}).encode()
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[ro_proc]), \
+             mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex --other\n"):
+            handler._close()
+        self.assertEqual(captured["code"], 410)
 
 
 if __name__ == "__main__":
