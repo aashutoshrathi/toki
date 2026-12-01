@@ -34,7 +34,12 @@ extension UsageStore {
                 isRefreshing = false
                 if refreshAfterReconnect || refreshAfterCurrent, isNetworkAvailable {
                     refreshAfterReconnect = false
-                    refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 0)
+                    // While a manual reset is running, its completion launches the queued
+                    // refresh. Starting one now would observe the reset mid-flight, discard
+                    // its own result, and loop.
+                    if !manualResetPending.contains(where: { manualResetCompletedAt[$0] == nil }) {
+                        refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 0)
+                    }
                 }
             }
             let response = await UsageFetcher.fetch(
@@ -58,7 +63,13 @@ extension UsageStore {
             let resetStartedAfterFetch = manualResetPending.contains {
                 (manualResetAt[$0] ?? .distantPast) > startedAt
             }
-            if resetInFlight || resetStartedAfterFetch {
+            // A fetch that began before the reset finished cannot describe the post-reset
+            // account, even if it returns after completion.
+            let resetCompletedAfterFetch = manualResetPending.contains {
+                if let completed = manualResetCompletedAt[$0] { return startedAt < completed }
+                return false
+            }
+            if resetInFlight || resetStartedAfterFetch || resetCompletedAfterFetch {
                 logDebug("Refresh result discarded - a manual reset is in flight")
                 refreshAfterCurrent = true
                 return

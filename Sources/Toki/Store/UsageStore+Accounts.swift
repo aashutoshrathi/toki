@@ -29,6 +29,12 @@ extension UsageStore {
         startResetRedeem(snapshot: snapshot, creditID: creditID, condition: nil, completion: nil)
     }
 
+    /// The confirmation sheet already holds the row the user saw. Use it directly so a
+    /// refresh between opening the sheet and confirming cannot swap in another login.
+    func consumeResetCredit(snapshot: AccountSnapshot, creditID: String? = nil) {
+        startResetRedeem(snapshot: snapshot, creditID: creditID, condition: nil, completion: nil)
+    }
+
     @discardableResult
     private func startResetRedeem(
         snapshot: AccountSnapshot,
@@ -47,6 +53,7 @@ extension UsageStore {
             // A manual reset must not be followed by auto-redeem on a snapshot fetched before
             // the reset. Keep the account blocked until a refresh that started afterwards lands.
             manualResetAt[accountID] = Date()
+            manualResetCompletedAt.removeValue(forKey: accountID)
             manualResetPending.insert(accountID)
         }
         let expectedIdentity = snapshot.codexIdentity
@@ -58,6 +65,9 @@ extension UsageStore {
                 resettingAccountIDs.remove(accountID)
                 if condition == nil {
                     manualResetCompletedAt[accountID] = Date()
+                    // A refresh that was queued while the reset ran must start now, not
+                    // immediately in the refresh defer (which would observe the reset mid-flight).
+                    refreshOnceIdle()
                 }
             }
             let result = await Task.detached { () -> Result<RedeemedReset, Error> in

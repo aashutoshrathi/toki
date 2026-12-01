@@ -115,7 +115,7 @@ enum ClaudeCodeAccountDiscovery {
         labels: [AccountLabelConfig]
     ) -> AccountPresentation? {
         guard let email,
-              let index = claudeLabelMatchIndex(
+              let index = claudeLabelPresentationIndex(
                   email: email,
                   organizationName: organizationName,
                   organizationUUID: organizationUUID,

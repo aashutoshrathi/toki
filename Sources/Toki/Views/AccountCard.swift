@@ -419,7 +419,7 @@ struct AccountCard: View {
                 onConfirm: { targetGrantID in
                     selectedResetGroup = nil
                     confirmingReset = false
-                    store.consumeResetCredit(accountID: snapshot.id, creditID: targetGrantID)
+                    store.consumeResetCredit(snapshot: snapshot, creditID: targetGrantID)
                 },
                 onCancel: {
                     selectedResetGroup = nil

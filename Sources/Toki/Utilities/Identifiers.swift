@@ -79,6 +79,34 @@ func claudeLabelMatchIndex(
     return unscoped.count == 1 ? unscoped[0] : nil
 }
 
+/// Presentation is allowed to fall back: an existing email-only or name-only label should keep
+/// naming the account even after discovery learns its UUID. Rename stays strict so a write
+/// never edits a label that might belong to another workspace.
+func claudeLabelPresentationIndex(
+    email: String,
+    organizationName: String?,
+    organizationUUID: String?,
+    labels: [AccountLabelConfig]
+) -> Int? {
+    let sameEmail = labels.indices.filter {
+        labels[$0].email.caseInsensitiveCompare(email) == .orderedSame
+    }
+    if let organizationUUID, !organizationUUID.isEmpty {
+        let uuidMatches = sameEmail.filter { labels[$0].organizationUuid == organizationUUID }
+        if uuidMatches.count == 1 { return uuidMatches[0] }
+    }
+    if let organizationName, !organizationName.isEmpty {
+        let nameMatches = sameEmail.filter {
+            labels[$0].organizationName?.caseInsensitiveCompare(organizationName) == .orderedSame
+        }
+        if nameMatches.count == 1 { return nameMatches[0] }
+    }
+    let unscoped = sameEmail.filter {
+        labels[$0].organizationUuid == nil && labels[$0].organizationName == nil
+    }
+    return unscoped.count == 1 ? unscoped[0] : nil
+}
+
 /// The label that names which workspace/home an account lives in, for the compact sub-cards a
 /// grouped provider draws. Prefers an explicit organization, else the suffix of a generated
 /// "Provider (workspace)" name (e.g. "Codex (work)" -> "work").

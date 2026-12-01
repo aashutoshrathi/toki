@@ -18,7 +18,11 @@ struct ClaudeCodeUsageClient {
             allowsKeychain: allowsKeychain
         )
         if records.isEmpty {
-            return [try await snapshot(for: ClaudeCodeAccountDiscovery.fallbackRecord(config: account, labels: labels))]
+            return [try await snapshot(for: ClaudeCodeAccountDiscovery.fallbackRecord(
+                config: account,
+                labels: labels,
+                allowsKeychain: allowsKeychain
+            ))]
         }
 
         return await withTaskGroup(of: AccountSnapshot.self) { group in
@@ -328,6 +332,9 @@ struct ClaudeCodeUsageClient {
         // The row the user confirmed must still be the login behind this token. Discovery can
         // rebuild a fallback row from whatever is signed in now, so compare against the
         // identity captured when the snapshot was shown.
+        guard expectedEmail != nil || expectedOrganizationUUID != nil else {
+            throw LocalizedErrorMessage("This account has no verified identity yet. Refresh Toki before redeeming a reset.")
+        }
         if let expectedEmail,
            current.email?.caseInsensitiveCompare(expectedEmail) != .orderedSame {
             throw LocalizedErrorMessage("The Claude sign-in changed since this account was shown, so no reset was redeemed.")

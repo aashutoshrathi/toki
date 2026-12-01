@@ -234,7 +234,7 @@ enum UsageFetcher {
                 now: now,
                 minimumRefreshInterval: minimumRefreshInterval
            ) {
-            return AccountFetchResult(snapshots: previous, apiCallKeys: [])
+            return AccountFetchResult(snapshots: cached(previous), apiCallKeys: [])
         }
 
         let attemptedKeys = cacheKey.map { [$0] } ?? []
@@ -301,7 +301,7 @@ enum UsageFetcher {
                     }
                     return AccountFetchResult(snapshots: merged, apiCallKeys: attemptedKeys)
                 }
-                return AccountFetchResult(snapshots: previous, apiCallKeys: attemptedKeys)
+                return AccountFetchResult(snapshots: cached(previous), apiCallKeys: attemptedKeys)
             }
             if suppressesAPICallTimestamp(snapshots) {
                 return AccountFetchResult(snapshots: snapshots, apiCallKeys: [])
@@ -313,13 +313,13 @@ enum UsageFetcher {
         } catch let error as HTTPStatusError where error.statusCode == 429 {
             recordFetchFailure(account, code: "rate_limited", detail: diagnosticErrorDetail(error))
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {
-                return AccountFetchResult(snapshots: previous, apiCallKeys: attemptedKeys)
+                return AccountFetchResult(snapshots: cached(previous), apiCallKeys: attemptedKeys)
             }
             return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: attemptedKeys)
         } catch where isRateLimit(error) {
             recordFetchFailure(account, code: "rate_limited", detail: diagnosticErrorDetail(error))
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {
-                return AccountFetchResult(snapshots: previous, apiCallKeys: attemptedKeys)
+                return AccountFetchResult(snapshots: cached(previous), apiCallKeys: attemptedKeys)
             }
             return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: attemptedKeys)
         } catch where isConnectivityFailure(error) {
@@ -327,7 +327,7 @@ enum UsageFetcher {
             // A network transition is not an account failure. Preserve the last successful
             // snapshot and leave the API timestamp untouched so reconnect can retry at once.
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {
-                return AccountFetchResult(snapshots: previous, apiCallKeys: [])
+                return AccountFetchResult(snapshots: cached(previous), apiCallKeys: [])
             }
             return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: [])
         } catch {
@@ -404,6 +404,16 @@ enum UsageFetcher {
                 return nil
             }
             return [snapshot]
+        }
+    }
+
+    /// Mark a reused row so a reset guard is not released by a throttled, rate-limited, or
+    /// offline fallback that merely replayed an earlier reading.
+    private static func cached(_ snapshots: [AccountSnapshot]) -> [AccountSnapshot] {
+        snapshots.map { snapshot in
+            var copy = snapshot
+            copy.isCached = true
+            return copy
         }
     }
 
