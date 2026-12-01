@@ -142,13 +142,13 @@ internal static class CodexResetCreditTests {
             TestHarness.Equal(75.0, parsed.Windows[0].RemainingPercent);
         });
 
-        TestHarness.Run("codex reset credits bound the scanned detail array", () => {
+        TestHarness.Run("codex reset credits bound available details after skipping redeemed credits", () => {
             var entries = string.Join(",", Enumerable.Range(0, CodexUsageParser.MaximumResetCredits + 50)
                 .Select(index => "{\"id\":\"c" + index + "\",\"status\":\"available\",\"expiresAt\":" + (2000000000 + index) + "}"));
             var parsed = Parse("""
                 {"rateLimits":{"primary":{"usedPercent":25,"windowDurationMins":300}},
                  "rateLimitResetCredits":{"availableCount":20000,"credits":[
-                """ + entries + "]}}");
+                """ + string.Concat(Enumerable.Repeat("{\"status\":\"redeemed\"},", CodexUsageParser.MaximumResetCredits)) + entries + "]}}");
             var credits = parsed.ResetCredits!;
             TestHarness.Equal(CodexUsageParser.MaximumResetCredits, credits.Count);
             TestHarness.Equal(CodexUsageParser.MaximumResetCredits, credits.Expirations.Count);

@@ -65,9 +65,8 @@ internal static class CodexUsageParser {
             return result;
         }
         var entries = new List<(string? Id, DateTimeOffset? Expiry)>();
-        var scanned = 0;
         foreach (var credit in credits.EnumerateArray()) {
-            if (scanned++ >= MaximumResetCredits) {
+            if (entries.Count >= MaximumResetCredits) {
                 break;
             }
             if (credit.ValueKind != JsonValueKind.Object || IsUnavailable(credit)) {

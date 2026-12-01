@@ -52,7 +52,7 @@ internal static class ResetCreditPresentationTests {
             var credits = new CodexResetCredits(5000, expirations);
             var rows = ResetCreditPresentation.Rows(credits);
             TestHarness.Equal(ResetCreditPresentation.MaxListedCredits, rows.Count);
-            TestHarness.Equal("5,000 available", ResetCreditPresentation.Summary(credits));
+            TestHarness.Equal($"{5000:N0} available", ResetCreditPresentation.Summary(credits));
             TestHarness.Equal($"+ {5000 - ResetCreditPresentation.MaxListedCredits:N0} more credits not listed", ResetCreditPresentation.OverflowNote(credits));
         });
 
