@@ -12,10 +12,13 @@ public sealed record QuotaWindow(string Label, double UsedPercent, DateTimeOffse
     public double RemainingPercent => Math.Clamp(100 - UsedPercent, 0, 100);
 }
 
+public sealed record CodexResetCredits(int Count, IReadOnlyList<DateTimeOffset?> Expirations);
+
 public sealed record ProviderSnapshot(
     string Id,
     string Name,
     string Detail,
     IReadOnlyList<QuotaWindow> Windows,
     string? Error,
-    DateTimeOffset CheckedAt);
+    DateTimeOffset CheckedAt,
+    CodexResetCredits? ResetCredits = null);

@@ -48,7 +48,7 @@ internal sealed class CodexUsageProvider {
             throw new ProviderException("Codex app-server timed out. Open Codex once, then refresh Toki.");
         }
         var parsed = CodexUsageParser.Parse(payload.RateLimits, payload.Account);
-        return new ProviderSnapshot("codex", "Codex", parsed.Detail, parsed.Windows, null, now);
+        return new ProviderSnapshot("codex", "Codex", parsed.Detail, parsed.Windows, null, now, parsed.ResetCredits);
     }
 
     internal static async Task<CodexAppServerPayload> FetchAsync(

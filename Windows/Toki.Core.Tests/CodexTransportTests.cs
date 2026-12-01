@@ -35,6 +35,71 @@ internal static class CodexTransportTests {
             TestHarness.Equal<string?>(null, snapshot.Error);
         });
 
+        await TestHarness.RunAsync("codex provider carries reset credits with individual expirations", async () => {
+            using var temp = new TempDirectory();
+            var launch = FakeLaunch("normal", out _);
+            var provider = new CodexUsageProvider(
+                _ => launch,
+                _ => temp.Path,
+                CodexUsageProvider.FetchAsync,
+                () => DateTimeOffset.UtcNow);
+            var snapshot = await provider.FetchSnapshotAsync(new AppSettings(), CancellationToken.None);
+            var credits = snapshot.ResetCredits!;
+            TestHarness.Equal(2, credits.Count);
+            TestHarness.Equal(2, credits.Expirations.Count);
+            TestHarness.Equal<DateTimeOffset?>(DateTimeOffset.FromUnixTimeSeconds(1893456000), credits.Expirations[0]);
+            TestHarness.Equal<DateTimeOffset?>(null, credits.Expirations[1]);
+            TestHarness.Equal(2, snapshot.Windows.Count);
+        });
+
+        await TestHarness.RunAsync("codex provider preserves quota when app-server omits reset credits", async () => {
+            using var temp = new TempDirectory();
+            var launch = FakeLaunch("no-credits", out _);
+            var provider = new CodexUsageProvider(
+                _ => launch,
+                _ => temp.Path,
+                CodexUsageProvider.FetchAsync,
+                () => DateTimeOffset.UtcNow);
+            var snapshot = await provider.FetchSnapshotAsync(new AppSettings(), CancellationToken.None);
+            TestHarness.Equal<CodexResetCredits?>(null, snapshot.ResetCredits);
+            TestHarness.Equal(2, snapshot.Windows.Count);
+            TestHarness.Equal(75.0, snapshot.Windows[0].RemainingPercent);
+            TestHarness.Equal<string?>(null, snapshot.Error);
+        });
+
+        await TestHarness.RunAsync("codex provider fills partial reset credit dates with null", async () => {
+            using var temp = new TempDirectory();
+            var launch = FakeLaunch("partial-credits", out _);
+            var provider = new CodexUsageProvider(
+                _ => launch,
+                _ => temp.Path,
+                CodexUsageProvider.FetchAsync,
+                () => DateTimeOffset.UtcNow);
+            var snapshot = await provider.FetchSnapshotAsync(new AppSettings(), CancellationToken.None);
+            var credits = snapshot.ResetCredits!;
+            TestHarness.Equal(3, credits.Count);
+            TestHarness.Equal<DateTimeOffset?>(DateTimeOffset.FromUnixTimeSeconds(1893456000), credits.Expirations[0]);
+            TestHarness.Equal<DateTimeOffset?>(null, credits.Expirations[1]);
+            TestHarness.Equal<DateTimeOffset?>(null, credits.Expirations[2]);
+        });
+
+        await TestHarness.RunAsync("codex provider never redeems reset credits", async () => {
+            using var temp = new TempDirectory();
+            var methodsFile = Path.Combine(temp.Path, "methods.txt");
+            var launch = FakeLaunch("normal", out _, methodsFile);
+            var provider = new CodexUsageProvider(
+                _ => launch,
+                _ => temp.Path,
+                CodexUsageProvider.FetchAsync,
+                () => DateTimeOffset.UtcNow);
+            await provider.FetchSnapshotAsync(new AppSettings(), CancellationToken.None);
+            var methods = File.ReadAllLines(methodsFile);
+            TestHarness.True(methods.Contains("account/rateLimits/read"), "rate limits should be read");
+            TestHarness.True(
+                !methods.Any(method => method.Contains("consume", StringComparison.OrdinalIgnoreCase)),
+                "reading reset credits must not redeem them");
+        });
+
         await TestHarness.RunAsync("codex provider reports signed-out account", async () => {
             using var temp = new TempDirectory();
             var launch = FakeLaunch("error", out _);
@@ -114,7 +179,7 @@ internal static class CodexTransportTests {
         });
     }
 
-    private static CodexLaunch FakeLaunch(string mode, out string pidFile) {
+    private static CodexLaunch FakeLaunch(string mode, out string pidFile, string? methodsFile = null) {
         pidFile = Path.Combine(Path.GetTempPath(), "toki-fake-" + Guid.NewGuid().ToString("N") + ".pid");
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("process path is unavailable");
         var arguments = new List<string>();
@@ -126,6 +191,9 @@ internal static class CodexTransportTests {
             ["TOKI_FAKE_MODE"] = mode,
             ["TOKI_FAKE_PID_FILE"] = pidFile
         };
+        if (methodsFile is not null) {
+            environment["TOKI_FAKE_METHODS_FILE"] = methodsFile;
+        }
         return new CodexLaunch(executable, arguments, "fake", environment);
     }
 

@@ -23,7 +23,20 @@ internal static class ApiContractTests {
         TestHarness.Run("api contract provider snapshot properties", () => {
             TestHarness.True(typeof(ProviderSnapshot).IsSealed, "ProviderSnapshot should be sealed");
             var properties = typeof(ProviderSnapshot).GetProperties().Select(property => property.Name).OrderBy(name => name);
-            TestHarness.Equal("CheckedAt,Detail,Error,Id,Name,Windows", string.Join(",", properties));
+            TestHarness.Equal("CheckedAt,Detail,Error,Id,Name,ResetCredits,Windows", string.Join(",", properties));
+        });
+
+        TestHarness.Run("api contract reset credits shape", () => {
+            TestHarness.True(typeof(CodexResetCredits).IsSealed, "CodexResetCredits should be sealed");
+            var properties = typeof(CodexResetCredits).GetProperties().Select(property => property.Name).OrderBy(name => name);
+            TestHarness.Equal("Count,Expirations", string.Join(",", properties));
+            TestHarness.Equal(typeof(int), typeof(CodexResetCredits).GetProperty("Count")!.PropertyType);
+            TestHarness.Equal(
+                typeof(IReadOnlyList<DateTimeOffset?>),
+                typeof(CodexResetCredits).GetProperty("Expirations")!.PropertyType);
+            TestHarness.Equal(
+                typeof(CodexResetCredits),
+                typeof(ProviderSnapshot).GetProperty("ResetCredits")!.PropertyType);
         });
 
         TestHarness.Run("api contract usage reader signature", () => {

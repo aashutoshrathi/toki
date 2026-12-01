@@ -6,6 +6,7 @@ internal static class FakeAppServer {
     internal static async Task RunAsync() {
         var mode = Environment.GetEnvironmentVariable("TOKI_FAKE_MODE") ?? "normal";
         var pidFile = Environment.GetEnvironmentVariable("TOKI_FAKE_PID_FILE");
+        var methodsFile = Environment.GetEnvironmentVariable("TOKI_FAKE_METHODS_FILE");
         if (!string.IsNullOrEmpty(pidFile)) {
             File.WriteAllText(pidFile, Environment.ProcessId.ToString());
         }
@@ -39,6 +40,9 @@ internal static class FakeAppServer {
                 continue;
             }
             var method = root.TryGetProperty("method", out var methodElement) ? methodElement.GetString() : null;
+            if (method is not null && !string.IsNullOrEmpty(methodsFile)) {
+                File.AppendAllText(methodsFile, method + "\n");
+            }
             switch (method) {
                 case "initialize":
                     Console.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"userAgent\":\"fake\"}}");
@@ -47,7 +51,7 @@ internal static class FakeAppServer {
                     if (mode == "error") {
                         Console.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32600,\"message\":\"codex account authentication required to read rate limits\"}}");
                     } else {
-                        Console.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"rateLimitsByLimitId\":{\"codex\":{\"planType\":\"pro\",\"primary\":{\"usedPercent\":25,\"resetsAt\":1893456000,\"windowDurationMins\":300},\"secondary\":{\"usedPercent\":80,\"resetsAt\":1893542400,\"windowDurationMins\":10080}}}}}");
+                        Console.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + RateLimitsResult(mode) + "}");
                     }
                     break;
                 case "account/read":
@@ -58,5 +62,14 @@ internal static class FakeAppServer {
                     break;
             }
         }
+    }
+
+    private static string RateLimitsResult(string mode) {
+        const string limits = "\"rateLimitsByLimitId\":{\"codex\":{\"planType\":\"pro\",\"primary\":{\"usedPercent\":25,\"resetsAt\":1893456000,\"windowDurationMins\":300},\"secondary\":{\"usedPercent\":80,\"resetsAt\":1893542400,\"windowDurationMins\":10080}}}";
+        return mode switch {
+            "no-credits" => "{" + limits + "}",
+            "partial-credits" => "{" + limits + ",\"rateLimitResetCredits\":{\"availableCount\":3,\"credits\":[{\"id\":\"known\",\"status\":\"available\",\"expiresAt\":1893456000}]}}",
+            _ => "{" + limits + ",\"rateLimitResetCredits\":{\"availableCount\":2,\"credits\":[{\"id\":\"soon\",\"status\":\"available\",\"expiresAt\":1893456000},{\"id\":\"never\",\"status\":\"available\",\"expiresAt\":null}]}}"
+        };
     }
 }

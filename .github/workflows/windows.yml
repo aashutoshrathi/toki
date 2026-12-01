@@ -33,7 +33,7 @@ jobs:
     name: Build, test and package
     runs-on: windows-latest
     env:
-      PREVIEW_VERSION: 4.0.0-preview.6
+      PREVIEW_VERSION: 4.0.0-preview.7
     steps:
       - name: Checkout
         uses: actions/checkout@v4

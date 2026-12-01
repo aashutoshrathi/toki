@@ -61,7 +61,7 @@ internal sealed partial class MainForm : Form {
         MinimumSize = new Size(760, 600);
         Name = "TokiMainForm";
         StartPosition = FormStartPosition.CenterScreen;
-        Text = "Toki - Windows Preview 4.0.0-preview.6";
+        Text = "Toki - Windows Preview 4.0.0-preview.7";
 
         _brandIcon = BrandIcon.Load();
         _brandImage = _brandIcon.ToBitmap();
@@ -430,9 +430,10 @@ internal sealed partial class MainForm : Form {
         }
 
         _cardsPanel.RowCount = (snapshots.Count + columns - 1) / columns;
-        _cardsPanel.Height = _cardsPanel.RowCount * LogicalToDeviceUnits(326);
+        var rowHeight = LogicalToDeviceUnits(snapshots.Max(ProviderCard.PreferredRowHeight));
+        _cardsPanel.Height = _cardsPanel.RowCount * rowHeight;
         for (var row = 0; row < _cardsPanel.RowCount; row++) {
-            _cardsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, LogicalToDeviceUnits(326)));
+            _cardsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, rowHeight));
         }
         for (var index = 0; index < snapshots.Count; index++) {
             var card = new ProviderCard(DisplaySnapshot(snapshots[index])) {

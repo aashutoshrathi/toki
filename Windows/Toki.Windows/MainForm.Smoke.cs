@@ -11,22 +11,30 @@ internal sealed partial class MainForm {
     private void StartSmokeTest() {
         Require(!Visible && _flyout.Visible != _background, "Startup visibility must respect --background.");
         VerifyStartupRegistration();
-        RenderSnapshots(new[] {
-            new ProviderSnapshot("claude-code", "Claude Code", "Offline fixture", new[] {
-                new QuotaWindow("5h", 25, DateTimeOffset.UtcNow.AddHours(2)),
-                new QuotaWindow("7d", 80, DateTimeOffset.UtcNow.AddDays(3))
-            }, null, DateTimeOffset.UtcNow),
-            new ProviderSnapshot("codex", "Codex", "Offline fixture", new[] {
-                new QuotaWindow("5h", 40, DateTimeOffset.UtcNow.AddHours(4)),
-                new QuotaWindow("7d", 15, DateTimeOffset.UtcNow.AddDays(6))
-            }, null, DateTimeOffset.UtcNow)
-        });
+        RenderSnapshots(SmokeSnapshots());
         _statusLabel.Text = "Smoke test fixtures - not live usage.";
         ShowFlyout();
         Require(!Visible, "Startup must not show the full dashboard.");
         _smokeTimer = new System.Windows.Forms.Timer { Interval = 400 };
         _smokeTimer.Tick += (_, _) => RunSmokeStep();
         _smokeTimer.Start();
+    }
+
+    private static ProviderSnapshot[] SmokeSnapshots() {
+        var now = DateTimeOffset.UtcNow;
+        var firstExpiry = new DateTimeOffset(now.Year, now.Month, now.Day, 9, 30, 0, now.Offset).AddDays(2);
+        return [
+            new ProviderSnapshot("claude-code", "Claude Code", "Offline fixture", new[] {
+                new QuotaWindow("5h", 25, now.AddHours(2)),
+                new QuotaWindow("7d", 80, now.AddDays(3))
+            }, null, now),
+            new ProviderSnapshot("codex", "Codex", "Offline fixture", new[] {
+                new QuotaWindow("5h", 40, now.AddHours(4)),
+                new QuotaWindow("7d", 15, now.AddDays(6))
+            }, null, now) {
+                ResetCredits = new CodexResetCredits(3, new DateTimeOffset?[] { firstExpiry, null, firstExpiry.AddDays(4) })
+            }
+        ];
     }
 
     private void RunSmokeStep() {
@@ -61,6 +69,7 @@ internal sealed partial class MainForm {
                 Size = previousSize;
                 PerformLayout();
                 Require(_cardsPanel.ColumnCount == 2, "Wide windows must show providers side by side.");
+                VerifyResetCredits();
                 SaveSmokeImage(this, "TOKI_SMOKE_SCREENSHOT");
                 Close();
                 Require(!IsDisposed && !Visible, "Dashboard X must hide to tray rather than exit.");
@@ -155,6 +164,70 @@ internal sealed partial class MainForm {
         Require(_latestSnapshots.Single().Detail == "private@example.test", "Privacy must preserve the original provider data.");
         using var settings = new SettingsDialog(new AppSettings(ClaudeConfigDirectory: @"C:\private", HideSensitiveInfo: true), false);
         Require(Descendants(settings).OfType<TextBox>().All(t => t.UseSystemPasswordChar), "Private settings paths must be masked.");
+    }
+
+    private void VerifyResetCredits() {
+        var now = DateTimeOffset.UtcNow;
+        var firstExpiry = new DateTimeOffset(now.Year, now.Month, now.Day, 9, 30, 0, now.Offset).AddDays(2);
+        RenderSnapshots([
+            new ProviderSnapshot("codex", "Codex", "Offline fixture", [new QuotaWindow("5h", 40, now.AddHours(4))], null, now) {
+                ResetCredits = new CodexResetCredits(3, new DateTimeOffset?[] { firstExpiry, null, firstExpiry.AddDays(4) })
+            },
+            new ProviderSnapshot("claude-code", "Claude Code", "Offline fixture", [new QuotaWindow("5h", 25, now.AddHours(2))], null, now)
+        ]);
+        PerformLayout();
+        var codex = Descendants(_cardsPanel).OfType<ProviderCard>().Single(card => card.Name == "codexProviderCard");
+        var reset = Descendants(codex).OfType<ResetCreditsView>().Single();
+        Require(reset.Visible, "Codex reset credits must be visible on the dashboard.");
+        var labels = Descendants(reset).OfType<Label>().ToArray();
+        Require(labels.Any(label => label.Text == "Reset credits"), "Reset credits must be labelled.");
+        Require(labels.Any(label => label.Text == "3 available"), "The reset credit count must be shown.");
+        Require(labels.Any(label => label.Text == $"expires {firstExpiry.ToLocalTime():ddd, MMM d, h:mm tt} (local)"), "A known reset credit expiry must be shown in local time.");
+        Require(labels.Any(label => label.Text == "no expiry reported"), "A missing reset credit expiry must be stated.");
+        Require(labels.Count(label => label.Text.StartsWith("Credit ", StringComparison.Ordinal)) == 3, "Each reset credit must have its own row.");
+        foreach (var label in labels) {
+            Require(label.Visible, $"Reset credit text '{label.Text}' must be visible.");
+            for (Control? child = label; child?.Parent is { } parent; child = parent) {
+                Require(parent.ClientRectangle.Contains(child.Bounds), $"Reset credit text '{label.Text}' must not be clipped.");
+            }
+        }
+        var claude = Descendants(_cardsPanel).OfType<ProviderCard>().Single(card => card.Name == "claude-codeProviderCard");
+        Require(!Descendants(claude).OfType<ResetCreditsView>().Any(), "Providers without reset credit data must not show the section.");
+
+        RenderSnapshots([
+            new ProviderSnapshot("codex", "Codex", "Offline fixture", [new QuotaWindow("5h", 40, now.AddHours(4))], null, now) {
+                ResetCredits = new CodexResetCredits(0, [])
+            }
+        ]);
+        PerformLayout();
+        var zero = Descendants(_cardsPanel).OfType<ResetCreditsView>().Single();
+        var zeroLabels = Descendants(zero).OfType<Label>().ToArray();
+        Require(zeroLabels.Any(label => label.Text == "None available"), "Zero reset credits must be stated plainly.");
+        Require(!zeroLabels.Any(label => label.Text.StartsWith("Credit ", StringComparison.Ordinal)), "Zero reset credits must not list rows.");
+
+        RenderSnapshots([
+            new ProviderSnapshot("codex", "Codex", "Offline fixture", [new QuotaWindow("5h", 40, now.AddHours(4))], "Test connection error - no quota available.", now) {
+                ResetCredits = new CodexResetCredits(2, new DateTimeOffset?[] { firstExpiry, null })
+            }
+        ]);
+        PerformLayout();
+        Require(!Descendants(_cardsPanel).OfType<ResetCreditsView>().Any(), "A failed provider must not show stale reset credits.");
+
+        var manyExpiries = Enumerable.Range(0, 5000).Select(index => (DateTimeOffset?)firstExpiry.AddMinutes(index)).ToArray();
+        RenderSnapshots([
+            new ProviderSnapshot("codex", "Codex", "Offline fixture", [new QuotaWindow("5h", 40, now.AddHours(4))], null, now) {
+                ResetCredits = new CodexResetCredits(5000, manyExpiries)
+            }
+        ]);
+        PerformLayout();
+        var huge = Descendants(_cardsPanel).OfType<ResetCreditsView>().Single();
+        var hugeLabels = Descendants(huge).OfType<Label>().ToArray();
+        Require(hugeLabels.Count(label => label.Text.StartsWith("Credit ", StringComparison.Ordinal)) == ResetCreditPresentation.MaxListedCredits, "Huge reset credit inventories must list a bounded number of rows.");
+        Require(hugeLabels.Any(label => label.Text == $"+ {5000 - ResetCreditPresentation.MaxListedCredits:N0} more credits not listed"), "Huge reset credit inventories must state how many are not listed.");
+        Require(huge.Height <= LogicalToDeviceUnits(220), "Huge reset credit inventories must not expand the card without limit.");
+
+        RenderSnapshots(SmokeSnapshots());
+        PerformLayout();
     }
 
     private static void VerifyStartupRegistration() {

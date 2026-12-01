@@ -14,6 +14,7 @@
   <ItemGroup>
     <ProjectReference Include="../Toki.Core/Toki.Core.csproj" />
     <Compile Include="../Toki.Windows/FlyoutPlacement.cs" Link="FlyoutPlacement.cs" />
+    <Compile Include="../Toki.Windows/ResetCreditPresentation.cs" Link="ResetCreditPresentation.cs" />
   </ItemGroup>
 
 </Project>

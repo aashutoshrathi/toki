@@ -15,6 +15,8 @@ ClaudeCredentialTests.Run();
 ClaudeUsageParserTests.Run();
 await ClaudeProviderTests.RunAsync();
 CodexParserTests.Run();
+CodexResetCreditTests.Run();
+ResetCreditPresentationTests.Run();
 CodexBinaryTests.Run();
 await CodexTransportTests.RunAsync();
 await UsageReaderTests.RunAsync();

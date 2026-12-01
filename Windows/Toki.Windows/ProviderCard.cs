@@ -3,17 +3,26 @@ using Toki.Core;
 namespace Toki.Windows;
 
 internal sealed class ProviderCard : UserControl {
+    private const int NameHeight = 36;
+    private const int DetailHeight = 38;
+    private const int FooterHeight = 26;
+    private const int CardPadding = 18;
+    private const int CardMargin = 8;
+    private const int WindowRowHeight = 82;
+    private const int EmptyContentHeight = 40;
+    private const int MinimumCardHeight = 310;
+
     internal ProviderCard(ProviderSnapshot snapshot) {
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         AccessibleName = $"{snapshot.Name} usage";
         DoubleBuffered = true;
         BackColor = Theme.Card;
-        Height = 310;
-        Margin = new Padding(8);
+        Height = MinimumCardHeight;
+        Margin = new Padding(CardMargin);
         MinimumSize = new Size(300, 280);
         Name = $"{snapshot.Id}ProviderCard";
-        Padding = new Padding(18);
+        Padding = new Padding(CardPadding);
 
         var layout = new BufferedTable {
             BackColor = Theme.Card,
@@ -22,10 +31,10 @@ internal sealed class ProviderCard : UserControl {
             RowCount = 4
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, NameHeight));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, DetailHeight));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, FooterHeight));
 
         var nameLabel = Theme.CreateLabel(snapshot.Name, 15, Theme.Text, true);
         nameLabel.Dock = DockStyle.Fill;
@@ -53,7 +62,7 @@ internal sealed class ProviderCard : UserControl {
                 TextAlign = ContentAlignment.MiddleLeft
             });
         } else {
-            content.Controls.Add(CreateWindowsPanel(snapshot.Windows));
+            content.Controls.Add(CreateContent(snapshot));
         }
         layout.Controls.Add(content, 0, 2);
 
@@ -76,47 +85,65 @@ internal sealed class ProviderCard : UserControl {
         e.Graphics.DrawPath(pen, path);
     }
 
-    private static Control CreateWindowsPanel(IReadOnlyList<QuotaWindow> windows) {
-        if (windows.Count == 0) {
-            return new Label {
-                AutoSize = false,
-                Dock = DockStyle.Fill,
-                Font = new Font("Segoe UI", 10, FontStyle.Regular, GraphicsUnit.Point),
-                ForeColor = Theme.MutedText,
-                Text = "No usage windows were reported.",
-                TextAlign = ContentAlignment.MiddleLeft
-            };
-        }
+    internal static int PreferredRowHeight(ProviderSnapshot snapshot) {
+        var cardHeight = NameHeight + DetailHeight + FooterHeight + CardPadding * 2 + ContentHeight(snapshot);
+        return Math.Max(MinimumCardHeight, cardHeight) + CardMargin * 2;
+    }
 
+    private static int ContentHeight(ProviderSnapshot snapshot) {
+        if (!string.IsNullOrWhiteSpace(snapshot.Error)) {
+            return EmptyContentHeight;
+        }
+        var height = snapshot.Windows.Count == 0 ? EmptyContentHeight : snapshot.Windows.Count * WindowRowHeight;
+        return snapshot.ResetCredits is { } credits ? height + ResetCreditsView.MeasureHeight(credits) : height;
+    }
+
+    private static Control CreateContent(ProviderSnapshot snapshot) {
         var panel = new TableLayoutPanel {
             AutoScroll = true,
             BackColor = Theme.Card,
             ColumnCount = 1,
             Dock = DockStyle.Fill,
             Margin = new Padding(0),
-            RowCount = windows.Count
+            RowCount = 0
         };
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-        for (var index = 0; index < windows.Count; index++) {
-            var window = windows[index];
-            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 82));
-            if (!double.IsFinite(window.UsedPercent)) {
-                panel.Controls.Add(new Label {
-                    AutoSize = false,
-                    Dock = DockStyle.Fill,
-                    Font = new Font("Segoe UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point),
-                    ForeColor = Theme.Error,
-                    Text = $"{window.Label}: invalid usage data",
-                    TextAlign = ContentAlignment.MiddleLeft
-                }, 0, index);
-                continue;
+        if (snapshot.Windows.Count == 0) {
+            AddRow(panel, CreateMessage("No usage windows were reported.", Theme.MutedText, 10), EmptyContentHeight);
+        } else {
+            foreach (var window in snapshot.Windows) {
+                AddRow(panel, CreateWindowRow(window), WindowRowHeight);
             }
-
-            panel.Controls.Add(new QuotaWindowView(window) { Dock = DockStyle.Top }, 0, index);
+        }
+        if (snapshot.ResetCredits is { } credits) {
+            AddRow(panel, new ResetCreditsView(snapshot.Id, credits) { Dock = DockStyle.Top }, ResetCreditsView.MeasureHeight(credits));
         }
 
         return panel;
+    }
+
+    private static Control CreateWindowRow(QuotaWindow window) {
+        return double.IsFinite(window.UsedPercent)
+            ? new QuotaWindowView(window) { Dock = DockStyle.Top }
+            : CreateMessage($"{window.Label}: invalid usage data", Theme.Error);
+    }
+
+    private static Label CreateMessage(string text, Color color, float fontSize = 9.5f) {
+        return new Label {
+            AutoSize = false,
+            Dock = DockStyle.Fill,
+            Font = new Font("Segoe UI", fontSize, FontStyle.Regular, GraphicsUnit.Point),
+            ForeColor = color,
+            Text = text,
+            TextAlign = ContentAlignment.MiddleLeft
+        };
+    }
+
+    private static void AddRow(TableLayoutPanel panel, Control control, int height) {
+        var row = panel.RowCount++;
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        panel.Controls.Add(control, 0, row);
     }
 }
 
