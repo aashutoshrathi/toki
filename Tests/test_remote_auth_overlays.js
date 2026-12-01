@@ -42,6 +42,7 @@ assert.equal(ctx.mpAgent, null);
 assert.equal(ctx.TOKEN, "");
 assert.equal(nodes["#paircontrols"].hidden, false);
 assert.equal(nodes["#paircode"].focused, true);
+assert.equal(nodes["#legacyauth"].hidden, true, "pairing must hide the legacy opt-in");
 assert.deepEqual(removedKeys, ["toki.legacyAuth"], "locking must drop the legacy opt-in");
 
 // The legacy opt-in is offered instead of locking the user out, and it keeps the session: only
@@ -63,8 +64,10 @@ assert.equal(nodes["#legacyauth"].hidden, false, "the legacy opt-in must be offe
 assert.equal(nodes["#paircontrols"].hidden, true, "the code entry is not needed for the opt-in");
 assert.equal(ctx.TOKEN, "session", "the legacy prompt must not clear the session");
 
-// A transient failure can raise the prompt on a current server. Once Bearer works again the
-// overlay must go away instead of blocking a working app.
+// A transient failure can raise the prompt on a current server. The transport probe clears the
+// flag as soon as Bearer answers, so the overlay must be dismissed from its own visibility, not
+// from the flag.
+ctx.legacyAuthRequired = false;
 ctx.setConnected(true);
 assert.equal(nodes["#legacyauth"].hidden, true, "a recovered Bearer session must dismiss the prompt");
 assert.equal(classes.has("locked"), false, "a recovered Bearer session must unlock the app");

@@ -179,6 +179,7 @@ function corsEnforcingFetch(pageOrigin, onRequest) {
 // Instantiate the page's transport with the globals it expects, and report whether it fell back.
 function pageTransport(apiBase, token, fetchImpl) {
   let lockedOut = false;
+  let prompted = false;
   const build = new Function(
     "API_BASE",
     "TOKEN",
@@ -187,12 +188,15 @@ function pageTransport(apiBase, token, fetchImpl) {
     "started",
     "navigator",
     "LEGACY_AUTH_KEY",
-    `${transport}\nconnectionState = "connected";\nreturn { api, get legacy() { return tokenTransport === "query"; }, get legacyRequired() { return legacyAuthRequired; }, set legacyRequired(value) { legacyAuthRequired = value; } };`
+    "showLegacyAuthPrompt",
+    `${transport}\nconnectionState = "connected";\nreturn { api, grantLegacyAuth, get legacy() { return tokenTransport === "query"; }, get legacyRequired() { return legacyAuthRequired; }, set legacyRequired(value) { legacyAuthRequired = value; } };`
   );
   const mod = build(apiBase, token, fetchImpl, () => {
     lockedOut = true;
-  }, true, { onLine: true }, "toki.legacyAuth");
-  return { mod, lockedOut: () => lockedOut };
+  }, true, { onLine: true }, "toki.legacyAuth", () => {
+    prompted = true;
+  });
+  return { mod, lockedOut: () => lockedOut, prompted: () => prompted };
 }
 
 // The hosted origin the server is built to allow. Requests from it are genuinely cross-origin.
@@ -221,7 +225,7 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       requested.push(String(url));
       return transportFetch(url, options);
     };
-    const { mod, lockedOut } = pageTransport(apiBase, paired.token, fetchImpl);
+    const { mod, lockedOut, prompted } = pageTransport(apiBase, paired.token, fetchImpl);
     let agents;
     try {
       agents = await mod.api("/api/agents");
@@ -233,15 +237,22 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       // The header was refused while the server answered. That is not proof, so nothing may go
       // into a URL until the user opts in.
       assert.equal(mod.legacy, false, `${name}: the page fell back before the user opted in`);
+      assert.equal(prompted(), true, `${name}: the page should have offered the legacy opt-in`);
       assert.deepEqual(
         requested.filter(url => url.includes("token=")),
         [],
         `${name}: the session token leaked before the opt-in`
       );
+      const tab = "check-tab";
+      globalThis.sessionStorage = {
+        getItem: key => (key === "toki.tab" ? tab : null),
+        setItem() {},
+        removeItem() {},
+      };
       globalThis.localStorage = {
         getItem: key =>
           key === "toki.legacyAuth"
-            ? JSON.stringify({ host: apiBase, session: paired.token })
+            ? JSON.stringify({ tab, host: apiBase, session: paired.token })
             : null,
         setItem() {},
         removeItem() {},
@@ -250,6 +261,7 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
         agents = await mod.api("/api/agents");
       } finally {
         delete globalThis.localStorage;
+        delete globalThis.sessionStorage;
       }
     }
 
@@ -346,69 +358,93 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       }
       return new Response(JSON.stringify({ error: "bad token" }), { status: 403 });
     };
-    const { mod } = pageTransport("http://127.0.0.1:1", "session", fetchImpl);
+    // localStorage is shared by every tab; sessionStorage is not. Consent must live in the
+    // shared store but only count for the tab that granted it.
+    const shared = new Map();
+    const tabStorage = tab => ({
+      local: {
+        getItem: key => (shared.has(key) ? shared.get(key) : null),
+        setItem: (key, value) => shared.set(key, String(value)),
+        removeItem: key => shared.delete(key),
+      },
+      session: {
+        getItem: key => (key === "toki.tab" ? tab : null),
+        setItem() {},
+        removeItem() {},
+      },
+    });
+    const useTab = tab => {
+      globalThis.localStorage = tab.local;
+      globalThis.sessionStorage = tab.session;
+    };
+
+    const tabA = tabStorage("tab-a");
+    useTab(tabA);
+    const a = pageTransport("http://127.0.0.1:1", "session", fetchImpl);
     try {
-      await mod.api("/api/agents");
+      await a.mod.api("/api/agents");
     } catch {}
-    assert.equal(mod.legacy, false, "a refused header is not proof of a legacy server");
+    assert.equal(a.mod.legacy, false, "a refused header is not proof of a legacy server");
     assert.deepEqual(
       requested.filter(url => url.includes("token=")),
       [],
       "the session token must not be in a URL before the user opts in"
     );
 
-    // Only the explicit opt-in may switch to the query transport, and it is bound to this
-    // connection and this session.
-    const consent = JSON.stringify({ host: "http://127.0.0.1:1", session: "session" });
-    globalThis.localStorage = {
-      getItem: key => (key === "toki.legacyAuth" ? consent : null),
-      setItem() {},
-      removeItem() {},
-    };
+    // Consent for another session or another Mac must not count either.
+    shared.set("toki.legacyAuth", JSON.stringify({ tab: "tab-a", host: "http://127.0.0.1:1", session: "another" }));
     try {
-      // Consent for another session or another Mac must not count.
-      globalThis.localStorage.getItem = key =>
-        key === "toki.legacyAuth"
-          ? JSON.stringify({ host: "http://127.0.0.1:1", session: "another-session" })
-          : null;
-      try {
-        await mod.api("/api/agents");
-      } catch {}
-      assert.equal(mod.legacy, false, "consent for another session must not enable the fallback");
+      await a.mod.api("/api/agents");
+    } catch {}
+    assert.equal(a.mod.legacy, false, "consent for another session must not enable the fallback");
 
-      globalThis.localStorage.getItem = key =>
-        key === "toki.legacyAuth"
-          ? JSON.stringify({ host: "http://127.0.0.1:2", session: "session" })
-          : null;
-      try {
-        await mod.api("/api/agents");
-      } catch {}
-      assert.equal(mod.legacy, false, "consent for another Mac must not enable the fallback");
+    shared.set("toki.legacyAuth", JSON.stringify({ tab: "tab-a", host: "http://127.0.0.1:2", session: "session" }));
+    try {
+      await a.mod.api("/api/agents");
+    } catch {}
+    assert.equal(a.mod.legacy, false, "consent for another Mac must not enable the fallback");
 
-      globalThis.localStorage.getItem = key => (key === "toki.legacyAuth" ? consent : null);
-      const agents = await mod.api("/api/agents");
-      assert.ok(Array.isArray(agents), "the opted-in legacy transport should read agents");
-      assert.equal(mod.legacy, true, "the opt-in should switch to the query transport");
-      assert.ok(
-        requested.some(url => url.includes("token=")),
-        "the opt-in should use the query token"
-      );
+    // The tab that opts in may use the query transport.
+    shared.delete("toki.legacyAuth");
+    a.mod.grantLegacyAuth();
+    const agents = await a.mod.api("/api/agents");
+    assert.ok(Array.isArray(agents), "the opted-in legacy transport should read agents");
+    assert.equal(a.mod.legacy, true, "the opt-in should switch to the query transport");
+    assert.ok(
+      requested.some(url => url.includes("token=")),
+      "the opt-in should use the query token"
+    );
 
-      // Revoking the opt-in must stop the query transport at once, even though it is cached.
-      const leakedBefore = requested.filter(url => url.includes("token=")).length;
-      globalThis.localStorage.getItem = () => null;
-      try {
-        await mod.api("/api/agents");
-      } catch {}
-      assert.equal(mod.legacy, false, "revoking the opt-in must drop the query transport");
-      assert.equal(
-        requested.filter(url => url.includes("token=")).length,
-        leakedBefore,
-        "a revoked opt-in must not keep sending the token in URLs"
-      );
-    } finally {
-      delete globalThis.localStorage;
-    }
+    // A second tab restores the same paired session but never opted in itself.
+    const leakedBefore = requested.filter(url => url.includes("token=")).length;
+    const tabB = tabStorage("tab-b");
+    useTab(tabB);
+    const b = pageTransport("http://127.0.0.1:1", "session", fetchImpl);
+    try {
+      await b.mod.api("/api/agents");
+    } catch {}
+    assert.equal(b.mod.legacy, false, "a second tab must not inherit the opt-in");
+    assert.equal(
+      requested.filter(url => url.includes("token=")).length,
+      leakedBefore,
+      "a second tab must not send the session token in a URL"
+    );
+
+    // Revoking the opt-in must stop the query transport at once, even though it is cached.
+    useTab(tabA);
+    shared.delete("toki.legacyAuth");
+    try {
+      await a.mod.api("/api/agents");
+    } catch {}
+    assert.equal(a.mod.legacy, false, "revoking the opt-in must drop the query transport");
+    assert.equal(
+      requested.filter(url => url.includes("token=")).length,
+      leakedBefore,
+      "a revoked opt-in must not keep sending the token in URLs"
+    );
+
+    delete globalThis.localStorage;
+    delete globalThis.sessionStorage;
     console.log("ok  a refused header waits for the explicit legacy opt-in");
   }
 
@@ -420,13 +456,14 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
         status: 403,
         headers: { "Content-Type": "application/json" },
       });
-    const { mod, lockedOut } = pageTransport("http://127.0.0.1:1", "expired", fetchImpl);
+    const { mod, lockedOut, prompted } = pageTransport("http://127.0.0.1:1", "expired", fetchImpl);
     mod.legacyRequired = true;
     try {
       await mod.api("/api/agents");
     } catch {}
     assert.equal(mod.legacyRequired, false, "a Bearer response must clear the stale prompt");
     assert.equal(lockedOut(), true, "an expired session must return to pairing");
+    assert.equal(prompted(), false, "an expired session must not show the legacy prompt");
     console.log("ok  a stale legacy prompt does not block re-pairing");
   }
 

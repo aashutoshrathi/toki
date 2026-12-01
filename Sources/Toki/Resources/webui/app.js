@@ -183,6 +183,7 @@ let authGeneration = 0;
 // Set when the header was refused while the server answered: consistent with a server that
 // predates Bearer, but also with a connection reset. Only the user may settle it.
 let legacyAuthRequired = false;
+const TAB_KEY = "toki.tab";
 let connectionState = "reconnecting";
 const HEARTBEAT_TIMEOUT_MS = 3000;
 const GET_TIMEOUT_MS = 8000;
@@ -272,26 +273,48 @@ function connectionIdentity() {
   }
 }
 
-// The user's explicit choice, remembered for this connection and this session only. Nothing else
-// may put the session token in a URL: a refused header is not proof, because a connection reset
-// looks the same.
+// The user's explicit choice, remembered for this tab, this connection and this session only.
+// Nothing else may put the session token in a URL: a refused header is not proof, because a
+// connection reset looks the same.
 function legacyAuthEnabled() {
   try {
     if (typeof localStorage === "undefined") return false;
+    const tab = tabIdentity();
+    if (!tab) return false;
     const raw = localStorage.getItem(LEGACY_AUTH_KEY);
     if (!raw) return false;
     const record = JSON.parse(raw);
-    return !!record && record.host === connectionIdentity() && record.session === TOKEN;
+    return !!record
+      && record.tab === tab
+      && record.host === connectionIdentity()
+      && record.session === TOKEN;
   } catch (e) {
     return false;
   }
 }
 
+// sessionStorage is per tab, so consent granted in one tab never covers another one that
+// restored the same paired session from localStorage.
+function tabIdentity() {
+  try {
+    let id = sessionStorage.getItem(TAB_KEY);
+    if (!id) {
+      id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      sessionStorage.setItem(TAB_KEY, id);
+    }
+    return id;
+  } catch (e) {
+    return "";
+  }
+}
+
 function grantLegacyAuth() {
   try {
+    const tab = tabIdentity();
+    if (!tab) return;
     localStorage.setItem(
       LEGACY_AUTH_KEY,
-      JSON.stringify({ host: connectionIdentity(), session: TOKEN })
+      JSON.stringify({ tab, host: connectionIdentity(), session: TOKEN })
     );
   } catch (e) {}
 }
@@ -308,8 +331,6 @@ async function resolveTokenTransport(generation, scope) {
     // server understands Bearer. A 403 then means the token is bad or expired -- not that the
     // header is unsupported -- so the token must never be retried in the URL.
     await tokenedRequest("/api/agents", undefined, false, scope);
-    // The header reached the server, so any earlier legacy prompt was a false alarm.
-    legacyAuthRequired = false;
     if (generation == authGeneration) tokenTransport = "header";
     return tokenTransport;
   } catch (rejected) {
@@ -476,8 +497,9 @@ let connectionEpoch = 0;
 function setConnected(ok) {
   if (ok) {
     connectionState = "connected";
-    // The header worked, so the earlier refusal was not an older server after all.
-    if (legacyAuthRequired) dismissLegacyAuthPrompt();
+    // The header worked, so a legacy prompt raised earlier was a false alarm. Dismiss it even
+    // though the transport probe may already have cleared the flag.
+    if (!$("#legacyauth").hidden) dismissLegacyAuthPrompt();
     $("#conn").hidden = true;
   } else if (!document.body.classList.contains("locked")) {
     connectionState = "reconnecting";
