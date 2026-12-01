@@ -4357,9 +4357,13 @@ class Handler(BaseHTTPRequestHandler):
     def _gate(self):
         """Reject the request unless the peer and the Host it asked for are both permitted."""
         xff = self._forwarded_for_values()
-        if ACCESS_POLICY not in ("any", "tunnel") and self._has_proxy_headers():
-            forwarded, valid = parse_forwarded_for(xff)
-            if not valid or forwarded is None:
+        if ACCESS_POLICY not in ("any", "tunnel"):
+            if xff is not None:
+                forwarded, valid = parse_forwarded_for(xff)
+                if not valid or forwarded is None:
+                    self._json({"error": "not reachable from this network"}, 403)
+                    return False
+            elif self._has_proxy_headers():
                 self._json({"error": "not reachable from this network"}, 403)
                 return False
         if not request_allowed(self.client_address[0], xff):
@@ -4442,9 +4446,6 @@ class Handler(BaseHTTPRequestHandler):
             host = split_host(self.headers.get("Host")).lower().rstrip(".")
             if host.endswith(".trycloudflare.com"):
                 return "https"
-            if host.endswith(".ts.net"):
-                # Tailscale Serve supports both HTTPS (sends X-Forwarded-Proto) and plain HTTP (omits it).
-                return None
         return "http"
 
     def _pair(self, q):

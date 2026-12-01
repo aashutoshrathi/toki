@@ -2515,11 +2515,12 @@ class RemoteControlHardeningTests(unittest.TestCase):
             self.assertFalse(h1._gate())
             self.assertEqual(c1["code"], 403)
 
-            # Present but empty/whitespace X-Forwarded-For on wire fails closed.
-            for empty_val in ("", "   "):
-                h2, c2 = make_handler([("Host", "mac.ts.net"), ("X-Forwarded-For", empty_val)])
-                self.assertFalse(h2._gate())
-                self.assertEqual(c2["code"], 403)
+            # Present but empty/whitespace X-Forwarded-For on wire fails closed for loopback and non-loopback peers.
+            for peer in ("127.0.0.1", "100.64.0.1"):
+                for empty_val in ("", "   "):
+                    h2, c2 = make_handler([("Host", "mac.ts.net"), ("X-Forwarded-For", empty_val)], peer=peer)
+                    self.assertFalse(h2._gate())
+                    self.assertEqual(c2["code"], 403)
 
             # Proxy marker header without X-Forwarded-For fails closed.
             h3, c3 = make_handler([("Host", "mac.ts.net"), ("X-Forwarded-Proto", "https")])
@@ -2552,8 +2553,9 @@ class RemoteControlHardeningTests(unittest.TestCase):
         # HTTPS Tailscale Serve sends X-Forwarded-Proto: https -> rejects http Origin, accepts https.
         self.assertEqual(post_status([("Host", "mac.ts.net"), ("X-Forwarded-Proto", "https"), ("Origin", "http://mac.ts.net")]), 403)
         self.assertEqual(post_status([("Host", "mac.ts.net"), ("X-Forwarded-Proto", "https"), ("Origin", "https://mac.ts.net")]), 200)
-        # Plain HTTP Tailscale Serve omits X-Forwarded-Proto -> allows http Origin on .ts.net.
+        # Plain HTTP Tailscale Serve omits X-Forwarded-Proto -> allows http Origin, rejects https Origin.
         self.assertEqual(post_status([("Host", "mac.ts.net:8765"), ("Origin", "http://mac.ts.net:8765")]), 200)
+        self.assertEqual(post_status([("Host", "mac.ts.net:8765"), ("Origin", "https://mac.ts.net:8765")]), 403)
         # Cloudflare Quick Tunnel is always HTTPS.
         self.assertEqual(post_status([("Host", "abc.trycloudflare.com"), ("Origin", "http://abc.trycloudflare.com")]), 403)
         self.assertEqual(post_status([("Host", "abc.trycloudflare.com"), ("Origin", "https://abc.trycloudflare.com")]), 200)
