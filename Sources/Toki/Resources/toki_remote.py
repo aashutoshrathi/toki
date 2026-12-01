@@ -4230,6 +4230,7 @@ def _authority_parts(raw, default_port):
     text = (raw or "").strip().lower()
     if not text:
         return None
+    has_port = False
     if text.startswith("["):
         end = text.find("]")
         if end == -1:
@@ -4237,6 +4238,7 @@ def _authority_parts(raw, default_port):
         host = text[1:end].rstrip(".")
         rest = text[end + 1:]
         if rest.startswith(":"):
+            has_port = True
             port_text = rest[1:]
         elif rest:
             return None
@@ -4246,6 +4248,7 @@ def _authority_parts(raw, default_port):
         host = text
         port_text = ""
         if text.count(":") == 1:
+            has_port = True
             host, port_text = text.rsplit(":", 1)
         elif text.count(":") > 1:
             # A bare IPv6 literal is ambiguous in a Host header; require brackets.
@@ -4253,8 +4256,11 @@ def _authority_parts(raw, default_port):
         host = host.rstrip(".")
     if not host:
         return None
-    if port_text:
-        if not port_text.isdigit():
+    if has_port:
+        # `isdigit()` accepts non-ASCII digits that `int()` then rejects, and an
+        # unbounded digit string can raise on newer Pythons. Keep this to ASCII and
+        # a port-sized length before converting.
+        if not port_text.isascii() or not port_text.isdigit() or len(port_text) > 5:
             return None
         port = int(port_text)
         if not 0 < port <= 65535:
@@ -4416,9 +4422,12 @@ class Handler(BaseHTTPRequestHandler):
         if host in ("localhost", "localhost.localdomain"):
             return True
         try:
-            return ipaddress.ip_address(host).is_loopback
+            addr = ipaddress.ip_address(host)
         except ValueError:
             return False
+        if getattr(addr, "ipv4_mapped", None):
+            addr = addr.ipv4_mapped
+        return addr.is_loopback
 
     def _gate(self):
         """Reject the request unless the peer and the Host it asked for are both permitted."""

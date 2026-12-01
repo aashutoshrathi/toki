@@ -2541,6 +2541,20 @@ class RemoteControlHardeningTests(unittest.TestCase):
             self.assertFalse(h6._gate())
             self.assertEqual(c6["code"], 403)
 
+            # IPv4-mapped IPv6 loopback Host is still direct localhost.
+            h7, c7 = make_handler([("Host", "[::ffff:7f00:1]:8765")])
+            self.assertTrue(h7._gate())
+
+    def test_authority_parts_rejects_malformed_ports(self):
+        self.assertEqual(toki_remote._authority_parts("mac.ts.net", 443), ("mac.ts.net", 443))
+        self.assertEqual(toki_remote._authority_parts("mac.ts.net:443", 443), ("mac.ts.net", 443))
+        self.assertEqual(toki_remote._authority_parts("[::1]:8765", 80), ("::1", 8765))
+        self.assertIsNone(toki_remote._authority_parts("mac.ts.net:", 443))
+        self.assertIsNone(toki_remote._authority_parts("mac.ts.net:⁴⁴³", 443))
+        self.assertIsNone(toki_remote._authority_parts("mac.ts.net:999999999999", 443))
+        self.assertIsNone(toki_remote._authority_parts("mac.ts.net:0", 443))
+        self.assertIsNone(toki_remote._authority_parts("mac.ts.net:65536", 443))
+
     def test_handler_origin_scheme_matrix(self):
         from email.message import Message
 
