@@ -61,6 +61,9 @@ struct AccountConfig: Codable, Identifiable, Sendable {
     var resetEveryHours: Double?
     var resetAnchor: String?
     var claudeSwapCommand: String?
+    /// True when this Claude Code account was connected through a Keychain-backed sign-in.
+    /// File-only detections must not unlock Keychain reads for the whole app.
+    var claudeKeychainBacked: Bool?
     var codexAuthPath: String?
     var notes: String?
 
@@ -72,7 +75,7 @@ struct AccountConfig: Codable, Identifiable, Sendable {
         case dailyTokenBudget, monthlyUsdBudget, limitLabel
         case used, limit, remaining
         case resetsAt, resetEveryHours, resetAnchor
-        case claudeSwapCommand, codexAuthPath, notes
+        case claudeSwapCommand, claudeKeychainBacked, codexAuthPath, notes
     }
 
     init(from decoder: Decoder) throws {
@@ -107,6 +110,7 @@ struct AccountConfig: Codable, Identifiable, Sendable {
         resetEveryHours = try c.decodeIfPresent(Double.self, forKey: .resetEveryHours)
         resetAnchor = try c.decodeIfPresent(String.self, forKey: .resetAnchor)
         claudeSwapCommand = try c.decodeIfPresent(String.self, forKey: .claudeSwapCommand)
+        claudeKeychainBacked = try c.decodeIfPresent(Bool.self, forKey: .claudeKeychainBacked)
         codexAuthPath = try c.decodeIfPresent(String.self, forKey: .codexAuthPath)
         notes = try c.decodeIfPresent(String.self, forKey: .notes)
     }
@@ -129,6 +133,7 @@ struct AccountConfig: Codable, Identifiable, Sendable {
         try c.encodeIfPresent(resetEveryHours, forKey: .resetEveryHours)
         try c.encodeIfPresent(resetAnchor, forKey: .resetAnchor)
         try c.encodeIfPresent(claudeSwapCommand, forKey: .claudeSwapCommand)
+        try c.encodeIfPresent(claudeKeychainBacked, forKey: .claudeKeychainBacked)
         try c.encodeIfPresent(codexAuthPath, forKey: .codexAuthPath)
         try c.encodeIfPresent(notes, forKey: .notes)
     }

@@ -570,9 +570,11 @@ enum ActiveAgentScanner {
     private static func resolveContext(_ c: Candidate) -> ProcessContext {
         let cached = cachedEntry(for: c.pid)
         let reusable = cached?.command == c.command ? cached : nil
+        // `lsof` reports the real cwd. The command-based fallback decodes Claude's lossy
+        // dash-encoded project folder, so it must not win over the authoritative answer.
         let cwd = reusable?.directory
-            ?? AgentSessionResolver.workingDirectory(fromCommand: c.command)
             ?? AgentSessionResolver.workingDirectory(ofPID: c.pid)
+            ?? AgentSessionResolver.workingDirectory(fromCommand: c.command)
         // Resolving walks the process tree with up to eight `ps` calls, so it's cached. Reuse a
         // cached host only when it's a settled one: a resolved, non-tmux host (a stable terminal
         // like iTerm or VS Code), or a ttyless agent that has no host to find (re-walking those
@@ -634,21 +636,68 @@ enum ActiveAgentScanner {
         )
     }
 
-    // The environment a Codex process was launched with, read via `ps -E`. CODEX_HOME maps a
-    // session to the account that signed it in; when it is absent the process used the default
-    // home (~/.codex). A nil return means the read itself failed - the caller then keeps the
+    // The environment a Codex process was launched with. CODEX_HOME maps a session to the
+    // account that signed it in; when it is absent the process used the default home
+    // (~/.codex). A nil return means the read itself failed - the caller then keeps the
     // session provider-scoped rather than guessing.
     private static func codexHome(ofPID pid: Int32) -> String? {
-        guard let output = Shell.output("/bin/ps", ["-E", "-p", String(pid), "-o", "command="]) else {
-            return nil
+        guard let environment = processEnvironment(pid: pid) else { return nil }
+        return codexHome(environment: environment)
+    }
+
+    // `ps -E` glues the environment onto argv with spaces, so a prompt containing
+    // "PATH=/usr/bin" looks like a readable environment and a CODEX_HOME with a space is cut
+    // in half. KERN_PROCARGS2 returns the exact NUL-separated argv and environment instead.
+    private static func processEnvironment(pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, u_int(mib.count), &buffer, &size, nil, 0) == 0 else { return nil }
+        return environment(fromProcArgs2: Array(buffer.prefix(size)))
+    }
+
+    // Layout: argc, the executable path, NUL padding, argc argv strings, then the environment,
+    // every string NUL terminated. Separated from the sysctl call so the boundaries are testable.
+    static func environment(fromProcArgs2 buffer: [UInt8]) -> [String]? {
+        let headerSize = MemoryLayout<Int32>.size
+        guard buffer.count >= headerSize else { return nil }
+        let argc = buffer.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        guard argc >= 0 else { return nil }
+        var index = headerSize
+        func nextString() -> String? {
+            guard index < buffer.count else { return nil }
+            var end = index
+            while end < buffer.count, buffer[end] != 0 { end += 1 }
+            // No terminator means the buffer was cut short: a partial read, not a value.
+            guard end < buffer.count else { return nil }
+            let value = String(decoding: buffer[index..<end], as: UTF8.self)
+            index = end + 1
+            return value
         }
-        for token in output.split(separator: " ", omittingEmptySubsequences: true) {
-            guard token.hasPrefix("CODEX_HOME=") else { continue }
-            let value = String(token.dropFirst("CODEX_HOME=".count))
+        guard nextString() != nil else { return nil }
+        while index < buffer.count, buffer[index] == 0 { index += 1 }
+        for _ in 0..<Int(argc) {
+            guard nextString() != nil else { return nil }
+        }
+        var environment: [String] = []
+        while index < buffer.count {
+            // A partial entry means the buffer was cut short; that is a failed read, not data.
+            guard let entry = nextString() else { return nil }
+            if !entry.isEmpty { environment.append(entry) }
+        }
+        // The kernel omits the environment entirely for some processes. An empty list is not
+        // "this process had no environment"; it is "the read did not return one".
+        guard !environment.isEmpty else { return nil }
+        return environment
+    }
+
+    static func codexHome(environment: [String]) -> String? {
+        for entry in environment where entry.hasPrefix("CODEX_HOME=") {
+            let value = String(entry.dropFirst("CODEX_HOME=".count))
             return value.isEmpty ? nil : expandedPath(value)
         }
-        // The environment was readable and carried no CODEX_HOME, so the process used the
-        // default home.
+        // A readable environment with no CODEX_HOME means the process used the default home.
         return expandedPath("~/.codex")
     }
 
@@ -1098,6 +1147,9 @@ enum RexCLI {
         } catch {
             return nil
         }
+        // Release the write end we own, or a sibling process spawned later inherits it and
+        // keeps the pipe open past this child's exit, stalling the read below forever.
+        try? output.fileHandleForWriting.close()
 
         let box = OutputBox()
         let readHandle = output.fileHandleForReading

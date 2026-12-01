@@ -19,11 +19,17 @@ enum UsageFetcher {
         config: AppConfig,
         state: UsageState,
         previousSnapshots: [AccountSnapshot],
-        minimumRefreshInterval: TimeInterval?
+        minimumRefreshInterval: TimeInterval?,
+        allowsKeychain: Bool = true
     ) async -> UsageFetchResponse {
         let accounts = accountsIncludingAutoDetected(config.accounts)
         // uniquingKeysWith (not uniqueKeysWithValues) so duplicate account ids never trap.
-        let previousByID = Dictionary(previousSnapshots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        // Claude rows are keyed by owner too: two configured accounts can expand the same
+        // swap registry and produce identical row ids.
+        let previousByID = Dictionary(
+            previousSnapshots.map { (previousKey(for: $0), $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let fetchedAt = Date()
         // The reconcile and response construction live outside the task group: Swift 6.3.3
         // crashed type-checking them inside the closure's return-type inference, so the group
@@ -40,7 +46,8 @@ enum UsageFetcher {
                             previousByID: previousByID,
                             lastCalledAt: state.apiLastCalledAt,
                             now: fetchedAt,
-                            minimumRefreshInterval: minimumRefreshInterval
+                            minimumRefreshInterval: minimumRefreshInterval,
+                            allowsKeychain: allowsKeychain
                         )
                     )
                 }
@@ -213,7 +220,8 @@ enum UsageFetcher {
         previousByID: [String: AccountSnapshot],
         lastCalledAt: [String: Date],
         now: Date,
-        minimumRefreshInterval: TimeInterval?
+        minimumRefreshInterval: TimeInterval?,
+        allowsKeychain: Bool
     ) async -> AccountFetchResult {
         let cacheKey = apiCacheKey(for: account)
         let cursorLogin = account.provider == .cursor ? CursorAuth.read() : nil
@@ -226,7 +234,7 @@ enum UsageFetcher {
                 now: now,
                 minimumRefreshInterval: minimumRefreshInterval
            ) {
-            return AccountFetchResult(snapshots: previous, apiCallKeys: [])
+            return AccountFetchResult(snapshots: cached(previous), apiCallKeys: [])
         }
 
         let attemptedKeys = cacheKey.map { [$0] } ?? []
@@ -234,7 +242,11 @@ enum UsageFetcher {
             let snapshots: [AccountSnapshot]
             switch account.provider {
             case .claudeCode:
-                snapshots = try await ClaudeCodeUsageClient(account: account, labels: config.accountLabels ?? []).snapshots()
+                snapshots = try await ClaudeCodeUsageClient(
+                    account: account,
+                    labels: config.accountLabels ?? [],
+                    allowsKeychain: allowsKeychain
+                ).snapshots()
             case .chatgpt, .claude, .manual:
                 snapshots = [consumerSnapshot(for: account, state: state)]
             case .copilot, .zed:
@@ -272,7 +284,24 @@ enum UsageFetcher {
             }
             if containsRateLimit(snapshots),
                let previous = previousSnapshots(for: account, previousByID: previousByID) {
-                return AccountFetchResult(snapshots: previous, apiCallKeys: attemptedKeys)
+                if account.provider == .claudeCode {
+                    // One claude-swap row can be rate-limited while its siblings are fresh.
+                    // Replace only the limited rows so a 429 does not roll back the whole group.
+                    let previousByID = Dictionary(
+                        previous.map { (previousKey(for: $0), $0) },
+                        uniquingKeysWith: { _, latest in latest }
+                    )
+                    let merged = snapshots.map { snapshot -> AccountSnapshot in
+                        guard isRateLimited(snapshot),
+                              var previous = previousByID[previousKey(for: snapshot)] else {
+                            return snapshot
+                        }
+                        previous.isCached = true
+                        return previous
+                    }
+                    return AccountFetchResult(snapshots: merged, apiCallKeys: attemptedKeys)
+                }
+                return AccountFetchResult(snapshots: cached(previous), apiCallKeys: attemptedKeys)
             }
             if suppressesAPICallTimestamp(snapshots) {
                 return AccountFetchResult(snapshots: snapshots, apiCallKeys: [])
@@ -284,13 +313,13 @@ enum UsageFetcher {
         } catch let error as HTTPStatusError where error.statusCode == 429 {
             recordFetchFailure(account, code: "rate_limited", detail: diagnosticErrorDetail(error))
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {
-                return AccountFetchResult(snapshots: previous, apiCallKeys: attemptedKeys)
+                return AccountFetchResult(snapshots: cached(previous), apiCallKeys: attemptedKeys)
             }
             return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: attemptedKeys)
         } catch where isRateLimit(error) {
             recordFetchFailure(account, code: "rate_limited", detail: diagnosticErrorDetail(error))
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {
-                return AccountFetchResult(snapshots: previous, apiCallKeys: attemptedKeys)
+                return AccountFetchResult(snapshots: cached(previous), apiCallKeys: attemptedKeys)
             }
             return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: attemptedKeys)
         } catch where isConnectivityFailure(error) {
@@ -298,7 +327,7 @@ enum UsageFetcher {
             // A network transition is not an account failure. Preserve the last successful
             // snapshot and leave the API timestamp untouched so reconnect can retry at once.
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {
-                return AccountFetchResult(snapshots: previous, apiCallKeys: [])
+                return AccountFetchResult(snapshots: cached(previous), apiCallKeys: [])
             }
             return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: [])
         } catch {
@@ -357,7 +386,11 @@ enum UsageFetcher {
         switch account.provider {
         case .claudeCode:
             let snapshots = previousByID.values
-                .filter { $0.provider == .claudeCode && ($0.id == account.id || $0.id.hasPrefix("claude-")) }
+                .filter {
+                    $0.provider == .claudeCode
+                        && ($0.ownerAccountID == account.id
+                            || ($0.ownerAccountID == nil && $0.id == account.id))
+                }
                 .filter { !$0.isLoadingPlaceholder }
                 .sorted { $0.id < $1.id }
             return snapshots.isEmpty ? nil : snapshots
@@ -374,11 +407,29 @@ enum UsageFetcher {
         }
     }
 
-    private static func containsRateLimit(_ snapshots: [AccountSnapshot]) -> Bool {
-        snapshots.contains { snapshot in
-            isRateLimitDescription(snapshot.subtitle)
-                || snapshot.metrics.contains { isRateLimitDescription($0.value) }
+    /// Mark a reused row so a reset guard is not released by a throttled, rate-limited, or
+    /// offline fallback that merely replayed an earlier reading.
+    private static func cached(_ snapshots: [AccountSnapshot]) -> [AccountSnapshot] {
+        snapshots.map { snapshot in
+            var copy = snapshot
+            copy.isCached = true
+            return copy
         }
+    }
+
+    private static func previousKey(for snapshot: AccountSnapshot) -> String {
+        snapshot.provider == .claudeCode
+            ? "\(snapshot.ownerAccountID ?? "")\u{1f}\(snapshot.id)"
+            : snapshot.id
+    }
+
+    private static func containsRateLimit(_ snapshots: [AccountSnapshot]) -> Bool {
+        snapshots.contains(where: isRateLimited)
+    }
+
+    private static func isRateLimited(_ snapshot: AccountSnapshot) -> Bool {
+        isRateLimitDescription(snapshot.subtitle)
+            || snapshot.metrics.contains { isRateLimitDescription($0.value) }
     }
 
     private static func isRateLimit(_ error: Error) -> Bool {

@@ -269,9 +269,11 @@ def qr_terminal(text):
     return "\n".join(lines)
 
 
-def shell(cmd, timeout=5, input_text=None):
+def shell(cmd, timeout=5, input_text=None, cwd=None):
     try:
-        out = subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(
+            cmd, input=input_text, capture_output=True, text=True, timeout=timeout, cwd=cwd
+        )
         return out.stdout if out.returncode == 0 else None
     except Exception:
         return None
@@ -2344,7 +2346,7 @@ def capture_screen(tty, route=None, host=None, pid=None, rex_block=None, rex_ser
 def send_tmux_input(tmux, pane, text, key, raw, socket=None):
     if key:
         return shell(tmux_cmd(tmux, socket, "send-keys", "-t", pane, TMUX_KEYS[key])) is not None
-    ok = shell(tmux_cmd(tmux, socket, "send-keys", "-t", pane, "-l", text)) is not None
+    ok = shell(tmux_cmd(tmux, socket, "send-keys", "-t", pane, "-l", "--", text)) is not None
     if raw:
         return ok
     time.sleep(SUBMIT_DELAY)
@@ -3123,6 +3125,24 @@ def merge_spawned_agents(agents, ps_rows=None):
     return _apply_spawned_session_guards(agents + additions, ps_rows=ps_rows, now=now)
 
 
+TERMINAL_RUNNER_SCRIPT = (
+    "import base64,json,os,sys;"
+    "d,a=json.loads(base64.b64decode(sys.argv[1]));"
+    "os.chdir(d);os.execvp(a[0],a)"
+)
+
+
+def terminal_runner_command(cwd, argv, python=None):
+    """A shell command that decodes [cwd, argv] and execs it without shell interpolation.
+
+    `-I` keeps Python from importing a module out of whatever directory Terminal.app happens
+    to start in, which would otherwise let a checkout shadow `base64` or `json`.
+    """
+    py = python or sys.executable or "/usr/bin/python3"
+    payload = base64.b64encode(json.dumps([cwd, argv]).encode("utf-8")).decode("ascii")
+    return f"exec {shlex.quote(py)} -I -c {shlex.quote(TERMINAL_RUNNER_SCRIPT)} {shlex.quote(payload)}"
+
+
 def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     """Launch an allowlisted coding agent session in a validated directory.
 
@@ -3148,7 +3168,10 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
         if model and not SAFE_MODEL_RE.fullmatch(model):
             return None, "invalid model name", 400
     if prompt is not None:
-        if not isinstance(prompt, str) or "\x00" in prompt:
+        if not isinstance(prompt, str) or any(
+            (ord(ch) < 32 and ch not in "\n\r\t") or ord(ch) == 127
+            for ch in prompt
+        ):
             return None, "invalid prompt", 400
         prompt = prompt.strip() or None
         if prompt and len(prompt) > MAX_SEND_CHARS:
@@ -3320,12 +3343,12 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
         sh = _login_shell()
         # iTerm2 splits profile `command` into argv and applies backslash unescaping on it, so pass
         # [cwd, argv] as pure ASCII base64 (zero backslashes/quotes/escapes) decoded inside the
-        # login shell before os.chdir + os.execv.
+        # login shell before os.chdir + os.execvp.
         py = sys.executable or "/usr/bin/python3"
         payload = base64.b64encode(json.dumps([resolved_cwd, argv]).encode("utf-8")).decode("ascii")
         runner = (
-            f'exec {shlex.quote(py)} -c '
-            '"import base64,json,os,sys;d,a=json.loads(base64.b64decode(sys.argv[1]));os.chdir(d);os.execv(a[0],a)" '
+            f'exec {shlex.quote(py)} -I -c '
+            f'{shlex.quote(TERMINAL_RUNNER_SCRIPT)} '
             '"$1"'
         )
         shell_cmd = shlex.join([sh, "-ilc", runner, "_", payload])
@@ -3342,7 +3365,9 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
             return None, "could not open iTerm2 tab", 500
         host_bundle = ITERM_BUNDLE_ID
     elif chosen_host == "terminal":
-        shell_cmd = f"cd {shlex.quote(resolved_cwd)} && exec {shlex.join(argv)}"
+        # Terminal.app `do script` writes text straight into an interactive PTY, so encode
+        # [cwd, argv] as pure ASCII base64 rather than typing raw prompt bytes into the shell.
+        shell_cmd = terminal_runner_command(resolved_cwd, argv)
         ok = osascript(
             f'tell application id "{TERMINAL_BUNDLE_ID}"\n'
             f'  do script {applescript_str(shell_cmd)}\n'
@@ -3673,10 +3698,12 @@ def agent_can_close(agent):
     return True
 
 
-def close_session(pid, close_token=None):
+def close_session(pid, close_token=None, require_token=False):
     """Safely terminate a standalone agent process and close its pane/block/tab when possible."""
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None, "invalid session id", 400
+    if require_token and close_token is None:
+        return None, "closeToken required", 400
     if close_token is not None and (not isinstance(close_token, str) or not re.fullmatch(r"[0-9a-f]{24}", close_token)):
         return None, "invalid close token", 400
     agent = next((a for a in discover_agents() if a.get("pid") == pid), None)
@@ -3747,6 +3774,10 @@ def close_session(pid, close_token=None):
         current_argv = _matching_process_argv(pid, current_cmd)
         if not current_cmd or _is_app_managed_backend(current_cmd, argv=current_argv) or provider_of(current_cmd) != agent.get("provider"):
             return None, "agent process already changed or exited", 410
+        if close_token is not None:
+            expected_current = close_identity(pid, agent.get("provider"), current_cmd)
+            if not secrets.compare_digest(expected_current, close_token):
+                return None, "agent process already changed or exited", 410
         try:
             os.kill(pid, signal.SIGTERM)
             closed = True
@@ -3989,6 +4020,37 @@ def device_name(user_agent):
     return kind
 
 
+def parse_forwarded_for(forwarded_for):
+    """Parse X-Forwarded-For strictly. Returns (client_ip_or_none, is_valid)."""
+    if isinstance(forwarded_for, (list, tuple)):
+        values = [v for v in forwarded_for if v is not None]
+        if not values:
+            return None, True
+        if any(not str(v).strip() for v in values):
+            return None, False
+        raw = ",".join(str(v) for v in values)
+    else:
+        raw = (forwarded_for or "").strip()
+        if not raw:
+            return None, True
+    hops = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token or "%" in token:
+            return None, False
+        try:
+            addr = ipaddress.ip_address(token)
+        except ValueError:
+            return None, False
+        if getattr(addr, "ipv4_mapped", None):
+            addr = addr.ipv4_mapped
+        hops.append(addr)
+    for addr in reversed(hops):
+        if not addr.is_loopback:
+            return str(addr), True
+    return str(hops[-1]), True
+
+
 def client_ip(peer, forwarded_for):
     """The device's address, and whether it is really a proxy standing in for one.
 
@@ -4001,24 +4063,28 @@ def client_ip(peer, forwarded_for):
         direct = ipaddress.ip_address(peer)
     except ValueError:
         return peer, False
+    if getattr(direct, "ipv4_mapped", None):
+        direct = direct.ipv4_mapped
     if not direct.is_loopback:
         return peer, False
-    first = (forwarded_for or "").split(",")[0].strip()
-    if not first:
+    forwarded, valid = parse_forwarded_for(forwarded_for)
+    if not valid or forwarded is None:
         return peer, True
-    try:
-        ipaddress.ip_address(first)
-    except ValueError:
-        return peer, True
-    return first, False
+    return forwarded, False
 
 
-def int_param(q, name, default=0):
-    """A non-negative integer query parameter, or the default when it is missing or malformed."""
+def int_param(q, name, default=0, allow_negative=False):
+    """An integer query parameter, or the default when it is missing or malformed.
+
+    Synthetic T3 Code / Zed rows use negative PIDs, so callers that look up an agent pass
+    allow_negative=True. Offsets stay non-negative.
+    """
     try:
         value = int(q.get(name, [""])[0])
     except (TypeError, ValueError, IndexError):
         return default
+    if allow_negative:
+        return value
     return value if value >= 0 else default
 
 
@@ -4031,6 +4097,9 @@ SESSION_TTL_CHOICES = (60 * 60, 12 * 60 * 60, 24 * 60 * 60, 2 * 24 * 60 * 60)
 PAIRING_WINDOW = 60
 PAIRING_MAX_FAILURES = 5
 MAX_BODY_BYTES = 256 * 1024
+# A slow upload must not hold one of the two upload slots indefinitely. The socket timeout
+# catches a stalled read; this deadline catches a client that keeps trickling bytes.
+BODY_READ_TIMEOUT = 30
 # Bound terminal injection independently of the general request-body cap.
 MAX_SEND_CHARS = 8_000
 # The mirrored picker only needs the tail of what is on screen; keep the payload small.
@@ -4116,10 +4185,20 @@ def request_allowed(peer, forwarded_for, policy=None):
         return False
     if policy in ("any", "tunnel"):
         return True
-    origin_ip, proxied = client_ip(peer, forwarded_for)
-    if proxied or origin_ip == peer:
+    try:
+        direct = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    if getattr(direct, "ipv4_mapped", None):
+        direct = direct.ipv4_mapped
+    if not direct.is_loopback:
         return True
-    return peer_allowed(origin_ip, policy)
+    forwarded, valid = parse_forwarded_for(forwarded_for)
+    if not valid:
+        return False
+    if forwarded is None:
+        return True
+    return peer_allowed(forwarded, policy)
 
 
 def split_host(host_header):
@@ -4153,7 +4232,56 @@ def host_allowed(host_header, extra=None):
     return host in (ALLOWED_HOSTS if extra is None else extra)
 
 
-def origin_allowed(origin, host_header):
+def _authority_parts(raw, default_port):
+    """(host, port) for an authority, with the scheme's default port filled in.
+
+    Comparing text would treat `mac.ts.net` and `mac.ts.net:443` as different even though a
+    browser sends the same origin for both. Parsing the port makes the comparison semantic.
+    """
+    text = (raw or "").strip().lower()
+    if not text:
+        return None
+    has_port = False
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return None
+        host = text[1:end].rstrip(".")
+        rest = text[end + 1:]
+        if rest.startswith(":"):
+            has_port = True
+            port_text = rest[1:]
+        elif rest:
+            return None
+        else:
+            port_text = ""
+    else:
+        host = text
+        port_text = ""
+        if text.count(":") == 1:
+            has_port = True
+            host, port_text = text.rsplit(":", 1)
+        elif text.count(":") > 1:
+            # A bare IPv6 literal is ambiguous in a Host header; require brackets.
+            return None
+        host = host.rstrip(".")
+    if not host:
+        return None
+    if has_port:
+        # `isdigit()` accepts non-ASCII digits that `int()` then rejects, and an
+        # unbounded digit string can raise on newer Pythons. Keep this to ASCII and
+        # a port-sized length before converting.
+        if not port_text.isascii() or not port_text.isdigit() or len(port_text) > 5:
+            return None
+        port = int(port_text)
+        if not 0 < port <= 65535:
+            return None
+    else:
+        port = default_port
+    return host, port
+
+
+def origin_allowed(origin, host_header, expected_scheme=None):
     """Whether a browser at this Origin may make a state-changing call.
 
     No Origin at all means a non-browser client (curl, a native app), which no website can forge
@@ -4163,9 +4291,23 @@ def origin_allowed(origin, host_header):
         return True
     if origin == HOSTED_ORIGIN:
         return True
-    stripped = origin.split("://", 1)[-1].lower().rstrip(".")
-    host = (host_header or "").strip().lower().rstrip(".")
-    return bool(host) and stripped == host
+    try:
+        parsed = urlparse(origin)
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return False
+    if expected_scheme is not None and scheme != expected_scheme.lower():
+        return False
+    if parsed.username or parsed.password or parsed.params or parsed.query or parsed.fragment:
+        return False
+    if parsed.path not in ("", "/"):
+        return False
+    default_port = 443 if scheme == "https" else 80
+    origin_parts = _authority_parts(parsed.netloc, default_port)
+    host_parts = _authority_parts(host_header, default_port)
+    return origin_parts is not None and origin_parts == host_parts
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 WEBUI_DIR = os.path.join(_SCRIPT_DIR, "webui")
@@ -4261,9 +4403,61 @@ class Handler(BaseHTTPRequestHandler):
             # Connect URLs carry the token; keep them out of browser and edge caches.
             self.send_header("Cache-Control", "no-store")
 
+    def _forwarded_for_values(self):
+        get_all = getattr(self.headers, "get_all", None)
+        if callable(get_all):
+            vals = get_all("X-Forwarded-For")
+            return vals if vals else None
+        val = self.headers.get("X-Forwarded-For")
+        return [val] if val is not None else None
+
+    def _has_proxy_headers(self):
+        return any(
+            self.headers.get(name) is not None
+            for name in ("X-Forwarded-Proto", "X-Forwarded-Host", "Forwarded", "CF-Connecting-IP", "Via")
+        )
+
+    def _loopback_peer(self):
+        try:
+            addr = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        if getattr(addr, "ipv4_mapped", None):
+            addr = addr.ipv4_mapped
+        return addr.is_loopback
+
+    def _loopback_host(self):
+        host = split_host(self.headers.get("Host")).lower().rstrip(".")
+        if not host:
+            return False
+        if host in ("localhost", "localhost.localdomain"):
+            return True
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if getattr(addr, "ipv4_mapped", None):
+            addr = addr.ipv4_mapped
+        return addr.is_loopback
+
     def _gate(self):
         """Reject the request unless the peer and the Host it asked for are both permitted."""
-        if not request_allowed(self.client_address[0], self.headers.get("X-Forwarded-For")):
+        xff = self._forwarded_for_values()
+        if ACCESS_POLICY not in ("any", "tunnel"):
+            if xff is not None:
+                forwarded, valid = parse_forwarded_for(xff)
+                if not valid or forwarded is None:
+                    self._json({"error": "not reachable from this network"}, 403)
+                    return False
+            elif self._has_proxy_headers():
+                self._json({"error": "not reachable from this network"}, 403)
+                return False
+            elif self._loopback_peer() and not self._loopback_host():
+                # A loopback peer asking for a remote Host is a proxy that did not identify
+                # the client. Direct localhost access still arrives with a loopback Host.
+                self._json({"error": "not reachable from this network"}, 403)
+                return False
+        if not request_allowed(self.client_address[0], xff):
             self._json({"error": "not reachable from this network"}, 403)
             return False
         if not host_allowed(self.headers.get("Host")):
@@ -4278,7 +4472,34 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if length < 0 or length > max_bytes:
             return None
-        return self.rfile.read(length)
+        deadline = time.monotonic() + BODY_READ_TIMEOUT
+        chunks = []
+        remaining = length
+        # read1() returns after a single raw read; a plain read(n) loops internally until it has
+        # n bytes, so the deadline check below would only run once for the whole body.
+        read_once = getattr(self.rfile, "read1", None) or self.rfile.read
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                # The socket timeout only measures inactivity, so bound each read by what is
+                # left of the deadline as well.
+                try:
+                    self.connection.settimeout(left)
+                    chunk = read_once(min(remaining, 64 * 1024))
+                except OSError:
+                    return None
+                if not chunk:
+                    return None
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        finally:
+            try:
+                self.connection.settimeout(BODY_READ_TIMEOUT)
+            except OSError:
+                pass
+        return b"".join(chunks)
 
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
@@ -4309,7 +4530,7 @@ class Handler(BaseHTTPRequestHandler):
         if not candidate:
             return False
         now = time.time()
-        ip, _ = client_ip(self.client_address[0], self.headers.get("X-Forwarded-For"))
+        ip, _ = client_ip(self.client_address[0], self._forwarded_for_values())
         with AUTH_LOCK:
             for token in [t for t, d in SESSIONS.items() if d["expires"] <= now]:
                 del SESSIONS[token]
@@ -4324,8 +4545,33 @@ class Handler(BaseHTTPRequestHandler):
             match["ip"] = ip
             return True
 
+    def _effective_scheme(self):
+        try:
+            direct = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return "http"
+        if getattr(direct, "ipv4_mapped", None):
+            direct = direct.ipv4_mapped
+        if direct.is_loopback:
+            get_all = getattr(self.headers, "get_all", None)
+            raw_protos = get_all("X-Forwarded-Proto") if callable(get_all) else (
+                [self.headers.get("X-Forwarded-Proto")] if self.headers.get("X-Forwarded-Proto") is not None else []
+            )
+            protos = [p.strip().lower() for val in (raw_protos or []) for p in str(val).split(",") if p.strip()]
+            if protos:
+                last = protos[-1]
+                return last if last in ("http", "https") else "invalid"
+            host = split_host(self.headers.get("Host")).lower().rstrip(".")
+            if host.endswith(".trycloudflare.com"):
+                return "https"
+        return "http"
+
     def _pair(self, q):
-        if not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+        if not origin_allowed(
+            self.headers.get("Origin"),
+            self.headers.get("Host"),
+            expected_scheme=self._effective_scheme(),
+        ):
             return self._json({"error": "cross-origin request not allowed"}, 403)
         link_token = q.get("token", [""])[0]
         if not secrets.compare_digest(link_token, TOKEN):
@@ -4337,6 +4583,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(raw)
         except ValueError:
+            return self._json({"error": "bad json"}, 400)
+        if not isinstance(body, dict):
             return self._json({"error": "bad json"}, 400)
         code = str(body.get("code", "")).replace(" ", "")
         client = self.client_address[0]
@@ -4367,7 +4615,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 del SESSIONS[token]
             session_token = secrets.token_urlsafe(32)
-            ip, via_proxy = client_ip(client, self.headers.get("X-Forwarded-For"))
+            ip, via_proxy = client_ip(client, self._forwarded_for_values())
             SESSIONS[session_token] = {
                 "id": secrets.token_hex(4),
                 "name": device_name(self.headers.get("User-Agent")),
@@ -4461,18 +4709,18 @@ class Handler(BaseHTTPRequestHandler):
                 branch = None
                 worktree = None
                 if a["cwd"]:
-                    try:
-                        branch = subprocess.check_output(
-                            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                            stderr=subprocess.DEVNULL, cwd=a["cwd"], text=True
-                        ).strip()
-                        wt_path = subprocess.check_output(
-                            ["git", "rev-parse", "--show-toplevel"],
-                            stderr=subprocess.DEVNULL, cwd=a["cwd"], text=True
-                        ).strip()
-                        worktree = display_path(wt_path)
-                    except Exception:
-                        pass
+                    branch_out = shell(
+                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        timeout=3, cwd=a["cwd"],
+                    )
+                    if branch_out:
+                        branch = branch_out.strip() or None
+                    wt_out = shell(
+                        ["git", "rev-parse", "--show-toplevel"],
+                        timeout=3, cwd=a["cwd"],
+                    )
+                    if wt_out:
+                        worktree = display_path(wt_out.strip())
 
                 result.append({
                     "pid": a["pid"], "tty": a["tty"], "cwd": a["cwd"],
@@ -4516,14 +4764,14 @@ class Handler(BaseHTTPRequestHandler):
                 resp["browse"] = listing
             self._json(resp)
         elif url.path == "/api/files":
-            pid = int_param(q, "pid")
+            pid = int_param(q, "pid", allow_negative=True)
             query = (q.get("q") or [""])[0][:120]
             agent = next((a for a in discover_agents() if a["pid"] == pid), None)
             if not agent or not agent.get("cwd"):
                 return self._json({"files": []})
             self._json({"files": workspace_files(agent["cwd"], query)})
         elif url.path == "/api/screen":
-            pid = int_param(q, "pid")
+            pid = int_param(q, "pid", allow_negative=True)
             agent = next((a for a in discover_agents() if a["pid"] == pid), None)
             if not agent:
                 return self._json({"error": "agent gone"}, 410)
@@ -4543,7 +4791,7 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/api/usage":
             self._json(current_usage())
         elif url.path == "/api/transcript":
-            pid = int_param(q, "pid")
+            pid = int_param(q, "pid", allow_negative=True)
             offset = int_param(q, "offset")
             agent = next((a for a in discover_agents() if a["pid"] == pid), None)
             session = transcript_id(agent)
@@ -4609,7 +4857,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "bad json"}, 400)
         if not isinstance(body, dict):
             return self._json({"error": "bad json"}, 400)
-        result, err, code = close_session(body.get("pid"), close_token=body.get("closeToken"))
+        result, err, code = close_session(
+            body.get("pid"),
+            close_token=body.get("closeToken"),
+            require_token=True,
+        )
         if err:
             return self._json({"error": err}, code)
         self._json(result, 200)
@@ -4676,7 +4928,11 @@ class Handler(BaseHTTPRequestHandler):
         if url.path not in ("/api/send", "/api/upload", "/api/reset", "/api/open", "/api/spawn", "/api/close"):
             return self._json({"error": "not found"}, 404)
         # Simple POSTs skip CORS preflight; still bind state changes to an allowed origin.
-        if not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+        if not origin_allowed(
+            self.headers.get("Origin"),
+            self.headers.get("Host"),
+            expected_scheme=self._effective_scheme(),
+        ):
             return self._json({"error": "cross-origin request not allowed"}, 403)
         if url.path == "/api/upload":
             return self._upload()
@@ -4694,6 +4950,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(raw)
         except ValueError:
+            return self._json({"error": "bad json"}, 400)
+        if not isinstance(body, dict):
             return self._json({"error": "bad json"}, 400)
         # Validate before discovery shells out to ps and lsof.
         key = body.get("key")
@@ -4751,6 +5009,15 @@ class RemoteControlHTTPServer(ThreadingHTTPServer):
     for many seconds. It happens before anything is served or printed, so Toki sees a server that
     launched and then went quiet, with no token and no error to show. Nothing here uses the name.
     """
+
+    daemon_threads = True
+    request_queue_size = 32
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        # A stalled client must not pin a handler thread (or an upload slot) forever.
+        request.settimeout(BODY_READ_TIMEOUT)
+        return request, client_address
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)

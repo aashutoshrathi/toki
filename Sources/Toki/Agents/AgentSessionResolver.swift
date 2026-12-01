@@ -248,13 +248,16 @@ enum AgentSessionResolver {
         let accumulator: ClaudeSessionAccumulator
     }
     private nonisolated(unsafe) static var claudeCache: [String: ClaudeCacheEntry] = [:]
+    private static let claudeCacheLock = NSLock()
     private static let claudeCacheLimit = 64
 
     static func claudeSession(at path: String, modified: Date?) -> ParsedClaudeSession? {
         let attributes = try? FileManager.default.attributesOfItem(atPath: path)
         let size = (attributes?[.size] as? Int) ?? 0
         let fileNumber = attributes?[.systemFileNumber] as? Int
+        claudeCacheLock.lock()
         let cached = claudeCache[path]
+        claudeCacheLock.unlock()
         if let cached, cached.modified == modified, cached.size == size, cached.fileNumber == fileNumber {
             return cached.accumulator.parsed
         }
@@ -269,6 +272,7 @@ enum AgentSessionResolver {
             return nil
         }
         let parsed = accumulator.parsed
+        claudeCacheLock.lock()
         claudeCache[path] = ClaudeCacheEntry(
             modified: modified, size: size, fileNumber: fileNumber, offset: end, accumulator: accumulator
         )
@@ -279,6 +283,7 @@ enum AgentSessionResolver {
                 .prefix(claudeCacheLimit)
             claudeCache = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
         }
+        claudeCacheLock.unlock()
         return parsed
     }
 
@@ -577,6 +582,7 @@ enum AgentSessionResolver {
     }
 
     private nonisolated(unsafe) static var cursorSessionCache: [String: (result: (title: String?, lastActive: Date?)?, at: Date)] = [:]
+    private static let cursorSessionCacheLock = NSLock()
     private static let cursorSessionCacheTTL: TimeInterval = 5
 
     // Unlike Grok, Cursor's chat store is not keyed by cwd, so resolving a session traverses every
@@ -587,12 +593,17 @@ enum AgentSessionResolver {
         guard chatsRoot == nil else {
             return computeNewestCursorSession(cwd: cwd, root: chatsRoot!)
         }
-        if let cached = cursorSessionCache[cwd], Date().timeIntervalSince(cached.at) < cursorSessionCacheTTL {
+        cursorSessionCacheLock.lock()
+        let cached = cursorSessionCache[cwd]
+        cursorSessionCacheLock.unlock()
+        if let cached, Date().timeIntervalSince(cached.at) < cursorSessionCacheTTL {
             return cached.result
         }
         let root = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.cursor/chats"
         let result = computeNewestCursorSession(cwd: cwd, root: root)
+        cursorSessionCacheLock.lock()
         cursorSessionCache[cwd] = (result, Date())
+        cursorSessionCacheLock.unlock()
         return result
     }
 
@@ -965,7 +976,13 @@ enum AgentSessionResolver {
         // 2. A --resume / session-file path lives under ~/.claude/projects/<encoded-cwd>/,
         //    where the dir name encodes the cwd with path separators turned into dashes.
         if let encoded = firstMatch(in: command, pattern: #"/\.claude/projects/([^/\s]+)/"#) {
-            return "/" + encoded.drop(while: { $0 == "-" }).split(separator: "-").joined(separator: "/")
+            // The folder name replaces every non-alphanumeric with a dash, so this decode is
+            // lossy: "my-app" and "my/app" both become "my-app". Only trust it when the
+            // decoded path actually exists; otherwise leave cwd to `lsof`.
+            let decoded = "/" + encoded.drop(while: { $0 == "-" }).split(separator: "-").joined(separator: "/")
+            if FileManager.default.fileExists(atPath: decoded) {
+                return decoded
+            }
         }
         return nil
     }
@@ -1003,14 +1020,20 @@ enum AgentSessionResolver {
     }
 
     private nonisolated(unsafe) static var regexCache: [String: NSRegularExpression] = [:]
+    private static let regexCacheLock = NSLock()
 
     private static func firstMatch(in text: String, pattern: String) -> String? {
         let regex: NSRegularExpression
-        if let cached = regexCache[pattern] {
+        regexCacheLock.lock()
+        let cached = regexCache[pattern]
+        regexCacheLock.unlock()
+        if let cached {
             regex = cached
         } else {
             guard let compiled = try? NSRegularExpression(pattern: pattern) else { return nil }
+            regexCacheLock.lock()
             regexCache[pattern] = compiled
+            regexCacheLock.unlock()
             regex = compiled
         }
         let range = NSRange(text.startIndex..., in: text)

@@ -273,5 +273,70 @@ final class ShellNoiseAndDiagnosticsTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "boom")
         }
     }
+
+    func testShellOutputTimesOutHungCommand() {
+        let start = Date()
+        XCTAssertNil(Shell.output("/bin/sh", ["-c", "sleep 10"], timeout: 0.2))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+    }
+
+    // A background child inherits stdout and outlives the shell. Waiting for EOF would block
+    // for as long as that descendant lives, and a full suite stalls behind it.
+    func testShellOutputDoesNotWaitForAnInheritedPipeForever() {
+        let start = Date()
+        let output = Shell.output("/bin/sh", ["-c", "sleep 30 & printf started"])
+        XCTAssertEqual(output, "started")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    func testSecureStoreCreatesOwnerOnlyFiles() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secure-store-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try SecureStore.write(data: Data("secret".utf8), to: url)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "secret")
+    }
+
+    // The mode has to be right before the bytes exist: createFile(contents:attributes:) writes
+    // first and chmods after, which leaves the secret readable for that window.
+    func testSecureStoreFileIsPrivateBeforeAnyBytesAreWritten() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secure-first-byte-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let handle = try SecureStore.createOwnerOnlyFile(at: url)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        try handle.write(contentsOf: Data("secret".utf8))
+        try handle.close()
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "secret")
+    }
+
+    // replaceItemAt keeps the destination's mode, so an existing 0o644 file would publish the
+    // new secret at 0o644 until the trailing chmod landed.
+    func testSecureStoreReplacesALooseExistingFileWithAPrivateOne() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secure-replace-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("old".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+
+        try SecureStore.write(data: Data("new".utf8), to: url)
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "new")
+    }
+
+    func testLogRedactionCoversShortJWTsAndProviderKeys() {
+        let logger = DiagnosticLogger()
+        let redacted = logger.redacted(
+            "jwt eyJhbGciOiJub25lIn0.e30. and key xai-abcdefghijklmno"
+        )
+        // "e30" is {} -- a signed token with an empty payload is still a token.
+        XCTAssertFalse(redacted.contains("eyJhbGciOiJub25lIn0.e30."), redacted)
+        XCTAssertFalse(redacted.contains("xai-abcdefghijklmno"), redacted)
+    }
     #endif
 }

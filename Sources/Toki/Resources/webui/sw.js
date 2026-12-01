@@ -1,7 +1,7 @@
 // Toki Remote Control service worker: caches the static app shell so the UI loads
 // offline and installs as a PWA. Agent data lives on the Mac over a different origin
 // and is never touched here.
-const CACHE = "toki-rc-v24";
+const CACHE = "toki-rc-v30";
 const SHELL = [
   "./",
   "index.html",
@@ -47,13 +47,19 @@ self.addEventListener("fetch", event => {
   // when Toki serves the UI directly) must always hit the network, never a cache.
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
+  // A connect link carries the session token in the query string. Never write that URL into
+  // the cache: it would survive the pairing and be replayed from disk later.
+  if (url.searchParams.has("token")) return;
 
   // Network-first for the whole shell so index.html and app.js/styles.css never fall out of
   // sync after a deploy. The cache is only an offline fallback.
   event.respondWith(
     fetch(request)
       .then(response => {
-        if (response.ok) caches.open(CACHE).then(cache => cache.put(request, response.clone()));
+        const cacheControl = response.headers.get("Cache-Control") || "";
+        if (response.ok && !cacheControl.includes("no-store")) {
+          caches.open(CACHE).then(cache => cache.put(request, response.clone()));
+        }
         return response;
       })
       .catch(() =>
