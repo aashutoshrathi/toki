@@ -186,11 +186,12 @@ function pageTransport(apiBase, token, fetchImpl) {
     "lockApp",
     "started",
     "navigator",
-    `${transport}\nconnectionState = "connected";\nreturn { api, get legacy() { return tokenTransport === "query"; } };`
+    "LEGACY_AUTH_KEY",
+    `${transport}\nconnectionState = "connected";\nreturn { api, get legacy() { return tokenTransport === "query"; }, get legacyRequired() { return legacyAuthRequired; }, set legacyRequired(value) { legacyAuthRequired = value; } };`
   );
   const mod = build(apiBase, token, fetchImpl, () => {
     lockedOut = true;
-  }, true, { onLine: true });
+  }, true, { onLine: true }, "toki.legacyAuth");
   return { mod, lockedOut: () => lockedOut };
 }
 
@@ -238,8 +239,12 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
         `${name}: the session token leaked before the opt-in`
       );
       globalThis.localStorage = {
-        getItem: key => (key === "toki.legacyAuth" ? "1" : null),
+        getItem: key =>
+          key === "toki.legacyAuth"
+            ? JSON.stringify({ host: apiBase, session: paired.token })
+            : null,
         setItem() {},
+        removeItem() {},
       };
       try {
         agents = await mod.api("/api/agents");
@@ -352,13 +357,35 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       "the session token must not be in a URL before the user opts in"
     );
 
-    // Only the explicit opt-in may switch to the query transport.
+    // Only the explicit opt-in may switch to the query transport, and it is bound to this
+    // connection and this session.
+    const consent = JSON.stringify({ host: "http://127.0.0.1:1", session: "session" });
     globalThis.localStorage = {
-      getItem: key => (key === "toki.legacyAuth" ? "1" : null),
+      getItem: key => (key === "toki.legacyAuth" ? consent : null),
       setItem() {},
       removeItem() {},
     };
     try {
+      // Consent for another session or another Mac must not count.
+      globalThis.localStorage.getItem = key =>
+        key === "toki.legacyAuth"
+          ? JSON.stringify({ host: "http://127.0.0.1:1", session: "another-session" })
+          : null;
+      try {
+        await mod.api("/api/agents");
+      } catch {}
+      assert.equal(mod.legacy, false, "consent for another session must not enable the fallback");
+
+      globalThis.localStorage.getItem = key =>
+        key === "toki.legacyAuth"
+          ? JSON.stringify({ host: "http://127.0.0.1:2", session: "session" })
+          : null;
+      try {
+        await mod.api("/api/agents");
+      } catch {}
+      assert.equal(mod.legacy, false, "consent for another Mac must not enable the fallback");
+
+      globalThis.localStorage.getItem = key => (key === "toki.legacyAuth" ? consent : null);
       const agents = await mod.api("/api/agents");
       assert.ok(Array.isArray(agents), "the opted-in legacy transport should read agents");
       assert.equal(mod.legacy, true, "the opt-in should switch to the query transport");
@@ -383,6 +410,24 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       delete globalThis.localStorage;
     }
     console.log("ok  a refused header waits for the explicit legacy opt-in");
+  }
+
+  // A stale legacy prompt must not block re-pairing. A 403 bad token means the server answered
+  // the Bearer request, so the session is expired: the prompt goes away and pairing comes back.
+  {
+    const fetchImpl = async () =>
+      new Response(JSON.stringify({ error: "bad token" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      });
+    const { mod, lockedOut } = pageTransport("http://127.0.0.1:1", "expired", fetchImpl);
+    mod.legacyRequired = true;
+    try {
+      await mod.api("/api/agents");
+    } catch {}
+    assert.equal(mod.legacyRequired, false, "a Bearer response must clear the stale prompt");
+    assert.equal(lockedOut(), true, "an expired session must return to pairing");
+    console.log("ok  a stale legacy prompt does not block re-pairing");
   }
 
   const previous = previousServer();

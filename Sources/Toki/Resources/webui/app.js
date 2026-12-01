@@ -3,6 +3,9 @@ const PARAMS = new URLSearchParams(location.hash.slice(1) || location.search);
 
 // Installed PWAs relaunch at start_url without the fragment, so restore the last connection.
 const CONN_KEY = "toki-conn";
+// The user's explicit consent to the legacy query transport. Bound to one connection and one
+// session, so it can never be inherited by another Mac or a freshly paired session.
+const LEGACY_AUTH_KEY = "toki.legacyAuth";
 
 function savedConn() {
   try {
@@ -136,6 +139,10 @@ function clearSession() {
   try {
     sessionStorage.removeItem(SESSION_KEY);
   } catch (e) {}
+  // Consent belongs to the session it was granted for; a new one has to ask again.
+  try {
+    localStorage.removeItem(LEGACY_AUTH_KEY);
+  } catch (e) {}
 }
 
 let TOKEN = loadSession();
@@ -176,7 +183,6 @@ let authGeneration = 0;
 // Set when the header was refused while the server answered: consistent with a server that
 // predates Bearer, but also with a connection reset. Only the user may settle it.
 let legacyAuthRequired = false;
-const LEGACY_AUTH_KEY = "toki.legacyAuth";
 let connectionState = "reconnecting";
 const HEARTBEAT_TIMEOUT_MS = 3000;
 const GET_TIMEOUT_MS = 8000;
@@ -256,14 +262,38 @@ async function headerRequestReachesServer(scope) {
   }
 }
 
-// The user's explicit choice, remembered for this browser. Nothing else may put the session
-// token in a URL: a refused header is not proof, because a connection reset looks the same.
+// The connection this page is talking to. Consent for one Mac must never apply to another.
+function connectionIdentity() {
+  if (API_BASE) return API_BASE;
+  try {
+    return typeof location !== "undefined" ? location.origin : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+// The user's explicit choice, remembered for this connection and this session only. Nothing else
+// may put the session token in a URL: a refused header is not proof, because a connection reset
+// looks the same.
 function legacyAuthEnabled() {
   try {
-    return typeof localStorage !== "undefined" && localStorage.getItem(LEGACY_AUTH_KEY) === "1";
+    if (typeof localStorage === "undefined") return false;
+    const raw = localStorage.getItem(LEGACY_AUTH_KEY);
+    if (!raw) return false;
+    const record = JSON.parse(raw);
+    return !!record && record.host === connectionIdentity() && record.session === TOKEN;
   } catch (e) {
     return false;
   }
+}
+
+function grantLegacyAuth() {
+  try {
+    localStorage.setItem(
+      LEGACY_AUTH_KEY,
+      JSON.stringify({ host: connectionIdentity(), session: TOKEN })
+    );
+  } catch (e) {}
 }
 
 // Probe with GET: old servers either return 403 same-origin or fail the header preflight cross-origin.
@@ -278,6 +308,8 @@ async function resolveTokenTransport(generation, scope) {
     // server understands Bearer. A 403 then means the token is bad or expired -- not that the
     // header is unsupported -- so the token must never be retried in the URL.
     await tokenedRequest("/api/agents", undefined, false, scope);
+    // The header reached the server, so any earlier legacy prompt was a false alarm.
+    legacyAuthRequired = false;
     if (generation == authGeneration) tokenTransport = "header";
     return tokenTransport;
   } catch (rejected) {
@@ -349,8 +381,10 @@ async function api(p, o) {
       }
       // A generic 403 may be a transient network-policy mismatch; only bad-token ends the session.
       if (r.status == 403 && detail.includes("bad token") && generation == authGeneration && TOKEN == requestToken) {
-        if (legacyAuthRequired) showLegacyAuthPrompt();
-        else lockApp();
+        // The server answered the Bearer request, so it does understand the header: the session
+        // is simply expired. Drop any stale legacy prompt and go back to pairing.
+        legacyAuthRequired = false;
+        lockApp();
       }
       const error = new Error(detail);
       error.status = r.status;
@@ -816,7 +850,7 @@ function startApp() {
 // The user's explicit opt-in for a Mac running Toki older than 2.6.0. Remembered for this
 // browser so the prompt appears once, and only after the header was actually refused.
 $("#legacyauth").addEventListener("click", () => {
-  try { localStorage.setItem(LEGACY_AUTH_KEY, "1"); } catch (e) {}
+  grantLegacyAuth();
   legacyAuthRequired = false;
   $("#legacyauth").hidden = true;
   document.body.classList.remove("locked");
