@@ -37,9 +37,14 @@ extension UsageStore {
         let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for snapshot in snapshots where !snapshot.isError {
             guard let ratio = snapshot.remainingRatio else { continue }
-            let previousRatio = previousByID[snapshot.id]?.remainingRatio
+            let previousSnapshot = previousByID[snapshot.id]
+            // A loading/error row has no ratio. Fall back to the last valid reading so a
+            // still-low account does not look like it recovered and re-fire the alert, while
+            // a genuinely first reading is still treated as a crossing.
+            let previousRatio = previousSnapshot?.remainingRatio ?? lastValidRatios[snapshot.id]
+            let hadValidReading = previousRatio != nil
             if ratio <= preferences.lowQuotaThreshold,
-               previousRatio == nil || (previousRatio ?? 1) > preferences.lowQuotaThreshold {
+               !hadValidReading || previousRatio! > preferences.lowQuotaThreshold {
                 notifyOrRecord(
                     key: "lowQuota:\(snapshot.id)",
                     kind: .lowQuota,
@@ -58,6 +63,7 @@ extension UsageStore {
                     at: date
                 )
             }
+            lastValidRatios[snapshot.id] = ratio
         }
 
         guard let session else { return }
@@ -112,13 +118,16 @@ extension UsageStore {
 
     func notifyOrRecord(key: String, kind: TokiEventKind, title: String, detail: String, at date: Date) {
         let cooldown = TimeInterval(max(preferences.notificationCooldownMinutes, 5) * 60)
-        if let last = usageState.eventLastRecordedAt[key],
+        let canAttemptDelivery = preferences.notificationsEnabled && !preferences.dndEnabled
+        // DND records the event but must not spend the delivery cooldown: otherwise turning
+        // DND off leaves the user waiting out a window in which nothing was delivered.
+        let cooldownKey = canAttemptDelivery ? key : "dnd:\(key)"
+        if let last = usageState.eventLastRecordedAt[cooldownKey],
            date.timeIntervalSince(last) < cooldown {
             return
         }
 
-        let canAttemptDelivery = preferences.notificationsEnabled && !preferences.dndEnabled
-        usageState.eventLastRecordedAt[key] = date
+        usageState.eventLastRecordedAt[cooldownKey] = date
         guard canAttemptDelivery else {
             appendEvent(
                 kind: kind,

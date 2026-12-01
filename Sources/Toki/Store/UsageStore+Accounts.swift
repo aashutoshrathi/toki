@@ -29,6 +29,12 @@ extension UsageStore {
         startResetRedeem(snapshot: snapshot, creditID: creditID, condition: nil, completion: nil)
     }
 
+    /// The confirmation sheet already holds the row the user saw. Use it directly so a
+    /// refresh between opening the sheet and confirming cannot swap in another login.
+    func consumeResetCredit(snapshot: AccountSnapshot, creditID: String? = nil) {
+        startResetRedeem(snapshot: snapshot, creditID: creditID, condition: nil, completion: nil)
+    }
+
     @discardableResult
     private func startResetRedeem(
         snapshot: AccountSnapshot,
@@ -43,9 +49,29 @@ extension UsageStore {
         }
         resettingAccountIDs.insert(snapshot.id)
         let accountID = snapshot.id
+        if condition == nil {
+            // A manual reset must not be followed by auto-redeem on a snapshot fetched before
+            // the reset. Keep the account blocked until a refresh that started afterwards lands.
+            manualResetAt[accountID] = Date()
+            manualResetCompletedAt.removeValue(forKey: accountID)
+            manualResetPending.insert(accountID)
+        }
         let expectedIdentity = snapshot.codexIdentity
+        let allowsKeychain = allowsKeychainReads
+        let expectedEmail = emailAddress(in: snapshot)
+        let expectedOrganizationUUID = snapshot.organizationUUID
         Task {
-            defer { resettingAccountIDs.remove(accountID) }
+            defer {
+                resettingAccountIDs.remove(accountID)
+                if condition == nil {
+                    if manualResetCompletedAt[accountID] == nil {
+                        manualResetCompletedAt[accountID] = Date()
+                    }
+                    // A refresh that was queued while the reset ran must start now, not
+                    // immediately in the refresh defer (which would observe the reset mid-flight).
+                    refreshOnceIdle()
+                }
+            }
             let result = await Task.detached { () -> Result<RedeemedReset, Error> in
                 do {
                     if account.provider == .claudeCode {
@@ -53,7 +79,10 @@ extension UsageStore {
                             account: account,
                             recordID: accountID,
                             creditID: creditID,
-                            condition: condition
+                            condition: condition,
+                            allowsKeychain: allowsKeychain,
+                            expectedEmail: expectedEmail,
+                            expectedOrganizationUUID: expectedOrganizationUUID
                         ))
                     }
                     return .success(try await CodexAppServerClient.consumeRateLimitResetCredit(
@@ -86,6 +115,11 @@ extension UsageStore {
                 completion?(result)
                 return
             }
+            // Record completion before the confirming fetch starts, or that fetch looks
+            // like it began before the reset finished and gets discarded.
+            if condition == nil {
+                manualResetCompletedAt[accountID] = Date()
+            }
             if isClaude {
                 refreshClaudeAfterReset()
             } else {
@@ -103,6 +137,7 @@ extension UsageStore {
         }
         for snapshot in snapshots {
             guard !resettingAccountIDs.contains(snapshot.id),
+                  !manualResetPending.contains(snapshot.id),
                   let claim = autoRedeemClaim(
                       for: snapshot,
                       preferences: preferences,
@@ -350,30 +385,48 @@ extension UsageStore {
         if snapshot.provider.isClaudeAccount,
            let email = emailAddress(in: snapshot) {
             var labels = config.accountLabels ?? []
-            if let index = labels.firstIndex(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame }) {
-                labels[index].nickname = trimmed
-            } else {
+            let orgUUID = snapshot.organizationUUID
+            let orgName = organizationName(in: snapshot)
+            let match = claudeLabelMatchIndex(
+                email: email,
+                organizationName: orgName,
+                organizationUUID: orgUUID,
+                labels: labels
+            )
+            if let match {
+                labels[match].nickname = trimmed
+                if labels[match].organizationUuid == nil { labels[match].organizationUuid = orgUUID }
+                if labels[match].organizationName == nil { labels[match].organizationName = orgName }
+            } else if orgUUID != nil || orgName != nil {
+                // A scoped identity with no matching label is a new workspace, so append one.
                 labels.append(AccountLabelConfig(
                     email: email,
-                    organizationUuid: nil,
-                    organizationName: organizationName(in: snapshot),
+                    organizationUuid: orgUUID,
+                    organizationName: orgName,
                     nickname: trimmed,
                     emoji: nil,
                     color: nil
                 ))
+            } else {
+                // No organization to disambiguate and no unambiguous label: decline rather
+                // than rename a workspace the user did not point at.
+                return
             }
             config.accountLabels = labels
         } else if let index = config.accounts.firstIndex(where: { $0.id == snapshot.id }) {
             config.accounts[index].name = trimmed
-        } else if !config.accounts.contains(where: { $0.provider == snapshot.provider }) {
-            config.accounts.append(AccountConfig(id: snapshot.id, name: trimmed, provider: snapshot.provider))
         } else {
+            // Auto-detected/synthetic rows have no config entry. Writing one here would turn a
+            // transient discovery into a permanent account the user never connected.
             return
         }
 
         do {
             try ConfigLoader.save(config)
             self.config = config
+            // Labels are part of what a fetch resolves, so an in-flight fetch must not write
+            // snapshots named from the previous labels.
+            configGeneration &+= 1
             snapshots = snapshots.map { current in
                 guard current.id == snapshot.id else { return current }
                 var updated = current

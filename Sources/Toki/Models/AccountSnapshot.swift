@@ -155,6 +155,14 @@ struct AccountSnapshot: Identifiable, Hashable {
     var resetCreditGrants: [ResetGrantItem] = []
     var metrics: [MetricLine]
     var accountInfo: [MetricLine] = []
+    /// Full organization UUID for Claude Code accounts, used to keep same-email labels
+    /// scoped to the right organization. The displayed "Org ID" line is shortened.
+    var organizationUUID: String? = nil
+    /// The config account that produced this row. A Claude Code config account can fan out
+    /// into several claude-swap rows, so the row id alone cannot scope a rollback.
+    var ownerAccountID: String? = nil
+    /// True when a 429 fallback substituted a previous row instead of a live reading.
+    var isCached: Bool = false
     var isError: Bool = false
     var canAdjust: Bool = false
     var switchTarget: String?

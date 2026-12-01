@@ -15,7 +15,7 @@ enum ClaudeCodeCredentialReader {
         var source: String
     }
 
-    static func readCredentials(account: AccountConfig) throws -> CredentialBundle {
+    static func readCredentials(account: AccountConfig, allowsKeychain: Bool = true) throws -> CredentialBundle {
         if let apiKey = account.apiKey, !apiKey.isEmpty {
             return CredentialBundle(credentials: apiKey, source: "Config")
         }
@@ -28,7 +28,7 @@ enum ClaudeCodeCredentialReader {
             let credentials = try SecretResolver.runShell(command).trimmingCharacters(in: .whitespacesAndNewlines)
             return CredentialBundle(credentials: credentials, source: "Command")
         }
-        return try readSignedInCredentials()
+        return try readSignedInCredentials(allowsKeychain: allowsKeychain)
     }
 
     // Claude Code keeps its sign-in in the Keychain on macOS, but not always, and not always
@@ -74,12 +74,18 @@ enum ClaudeCodeCredentialReader {
         )
     }
 
-    static func reread(source: String, email: String?) throws -> CredentialBundle {
+    static func reread(source: String, email: String?, allowsKeychain: Bool = true) throws -> CredentialBundle {
         if source.hasPrefix("Keychain ") {
+            guard allowsKeychain else {
+                throw LocalizedErrorMessage("Keychain reads are not approved yet, so this sign-in cannot be reread.")
+            }
             let name = String(source.dropFirst("Keychain ".count))
             return try keychainBundle(account: name == "(any account)" ? nil : name)
         }
         if source.hasPrefix("claude-swap "), let number = source.split(separator: " ").last, let email {
+            guard allowsKeychain else {
+                throw LocalizedErrorMessage("Keychain reads are not approved yet, so this claude-swap account cannot be reread.")
+            }
             return CredentialBundle(credentials: try readKeychain(service: "claude-swap", account: "account-\(number)-\(email)"), source: source)
         }
         guard source.hasSuffix("/.credentials.json") else {

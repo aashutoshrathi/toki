@@ -189,4 +189,76 @@ final class BrewCaskTests: XCTestCase {
             bundleVersion: nil, marketingVersion: "2.5.0", expectedVersion: "2.5.0"
         ))
     }
+
+    func testRunReturnsOutputAndStatus() async {
+        let result = await BrewCask.run(["-c", "printf hello"], brewBinary: "/bin/sh", timeout: 5)
+        XCTAssertEqual(result.status, 0)
+        XCTAssertFalse(result.timedOut)
+        XCTAssertTrue(result.succeeded)
+        XCTAssertEqual(result.output, "hello")
+    }
+
+    func testRunTimesOutAndReportsDistinctStatus() async {
+        let start = Date()
+        let result = await BrewCask.run(["-c", "sleep 30"], brewBinary: "/bin/sh", timeout: 0.5)
+        XCTAssertTrue(result.timedOut)
+        XCTAssertEqual(result.status, 124)
+        XCTAssertFalse(result.succeeded)
+        XCTAssertTrue(result.output.contains("timed out"))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+    }
+
+    func testRunEscalatesToKillWhenTermIsIgnored() async {
+        let start = Date()
+        let result = await BrewCask.run(
+            ["-c", "trap '' TERM; sleep 30"],
+            brewBinary: "/bin/sh",
+            timeout: 0.3,
+            gracePeriod: 0.3
+        )
+        XCTAssertTrue(result.timedOut)
+        // TERM is ignored, so only SIGKILL can end the 30-second sleep this quickly.
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+    }
+
+    /// A descendant that inherits the output pipe must not keep the caller waiting for EOF
+    /// after brew itself has exited.
+    func testRunDoesNotWaitForAnInheritedPipeForever() async {
+        let start = Date()
+        let result = await BrewCask.run(
+            ["-c", "sleep 30 & printf started"],
+            brewBinary: "/bin/sh",
+            timeout: 5
+        )
+        XCTAssertFalse(result.timedOut)
+        XCTAssertEqual(result.status, 0)
+        XCTAssertTrue(result.output.contains("started"))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 4)
+    }
+
+    func testRecoveryUsesReinstallWhenTheBundleIsMissing() {
+        XCTAssertEqual(
+            BrewCask.reinstallCommand(for: BrewCask.stableCask),
+            ["reinstall", "--cask", "aashutoshrathi/tap/toki"]
+        )
+    }
+
+    func testRecoveryRestoresTheOriginalAppDirectory() {
+        XCTAssertEqual(
+            BrewCask.recoveryCommand(
+                for: BrewCask.stableCask,
+                appDir: "/Users/me/Applications",
+                reinstall: true
+            ),
+            ["reinstall", "--cask", "aashutoshrathi/tap/toki", "--appdir=/Users/me/Applications"]
+        )
+        XCTAssertEqual(
+            BrewCask.recoveryCommand(
+                for: BrewCask.stableCask,
+                appDir: "/Applications",
+                reinstall: false
+            ),
+            ["install", "--cask", "aashutoshrathi/tap/toki", "--appdir=/Applications"]
+        )
+    }
 }

@@ -3,11 +3,26 @@ import Foundation
 struct ClaudeCodeUsageClient {
     let account: AccountConfig
     let labels: [AccountLabelConfig]
+    let allowsKeychain: Bool
+
+    init(account: AccountConfig, labels: [AccountLabelConfig], allowsKeychain: Bool = true) {
+        self.account = account
+        self.labels = labels
+        self.allowsKeychain = allowsKeychain
+    }
 
     func snapshots() async throws -> [AccountSnapshot] {
-        let records = ClaudeCodeAccountDiscovery.discover(config: account, labels: labels)
+        let records = ClaudeCodeAccountDiscovery.discover(
+            config: account,
+            labels: labels,
+            allowsKeychain: allowsKeychain
+        )
         if records.isEmpty {
-            return [try await snapshot(for: ClaudeCodeAccountDiscovery.fallbackRecord(config: account, labels: labels))]
+            return [try await snapshot(for: ClaudeCodeAccountDiscovery.fallbackRecord(
+                config: account,
+                labels: labels,
+                allowsKeychain: allowsKeychain
+            ))]
         }
 
         return await withTaskGroup(of: AccountSnapshot.self) { group in
@@ -40,6 +55,8 @@ struct ClaudeCodeUsageClient {
                 remainingRatio: nil,
                 metrics: [MetricLine(label: "Sign-in", value: expiry.localizedDescription)],
                 accountInfo: accountInfoLines(for: record),
+                organizationUUID: record.organizationUUID,
+                ownerAccountID: account.id,
                 isError: true,
                 switchTarget: switchTarget(for: record),
                 switchCommand: account.claudeSwapCommand,
@@ -58,6 +75,8 @@ struct ClaudeCodeUsageClient {
                 remainingRatio: nil,
                 metrics: [MetricLine(label: "Error", value: describe(error))],
                 accountInfo: accountInfoLines(for: record),
+                organizationUUID: record.organizationUUID,
+                ownerAccountID: account.id,
                 isError: true,
                 switchTarget: switchTarget(for: record),
                 switchCommand: account.claudeSwapCommand,
@@ -110,25 +129,44 @@ struct ClaudeCodeUsageClient {
         let percentLeft = Int((remainingRatio * 100).rounded())
         let primary = "\(percentLeft)% left"
         let email = record.email ?? current.credentials.flatMap(ClaudeCodeCredentialReader.emailIdentifier)
+        // A Keychain-to-file fallback changes the source but not the account. Keep the reset
+        // credits when the registry already pinned both email and organization; a source
+        // change with no identity to compare is still treated as a different account.
+        let creditsBelongToRecord = current.source == record.source
+            || (record.email != nil && record.organizationUUID != nil)
+        // Discovery resolves labels before the profile can fill a missing organization UUID.
+        // Re-resolve with the verified identity so a UUID-scoped nickname is not lost.
+        let resolvedLabel = ClaudeCodeAccountDiscovery.resolveLabel(
+            email: email,
+            organizationName: record.organizationName,
+            organizationUUID: current.organizationUUID,
+            labels: labels
+        ) ?? record.label
+        var displayRecord = record
+        displayRecord.label = resolvedLabel
 
         return AccountSnapshot(
             id: record.id,
-            name: record.displayName,
+            name: displayRecord.displayName,
             provider: .claudeCode,
             primary: primary,
             subtitle: email ?? "Claude Code OAuth usage",
             remainingRatio: remainingRatio,
             progressRatio: usedRatio,
-            resetCreditsAvailable: current.source == record.source ? usage.resetCreditsAvailable : 0,
-            resetCreditExpiry: current.source == record.source ? usage.resetCreditExpiry : nil,
-            resetCreditGroups: current.source == record.source ? usage.resetCreditGroups : [],
-            resetCreditGrants: current.source == record.source ? usage.resetCreditGrants : [],
+            resetCreditsAvailable: creditsBelongToRecord ? usage.resetCreditsAvailable : 0,
+            resetCreditExpiry: creditsBelongToRecord ? usage.resetCreditExpiry : nil,
+            resetCreditGroups: creditsBelongToRecord ? usage.resetCreditGroups : [],
+            resetCreditGrants: creditsBelongToRecord ? usage.resetCreditGrants : [],
             metrics: usage.metrics,
             accountInfo: accountInfoLines(for: record, credentials: current.credentials),
+            organizationUUID: current.organizationUUID
+                ?? record.organizationUUID
+                ?? current.credentials.flatMap(ClaudeCodeCredentialReader.organizationUUID),
+            ownerAccountID: account.id,
             switchTarget: switchTarget(for: record),
             switchCommand: account.claudeSwapCommand,
-            emoji: record.label?.emoji,
-            colorHex: record.label?.color,
+            emoji: resolvedLabel?.emoji,
+            colorHex: resolvedLabel?.color,
             primaryWindow: usage.rateLimitWindows.first,
             secondaryWindow: usage.rateLimitWindows.dropFirst().first,
             modelWindows: usage.modelWindows
@@ -160,6 +198,12 @@ struct ClaudeCodeUsageClient {
             }
         case .useToken(let token):
             accessToken = token
+            // A claude-swap record's token comes from the registry, not from the live
+            // sign-in. Verify the profile still names the email/org the registry recorded
+            // before trusting the usage or reset credits it returns.
+            if record.isSwapRecord {
+                current = try await verifiedRecord(record, expected: record, profile: profile(token))
+            }
         }
         let json: Any
         do {
@@ -177,6 +221,12 @@ struct ClaudeCodeUsageClient {
             }
             json = try await request(accessToken)
         }
+        // A token-only sign-in has no identity to bind a reset to. Resolve the profile only
+        // when the usage actually offers a reset credit, so ordinary refreshes stay one call.
+        if (current.email == nil || current.organizationUUID == nil),
+           ClaudeCodeUsage(json: json).resetCreditsAvailable > 0 {
+            current = try await verifiedRecord(current, expected: current, profile: profile(accessToken))
+        }
         return (json, current)
     }
 
@@ -184,9 +234,16 @@ struct ClaudeCodeUsageClient {
         let source = record.source.hasSuffix(" active") ? String(record.source.dropLast(" active".count)) : record.source
         var bundle: ClaudeCodeCredentialReader.CredentialBundle
         if source == "Config" || source == "Command" || source.hasPrefix("Env ") {
-            bundle = try ClaudeCodeCredentialReader.readCredentials(account: account)
+            bundle = try ClaudeCodeCredentialReader.readCredentials(
+                account: account,
+                allowsKeychain: allowsKeychain
+            )
         } else {
-            bundle = try ClaudeCodeCredentialReader.reread(source: source, email: record.email)
+            bundle = try ClaudeCodeCredentialReader.reread(
+                source: source,
+                email: record.email,
+                allowsKeychain: allowsKeychain
+            )
         }
         if source.hasPrefix("Keychain "),
            record.email != nil, record.organizationUUID != nil,
@@ -212,7 +269,10 @@ struct ClaudeCodeUsageClient {
               candidate.source == expected.source || (expected.email != nil && expected.organizationUUID != nil) else {
             throw LocalizedErrorMessage("Claude Code credential source has a different or unknown account identity")
         }
-        return candidate
+        var verified = candidate
+        if verified.email == nil { verified.email = email }
+        if verified.organizationUUID == nil { verified.organizationUUID = organizationUUID }
+        return verified
     }
 
     static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage?cedar_ember=1")!
@@ -230,9 +290,16 @@ struct ClaudeCodeUsageClient {
         account: AccountConfig,
         recordID: String?,
         creditID: String?,
-        condition: AutoRedeemCondition?
+        condition: AutoRedeemCondition?,
+        allowsKeychain: Bool,
+        expectedEmail: String?,
+        expectedOrganizationUUID: String?
     ) async throws -> (organizationUUID: String, headers: [String: String], grantID: String, creditExpiry: Date?) {
-        let records = ClaudeCodeAccountDiscovery.discover(config: account, labels: [])
+        let records = ClaudeCodeAccountDiscovery.discover(
+            config: account,
+            labels: [],
+            allowsKeychain: allowsKeychain
+        )
         let record: ClaudeCodeAccountRecord
         if let recordID {
             guard let named = records.first(where: { $0.id == recordID }) else {
@@ -245,13 +312,46 @@ struct ClaudeCodeUsageClient {
             }
             record = fallback
         }
+        var current = record
         let accessToken: String
         switch try disposition(for: record) {
-        case .expired(let expiry): throw expiry
-        case .useToken(let token): accessToken = token
+        case .expired:
+            // The Keychain entry can expire while the file-backed copy is still usable.
+            // Re-read before refusing the reset, the same way a usage refresh does.
+            current = try ClaudeCodeUsageClient(
+                account: account,
+                labels: [],
+                allowsKeychain: allowsKeychain
+            ).reread(record)
+            guard case .useToken(let token) = try disposition(for: current) else {
+                throw ClaudeSignInExpiredError(accountLabel: record.email, isActiveAccount: record.isActive)
+            }
+            accessToken = token
+        case .useToken(let token):
+            accessToken = token
         }
-        guard let organizationUUID = record.organizationUUID
-            ?? record.credentials.flatMap(ClaudeCodeCredentialReader.organizationUUID) else {
+        // A reread can land on a different login (for example the file copy after the
+        // Keychain entry expired). Verify the token's profile against the selected account
+        // before the organization in it can be used to redeem a reset.
+        let profile = try await requestJSON(url: profileURL, headers: oauthHeaders(accessToken: accessToken))
+        current = try verifiedRecord(current, expected: record, profile: profile)
+        // The row the user confirmed must still be the login behind this token. Discovery can
+        // rebuild a fallback row from whatever is signed in now, so compare against the
+        // identity captured when the snapshot was shown.
+        guard expectedEmail != nil || expectedOrganizationUUID != nil else {
+            throw LocalizedErrorMessage("This account has no verified identity yet. Refresh Toki before redeeming a reset.")
+        }
+        if let expectedEmail,
+           current.email?.caseInsensitiveCompare(expectedEmail) != .orderedSame {
+            throw LocalizedErrorMessage("The Claude sign-in changed since this account was shown, so no reset was redeemed.")
+        }
+        if let expectedOrganizationUUID,
+           current.organizationUUID != expectedOrganizationUUID {
+            throw LocalizedErrorMessage("The Claude organization changed since this account was shown, so no reset was redeemed.")
+        }
+        // The verified profile's organization is the authority for the reset endpoint.
+        guard let organizationUUID = current.organizationUUID
+            ?? current.credentials.flatMap(ClaudeCodeCredentialReader.organizationUUID) else {
             throw LocalizedErrorMessage("No Claude organization found for this account")
         }
 
@@ -296,7 +396,10 @@ struct ClaudeCodeUsageClient {
         account: AccountConfig,
         recordID: String? = nil,
         creditID: String? = nil,
-        condition: AutoRedeemCondition?
+        condition: AutoRedeemCondition?,
+        allowsKeychain: Bool = true,
+        expectedEmail: String? = nil,
+        expectedOrganizationUUID: String? = nil
     ) async throws -> RedeemedReset {
         let organizationUUID: String
         let headers: [String: String]
@@ -307,7 +410,10 @@ struct ClaudeCodeUsageClient {
                 account: account,
                 recordID: recordID,
                 creditID: creditID,
-                condition: condition
+                condition: condition,
+                allowsKeychain: allowsKeychain,
+                expectedEmail: expectedEmail,
+                expectedOrganizationUUID: expectedOrganizationUUID
             )
         } catch {
             throw ResetNotAttempted(reason: error.localizedDescription)

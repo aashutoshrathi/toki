@@ -9,6 +9,9 @@ struct DetectedProvider: Identifiable, Sendable {
     // nil when there is nothing to write into config.json (e.g. OpenCode, which is
     // auto-tracked by UsageFetcher without a config entry).
     let makeAccount: (@Sendable () -> AccountConfig)?
+    /// True when the credential behind this detection lives in the Keychain. A file-only
+    /// Claude sign-in must not unlock Keychain reads for the rest of the app.
+    var keychainBacked: Bool = false
 
     var id: String { makeAccount?().id ?? provider.rawValue }
     var isConnectable: Bool { makeAccount != nil }
@@ -46,6 +49,7 @@ enum ProviderDetection {
             return nil
         }
         let email = ClaudeCodeCredentialReader.emailIdentifier(from: bundle.credentials)
+        let keychainBacked = bundle.source.hasPrefix("Keychain")
         return DetectedProvider(
             provider: .claudeCode,
             title: "Claude Code",
@@ -53,8 +57,10 @@ enum ProviderDetection {
             makeAccount: {
                 var account = AccountConfig(id: "claude-code", name: "Claude Code", provider: .claudeCode)
                 account.claudeSwapCommand = "claude-swap"
+                account.claudeKeychainBacked = keychainBacked
                 return account
-            }
+            },
+            keychainBacked: keychainBacked
         )
     }
 
