@@ -187,22 +187,29 @@ enum UpdateInstaller {
         guard let parentPID = Int32(arguments[5]), parentPID > 0 else {
             return .invalid("The update helper received an invalid parent process id.")
         }
-        let stagedApp = URL(fileURLWithPath: arguments[2])
-        let targetApp = URL(fileURLWithPath: arguments[3])
+        // Resolve exactly once. Validating one resolution and storing another leaves a window
+        // where a symlink swap changes which bundle the helper later moves.
+        let stagedApp = URL(fileURLWithPath: arguments[2]).resolvingSymlinksInPath()
+        let targetApp = URL(fileURLWithPath: arguments[3]).resolvingSymlinksInPath()
+        let runningBundle = Bundle.main.bundleURL.resolvingSymlinksInPath()
+        let temporaryDirectory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
         let expectedVersion = arguments[4]
         if let error = validateHelperRequest(
             stagedApp: stagedApp,
             targetApp: targetApp,
             parentPID: parentPID,
-            expectedVersion: expectedVersion
+            expectedVersion: expectedVersion,
+            temporaryDirectory: temporaryDirectory,
+            runningBundle: runningBundle,
+            resolve: false
         ) {
             return .invalid(error)
         }
         return .install(HelperRequest(
-            stagedAppURL: stagedApp.resolvingSymlinksInPath(),
+            stagedAppURL: stagedApp,
             // The target is the bundle this helper is running from, not whatever path the
             // caller named. Validation above already proved the two are the same.
-            targetAppURL: Bundle.main.bundleURL.resolvingSymlinksInPath(),
+            targetAppURL: runningBundle,
             expectedVersion: expectedVersion,
             parentPID: parentPID
         ))
@@ -219,7 +226,8 @@ enum UpdateInstaller {
         parentPID: Int32,
         expectedVersion: String,
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
-        runningBundle: URL = Bundle.main.bundleURL
+        runningBundle: URL = Bundle.main.bundleURL,
+        resolve: Bool = true
     ) -> String? {
         guard parentPID > 0 else {
             return "The update helper received an invalid parent process id."
@@ -229,10 +237,12 @@ enum UpdateInstaller {
         }
         // Resolve symlinks before comparing. A staging entry that points outside the temp
         // directory would otherwise pass the textual prefix check and then be moved into place.
-        let staged = stagedApp.resolvingSymlinksInPath()
-        let target = targetApp.resolvingSymlinksInPath()
-        let temp = temporaryDirectory.resolvingSymlinksInPath()
-        let running = runningBundle.resolvingSymlinksInPath()
+        // Callers that already resolved pass resolve: false so validation and use see the
+        // same path.
+        let staged = resolve ? stagedApp.resolvingSymlinksInPath() : stagedApp
+        let target = resolve ? targetApp.resolvingSymlinksInPath() : targetApp
+        let temp = resolve ? temporaryDirectory.resolvingSymlinksInPath() : temporaryDirectory
+        let running = resolve ? runningBundle.resolvingSymlinksInPath() : runningBundle
         guard staged.lastPathComponent == "Toki.app", staged.pathExtension == "app" else {
             return "The staged update is not a Toki app bundle."
         }
@@ -443,8 +453,11 @@ enum UpdateInstaller {
         _ = try run("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app.path])
 
         // Enforce the running app's full designated requirement, not just a Team ID string.
-        // That binds the candidate to the same signing identity and certificate chain.
-        if let requirement = designatedRequirement(of: Bundle.main.bundleURL) {
+        // That binds the candidate to the same signing identity and certificate chain. An
+        // ad-hoc build's requirement includes its own CDHash, so applying it to the next
+        // release would reject every valid update; the digest is its bound instead.
+        if teamIdentifier(of: Bundle.main.bundleURL) != nil,
+           let requirement = designatedRequirement(of: Bundle.main.bundleURL) {
             var candidate: SecStaticCode?
             guard SecStaticCodeCreateWithPath(app as CFURL, [], &candidate) == errSecSuccess,
                   let candidate,

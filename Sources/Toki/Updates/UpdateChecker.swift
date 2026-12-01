@@ -296,7 +296,23 @@ final class UpdateChecker: ObservableObject {
             return
         }
 
-        let appMissing = !FileManager.default.fileExists(atPath: appURL.path)
+        let caskroom = URL(fileURLWithPath: install.brewPrefix).appendingPathComponent("Caskroom", isDirectory: true)
+        let appExists = FileManager.default.fileExists(atPath: appURL.path)
+        let registeredCask = BrewCask.installedCask(bundleURL: appURL, caskroomBases: [caskroom])?.cask
+        if appExists, registeredCask == install.cask {
+            // The uninstall failed before removing anything. Running install here would let
+            // Homebrew upgrade the original cask and replace the running app while the user
+            // is told nothing changed.
+            DiagnosticLogger.shared.record(
+                .error, component: "updater", code: "cask_switch_failed",
+                detail: "to=\(target) uninstalled=true intact=true reason=\(reason ?? "unknown")"
+            )
+            caskSwitchError = [
+                "Couldn't switch to the \(target) cask, so nothing changed.", reason,
+            ].compactMap { $0 }.joined(separator: " ")
+            return
+        }
+        let appMissing = !appExists
         let recovery = BrewCask.recoveryCommand(
             for: install.cask,
             appDir: appURL.deletingLastPathComponent().path,
@@ -304,7 +320,6 @@ final class UpdateChecker: ObservableObject {
         )
         let restored = await BrewCask.run(recovery, brewBinary: install.brewBinary).succeeded
         let restoredOnDisk = FileManager.default.fileExists(atPath: appURL.path)
-        let caskroom = URL(fileURLWithPath: install.brewPrefix).appendingPathComponent("Caskroom", isDirectory: true)
         let restoredCask = BrewCask.installedCask(bundleURL: appURL, caskroomBases: [caskroom])?.cask
         let restoredCorrectly = restored && restoredOnDisk && restoredCask == install.cask
         DiagnosticLogger.shared.record(
