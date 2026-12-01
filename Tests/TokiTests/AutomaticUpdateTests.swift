@@ -16,7 +16,10 @@ final class AutomaticUpdateTests: XCTestCase {
 
     override func tearDown() async throws {
         await MainActor.run {
-            sessions.forEach { $0.invalidateAndCancel() }
+            // Do not invalidate these sessions. A check that outlived its test can still have
+            // a task in flight, and invalidating the session under it raises an Objective-C
+            // exception the test runner cannot catch. Ephemeral sessions clean themselves up.
+            sessions.removeAll()
             fixtureIDs.forEach { urlProtocolFixtureRegistry.remove($0) }
             defaultsSuites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
             sessions.removeAll()
