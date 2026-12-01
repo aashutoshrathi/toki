@@ -253,6 +253,19 @@ final class ConfigCompatibilityTests: XCTestCase {
         XCTAssertTrue(config.accounts.isEmpty)
     }
 
+    func testConfigUpgradesLegacyDefaultGrokLabelWhileKeepingCustomNicknames() throws {
+        let json = """
+        {
+          "accounts": [
+            {"id": "grok", "label": "Grok", "type": "grok"},
+            {"id": "grok-work", "label": "Work Grok", "type": "grok"}
+          ]
+        }
+        """
+        let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(config.accounts.map(\.name), ["Grok Build", "Work Grok"])
+    }
+
     func testConfigStillRejectsUnknownAccountTypes() {
         let json = #"{"accounts":[{"label":"Other","type":"unrecognized"}]}"#
         XCTAssertThrowsError(try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8)))

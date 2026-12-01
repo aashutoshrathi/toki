@@ -96,6 +96,11 @@ struct AccountConfig: Codable, Identifiable, Sendable {
         provider = type
         // id is optional now; derive a stable slug from label + type when absent.
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? AccountConfig.slug(label: label, provider: type)
+        // Earlier releases persisted onboarding Grok accounts with the default label "Grok".
+        // Upgrade that legacy default to "Grok Build" while preserving custom nicknames.
+        if type == .grok, name == "Grok" {
+            name = Provider.grok.displayName
+        }
 
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey)
         apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv)
