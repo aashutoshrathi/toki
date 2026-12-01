@@ -273,5 +273,30 @@ final class ShellNoiseAndDiagnosticsTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "boom")
         }
     }
+
+    func testShellOutputTimesOutHungCommand() {
+        let start = Date()
+        XCTAssertNil(Shell.output("/bin/sh", ["-c", "sleep 10"], timeout: 0.2))
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+    }
+
+    // A background child inherits stdout and outlives the shell. Waiting for EOF would block
+    // for as long as that descendant lives, and a full suite stalls behind it.
+    func testShellOutputDoesNotWaitForAnInheritedPipeForever() {
+        let start = Date()
+        let output = Shell.output("/bin/sh", ["-c", "sleep 30 & printf started"])
+        XCTAssertEqual(output, "started")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
+    func testSecureStoreCreatesOwnerOnlyFiles() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secure-store-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try SecureStore.write(data: Data("secret".utf8), to: url)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "secret")
+    }
     #endif
 }

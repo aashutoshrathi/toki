@@ -269,9 +269,11 @@ def qr_terminal(text):
     return "\n".join(lines)
 
 
-def shell(cmd, timeout=5, input_text=None):
+def shell(cmd, timeout=5, input_text=None, cwd=None):
     try:
-        out = subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
+        out = subprocess.run(
+            cmd, input=input_text, capture_output=True, text=True, timeout=timeout, cwd=cwd
+        )
         return out.stdout if out.returncode == 0 else None
     except Exception:
         return None
@@ -4071,12 +4073,18 @@ def client_ip(peer, forwarded_for):
     return forwarded, False
 
 
-def int_param(q, name, default=0):
-    """A non-negative integer query parameter, or the default when it is missing or malformed."""
+def int_param(q, name, default=0, allow_negative=False):
+    """An integer query parameter, or the default when it is missing or malformed.
+
+    Synthetic T3 Code / Zed rows use negative PIDs, so callers that look up an agent pass
+    allow_negative=True. Offsets stay non-negative.
+    """
     try:
         value = int(q.get(name, [""])[0])
     except (TypeError, ValueError, IndexError):
         return default
+    if allow_negative:
+        return value
     return value if value >= 0 else default
 
 
@@ -4089,6 +4097,9 @@ SESSION_TTL_CHOICES = (60 * 60, 12 * 60 * 60, 24 * 60 * 60, 2 * 24 * 60 * 60)
 PAIRING_WINDOW = 60
 PAIRING_MAX_FAILURES = 5
 MAX_BODY_BYTES = 256 * 1024
+# A slow upload must not hold one of the two upload slots indefinitely. The socket timeout
+# catches a stalled read; this deadline catches a client that keeps trickling bytes.
+BODY_READ_TIMEOUT = 30
 # Bound terminal injection independently of the general request-body cap.
 MAX_SEND_CHARS = 8_000
 # The mirrored picker only needs the tail of what is on screen; keep the payload small.
@@ -4382,6 +4393,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         if self.headers.get("Origin") == HOSTED_ORIGIN:
             self.send_header("Access-Control-Allow-Origin", HOSTED_ORIGIN)
+            self.send_header("Access-Control-Expose-Headers", "X-Toki-Auth")
 
     def _secure(self, document=False):
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -4461,7 +4473,18 @@ class Handler(BaseHTTPRequestHandler):
             return None
         if length < 0 or length > max_bytes:
             return None
-        return self.rfile.read(length)
+        deadline = time.monotonic() + BODY_READ_TIMEOUT
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            if time.monotonic() > deadline:
+                return None
+            chunk = self.rfile.read(min(remaining, 64 * 1024))
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
 
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
@@ -4469,6 +4492,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        # Lets the page tell "this server understands Bearer auth" apart from "this token is
+        # bad". Without it, a 403 from an expired session looks like a legacy server and the
+        # page falls back to putting the token in the query string.
+        self.send_header("X-Toki-Auth", "bearer")
         self._secure()
         self._cors()
         self.end_headers()
@@ -4545,6 +4572,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(raw)
         except ValueError:
+            return self._json({"error": "bad json"}, 400)
+        if not isinstance(body, dict):
             return self._json({"error": "bad json"}, 400)
         code = str(body.get("code", "")).replace(" ", "")
         client = self.client_address[0]
@@ -4669,18 +4698,18 @@ class Handler(BaseHTTPRequestHandler):
                 branch = None
                 worktree = None
                 if a["cwd"]:
-                    try:
-                        branch = subprocess.check_output(
-                            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                            stderr=subprocess.DEVNULL, cwd=a["cwd"], text=True
-                        ).strip()
-                        wt_path = subprocess.check_output(
-                            ["git", "rev-parse", "--show-toplevel"],
-                            stderr=subprocess.DEVNULL, cwd=a["cwd"], text=True
-                        ).strip()
-                        worktree = display_path(wt_path)
-                    except Exception:
-                        pass
+                    branch_out = shell(
+                        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                        timeout=3, cwd=a["cwd"],
+                    )
+                    if branch_out:
+                        branch = branch_out.strip() or None
+                    wt_out = shell(
+                        ["git", "rev-parse", "--show-toplevel"],
+                        timeout=3, cwd=a["cwd"],
+                    )
+                    if wt_out:
+                        worktree = display_path(wt_out.strip())
 
                 result.append({
                     "pid": a["pid"], "tty": a["tty"], "cwd": a["cwd"],
@@ -4724,14 +4753,14 @@ class Handler(BaseHTTPRequestHandler):
                 resp["browse"] = listing
             self._json(resp)
         elif url.path == "/api/files":
-            pid = int_param(q, "pid")
+            pid = int_param(q, "pid", allow_negative=True)
             query = (q.get("q") or [""])[0][:120]
             agent = next((a for a in discover_agents() if a["pid"] == pid), None)
             if not agent or not agent.get("cwd"):
                 return self._json({"files": []})
             self._json({"files": workspace_files(agent["cwd"], query)})
         elif url.path == "/api/screen":
-            pid = int_param(q, "pid")
+            pid = int_param(q, "pid", allow_negative=True)
             agent = next((a for a in discover_agents() if a["pid"] == pid), None)
             if not agent:
                 return self._json({"error": "agent gone"}, 410)
@@ -4751,7 +4780,7 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/api/usage":
             self._json(current_usage())
         elif url.path == "/api/transcript":
-            pid = int_param(q, "pid")
+            pid = int_param(q, "pid", allow_negative=True)
             offset = int_param(q, "offset")
             agent = next((a for a in discover_agents() if a["pid"] == pid), None)
             session = transcript_id(agent)
@@ -4911,6 +4940,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except ValueError:
             return self._json({"error": "bad json"}, 400)
+        if not isinstance(body, dict):
+            return self._json({"error": "bad json"}, 400)
         # Validate before discovery shells out to ps and lsof.
         key = body.get("key")
         text = body.get("text")
@@ -4967,6 +4998,15 @@ class RemoteControlHTTPServer(ThreadingHTTPServer):
     for many seconds. It happens before anything is served or printed, so Toki sees a server that
     launched and then went quiet, with no token and no error to show. Nothing here uses the name.
     """
+
+    daemon_threads = True
+    request_queue_size = 32
+
+    def get_request(self):
+        request, client_address = super().get_request()
+        # A stalled client must not pin a handler thread (or an upload slot) forever.
+        request.settimeout(BODY_READ_TIMEOUT)
+        return request, client_address
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)

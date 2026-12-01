@@ -233,6 +233,21 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false }
     hosted: true,
   });
 
+  // A current server advertises Bearer support even on a 403. That 403 means the session is
+  // bad, not that the header is unsupported, so the page must not leak the token into the URL.
+  {
+    const fetchImpl = async () => new Response(JSON.stringify({ error: "bad token" }), {
+      status: 403,
+      headers: { "X-Toki-Auth": "bearer" },
+    });
+    const { mod } = pageTransport("http://127.0.0.1:1", "expired", fetchImpl);
+    try {
+      await mod.api("/api/agents");
+    } catch {}
+    assert.equal(mod.legacy, false, "an expired Bearer token must not fall back to a query token");
+    console.log("ok  expired Bearer token does not fall back to query");
+  }
+
   const previous = previousServer();
   if (previous) {
     try {

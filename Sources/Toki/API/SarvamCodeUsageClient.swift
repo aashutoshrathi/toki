@@ -409,6 +409,7 @@ struct SarvamCodeUsageClient {
         let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
         defer { try? handle.close() }
         var buffer = Data()
+        var discarding = false
         while true {
             let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
             if chunk.isEmpty { break }
@@ -416,13 +417,21 @@ struct SarvamCodeUsageClient {
             while let newline = buffer.firstIndex(of: 0x0A) {
                 let line = Data(buffer[..<newline])
                 buffer.removeSubrange(...newline)
+                if discarding {
+                    // This newline ends the oversized record; resume at the next one.
+                    discarding = false
+                    continue
+                }
                 if !line.isEmpty, line.count <= maximumRecordBytes { body(line) }
             }
             if buffer.count > maximumRecordBytes {
+                // Drop the partial record and keep discarding until its newline. Emitting the
+                // tail as a new record would hand the decoder a fragment it cannot parse.
                 buffer.removeAll(keepingCapacity: true)
+                discarding = true
             }
         }
-        if !buffer.isEmpty, buffer.count <= maximumRecordBytes { body(buffer) }
+        if !discarding, !buffer.isEmpty, buffer.count <= maximumRecordBytes { body(buffer) }
     }
 
     private static func parseTimestamp(_ raw: String) -> Date? {

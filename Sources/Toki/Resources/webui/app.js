@@ -236,6 +236,12 @@ async function resolveTokenTransport(generation, scope) {
       if (generation == authGeneration) tokenTransport = "header";
       return tokenTransport;
     }
+    // A current server advertises Bearer support. A 403 from it means the token is bad or
+    // expired, not that the header is unsupported, so do not leak the token into the URL.
+    if (probe.headers.get("X-Toki-Auth") === "bearer") {
+      if (generation == authGeneration) tokenTransport = "header";
+      return tokenTransport;
+    }
   } catch (blocked) {}
   try {
     const probe = await tokenedRequest("/api/agents", undefined, true, scope);

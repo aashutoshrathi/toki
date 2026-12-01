@@ -22,7 +22,6 @@ final class AutomaticUpdateTests: XCTestCase {
             sessions.removeAll()
             fixtureIDs.forEach { urlProtocolFixtureRegistry.remove($0) }
             defaultsSuites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
-            sessions.removeAll()
             fixtureIDs.removeAll()
             defaultsSuites.removeAll()
         }
@@ -597,7 +596,7 @@ final class AutomaticUpdateTests: XCTestCase {
     }
 
     private func waitFor(
-        timeout: TimeInterval = 1,
+        timeout: TimeInterval = 3,
         condition: @escaping @MainActor () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)

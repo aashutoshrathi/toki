@@ -52,8 +52,33 @@ let agentCommandSearchPath = [
 enum SecureStore {
     static func write(data: Data, to url: URL) throws {
         let resolved = url.resolvingSymlinksInPath()
-        try data.write(to: resolved, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: resolved.path)
+        let directory = resolved.deletingLastPathComponent()
+        let temporary = directory.appendingPathComponent(
+            ".\(resolved.lastPathComponent).\(UUID().uuidString).tmp"
+        )
+        // Create the replacement with owner-only permissions before any bytes are written.
+        // Writing first and chmod-ing afterwards leaves a window where the secret is readable.
+        guard FileManager.default.createFile(
+            atPath: temporary.path,
+            contents: data,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            if FileManager.default.fileExists(atPath: resolved.path) {
+                _ = try FileManager.default.replaceItemAt(resolved, withItemAt: temporary)
+            } else {
+                try FileManager.default.moveItem(at: temporary, to: resolved)
+            }
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: resolved.path
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
+        }
     }
 }
 
@@ -65,14 +90,25 @@ enum Shell {
     // failed run is the dangerous option: sqlite3 streams rows as it produces them, so a query
     // that dies halfway leaves real-looking output behind. Callers treat nil as "couldn't read",
     // which is the truth; they had no way to notice a short answer.
-    static func output(_ executable: String, _ arguments: [String], cwd: String? = nil) -> String? {
-        try? run(executable, arguments, cwd: cwd, throwOnFailure: true)
+    static func output(
+        _ executable: String,
+        _ arguments: [String],
+        cwd: String? = nil,
+        timeout: TimeInterval = 15
+    ) -> String? {
+        try? run(executable, arguments, cwd: cwd, throwOnFailure: true, timeout: timeout)
     }
 
     // Throws LocalizedErrorMessage(failureMessage) if the process can't launch or exits non-zero.
-    static func require(_ executable: String, _ arguments: [String], cwd: String? = nil, failureMessage: String) throws -> String {
+    static func require(
+        _ executable: String,
+        _ arguments: [String],
+        cwd: String? = nil,
+        timeout: TimeInterval = 15,
+        failureMessage: String
+    ) throws -> String {
         do {
-            return try run(executable, arguments, cwd: cwd, throwOnFailure: true)
+            return try run(executable, arguments, cwd: cwd, throwOnFailure: true, timeout: timeout)
         } catch {
             throw LocalizedErrorMessage(failureMessage)
         }
@@ -80,7 +116,43 @@ enum Shell {
 
     private struct NonZeroExit: Error {}
 
-    private static func run(_ executable: String, _ arguments: [String], cwd: String? = nil, throwOnFailure: Bool) throws -> String {
+    private final class OutputCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage = Data()
+        private var finished = false
+        private let done = DispatchSemaphore(value: 0)
+
+        func append(_ chunk: Data) {
+            lock.lock()
+            storage.append(chunk)
+            lock.unlock()
+        }
+
+        func finish() {
+            lock.lock()
+            let isFirst = !finished
+            finished = true
+            lock.unlock()
+            if isFirst { done.signal() }
+        }
+
+        // A descendant can inherit the pipe and hold it open after the child exits, so this
+        // drain is bounded: take what arrived and stop waiting for an EOF that may never come.
+        func waitForFinish(_ timeout: TimeInterval) -> Data {
+            _ = done.wait(timeout: .now() + timeout)
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+    }
+
+    private static func run(
+        _ executable: String,
+        _ arguments: [String],
+        cwd: String? = nil,
+        throwOnFailure: Bool,
+        timeout: TimeInterval
+    ) throws -> String {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -90,9 +162,58 @@ enum Shell {
         }
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        try process.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+
+        // Read through a readability handler rather than a blocking read on a pool thread: a
+        // child that fills the pipe cannot deadlock us, and a stuck read can never consume the
+        // shared global queue.
+        let handle = output.fileHandleForReading
+        let collector = OutputCollector()
+        handle.readabilityHandler = { readable in
+            let chunk = readable.availableData
+            if chunk.isEmpty {
+                readable.readabilityHandler = nil
+                collector.finish()
+            } else {
+                collector.append(chunk)
+            }
+        }
+        do {
+            try process.run()
+        } catch {
+            handle.readabilityHandler = nil
+            throw error
+        }
+        // Drop our copy of the write end. A process spawned while we still held it would
+        // inherit the descriptor and keep the pipe open after this child exits.
+        try? output.fileHandleForWriting.close()
+
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        var timedOut = false
+        if process.isRunning {
+            timedOut = true
+            process.terminate()
+            let graceDeadline = Date().addingTimeInterval(1)
+            while process.isRunning && Date() < graceDeadline {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        // Bound the exit wait too: a process that ignores SIGKILL must not hold the caller
+        // forever, and its status is unreadable while it is still running.
+        let exitDeadline = Date().addingTimeInterval(2)
+        while process.isRunning && Date() < exitDeadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        let data = collector.waitForFinish(2)
+        handle.readabilityHandler = nil
+        if timedOut || process.isRunning {
+            throw NonZeroExit()
+        }
         if throwOnFailure, process.terminationStatus != 0 {
             throw NonZeroExit()
         }

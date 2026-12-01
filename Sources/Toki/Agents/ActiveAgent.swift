@@ -570,9 +570,11 @@ enum ActiveAgentScanner {
     private static func resolveContext(_ c: Candidate) -> ProcessContext {
         let cached = cachedEntry(for: c.pid)
         let reusable = cached?.command == c.command ? cached : nil
+        // `lsof` reports the real cwd. The command-based fallback decodes Claude's lossy
+        // dash-encoded project folder, so it must not win over the authoritative answer.
         let cwd = reusable?.directory
-            ?? AgentSessionResolver.workingDirectory(fromCommand: c.command)
             ?? AgentSessionResolver.workingDirectory(ofPID: c.pid)
+            ?? AgentSessionResolver.workingDirectory(fromCommand: c.command)
         // Resolving walks the process tree with up to eight `ps` calls, so it's cached. Reuse a
         // cached host only when it's a settled one: a resolved, non-tmux host (a stable terminal
         // like iTerm or VS Code), or a ttyless agent that has no host to find (re-walking those
@@ -639,17 +641,20 @@ enum ActiveAgentScanner {
     // home (~/.codex). A nil return means the read itself failed - the caller then keeps the
     // session provider-scoped rather than guessing.
     private static func codexHome(ofPID pid: Int32) -> String? {
-        guard let output = Shell.output("/bin/ps", ["-E", "-p", String(pid), "-o", "command="]) else {
+        // `-ww` keeps ps from truncating the environment at the terminal width.
+        guard let output = Shell.output("/bin/ps", ["-E", "-ww", "-p", String(pid), "-o", "command="]) else {
             return nil
         }
+        var sawEnvironment = false
         for token in output.split(separator: " ", omittingEmptySubsequences: true) {
+            if token.contains("=") { sawEnvironment = true }
             guard token.hasPrefix("CODEX_HOME=") else { continue }
             let value = String(token.dropFirst("CODEX_HOME=".count))
             return value.isEmpty ? nil : expandedPath(value)
         }
-        // The environment was readable and carried no CODEX_HOME, so the process used the
-        // default home.
-        return expandedPath("~/.codex")
+        // SIP can hide the environment entirely. Only a readable environment with no
+        // CODEX_HOME means the process used the default home; otherwise leave it unknown.
+        return sawEnvironment ? expandedPath("~/.codex") : nil
     }
 
     // `session` is Claude's assigned transcript; every field it backs is read from that one file
@@ -1098,6 +1103,9 @@ enum RexCLI {
         } catch {
             return nil
         }
+        // Release the write end we own, or a sibling process spawned later inherits it and
+        // keeps the pipe open past this child's exit, stalling the read below forever.
+        try? output.fileHandleForWriting.close()
 
         let box = OutputBox()
         let readHandle = output.fileHandleForReading

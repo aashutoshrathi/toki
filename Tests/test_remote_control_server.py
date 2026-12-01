@@ -2555,6 +2555,37 @@ class RemoteControlHardeningTests(unittest.TestCase):
         self.assertIsNone(toki_remote._authority_parts("mac.ts.net:0", 443))
         self.assertIsNone(toki_remote._authority_parts("mac.ts.net:65536", 443))
 
+    def test_int_param_allows_negative_pids_only_when_requested(self):
+        q = {"pid": ["-123"], "offset": ["-4"]}
+        self.assertEqual(toki_remote.int_param(q, "pid", allow_negative=True), -123)
+        self.assertEqual(toki_remote.int_param(q, "pid"), 0)
+        self.assertEqual(toki_remote.int_param(q, "offset"), 0)
+
+    def test_send_rejects_non_object_json(self):
+        handler = toki_remote.Handler.__new__(toki_remote.Handler)
+        handler.path = "/api/send"
+        handler.headers = {}
+        handler.client_address = ("127.0.0.1", 50000)
+        captured = {}
+        handler._gate = lambda: True
+        handler._authed = lambda q: True
+        handler._read_body = lambda: b"[]"
+        handler._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+        handler.do_POST()
+        self.assertEqual(captured["code"], 400)
+        self.assertEqual(captured["obj"]["error"], "bad json")
+
+    def test_pair_rejects_non_object_json(self):
+        handler = toki_remote.Handler.__new__(toki_remote.Handler)
+        handler.headers = {}
+        handler.client_address = ("127.0.0.1", 50000)
+        captured = {}
+        handler._read_body = lambda: b"[]"
+        handler._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+        handler._pair({"token": [toki_remote.TOKEN]})
+        self.assertEqual(captured["code"], 400)
+        self.assertEqual(captured["obj"]["error"], "bad json")
+
     def test_handler_origin_scheme_matrix(self):
         from email.message import Message
 
