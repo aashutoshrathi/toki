@@ -197,7 +197,7 @@ function pageTransport(apiBase, token, fetchImpl) {
 // The hosted origin the server is built to allow. Requests from it are genuinely cross-origin.
 const HOSTED_ORIGIN = "https://rc.toki.aashutosh.dev";
 
-async function check(name, script, extraArgs, expectFallback, { hosted = false } = {}) {
+async function check(name, script, extraArgs, expectFallback, { hosted = false, expectLockout = false } = {}) {
   const port = await freePort();
   const server = startServer(script, port, extraArgs);
   try {
@@ -212,13 +212,35 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false }
     }).then(r => r.json());
     assert.ok(paired.token, `${name}: pairing did not return a session token`);
 
-    const fetchImpl = hosted ? corsEnforcingFetch(HOSTED_ORIGIN) : fetch;
+    // Record every URL the page asks for: the transport it claims is not the point, the point
+    // is whether the session token ended up somewhere it can be logged.
+    const requested = [];
+    const transportFetch = hosted ? corsEnforcingFetch(HOSTED_ORIGIN) : fetch;
+    const fetchImpl = (url, options) => {
+      requested.push(String(url));
+      return transportFetch(url, options);
+    };
     const { mod, lockedOut } = pageTransport(apiBase, paired.token, fetchImpl);
-    const agents = await mod.api("/api/agents");
+    let agents;
+    try {
+      agents = await mod.api("/api/agents");
+    } catch (error) {
+      if (!expectLockout) throw error;
+    }
 
-    assert.ok(Array.isArray(agents), `${name}: the page could not read agents`);
+    if (expectLockout) {
+      assert.equal(lockedOut(), true, `${name}: the page should have reported a bad token`);
+    } else {
+      assert.ok(Array.isArray(agents), `${name}: the page could not read agents`);
+      assert.equal(lockedOut(), false, `${name}: the page locked the user out`);
+    }
     assert.equal(mod.legacy, expectFallback, `${name}: unexpected token transport`);
-    assert.equal(lockedOut(), false, `${name}: the page locked the user out`);
+    const leaked = requested.filter(url => url.includes("token="));
+    if (expectFallback) {
+      assert.ok(leaked.length > 0, `${name}: expected the query-token fallback to be used`);
+    } else {
+      assert.deepEqual(leaked, [], `${name}: the session token leaked into a URL`);
+    }
     console.log(`ok  ${name} (fell back to query token: ${mod.legacy})`);
   } finally {
     server.kill();
@@ -236,27 +258,40 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false }
   // A current server advertises Bearer support even on a 403. That 403 means the session is
   // bad, not that the header is unsupported, so the page must not leak the token into the URL.
   {
-    const fetchImpl = async () => new Response(JSON.stringify({ error: "bad token" }), {
-      status: 403,
-      headers: { "X-Toki-Auth": "bearer" },
-    });
+    const requested = [];
+    const fetchImpl = async (url) => {
+      requested.push(String(url));
+      return new Response(JSON.stringify({ error: "bad token" }), {
+        status: 403,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
     const { mod } = pageTransport("http://127.0.0.1:1", "expired", fetchImpl);
     try {
       await mod.api("/api/agents");
     } catch {}
     assert.equal(mod.legacy, false, "an expired Bearer token must not fall back to a query token");
+    assert.deepEqual(
+      requested.filter(url => url.includes("token=")),
+      [],
+      "an expired Bearer token must never be retried in the query string"
+    );
     console.log("ok  expired Bearer token does not fall back to query");
   }
 
   const previous = previousServer();
   if (previous) {
     try {
-      // A server from before the header existed reads the query string only. The page must notice
-      // and fall back, or every hosted user on an older Toki is locked out the day rc redeploys.
-      await check("same-origin page, previous server", previous, [], true);
       // The one that actually bites: cross-origin, the header is preflighted, and a server that
-      // does not allow it makes the browser block the request with no status to branch on.
+      // does not allow it makes the browser block the request with no status to branch on. That
+      // refusal is the only positive evidence that the server cannot read the header, and it is
+      // what earns the query-token fallback -- or every hosted user on an older Toki is locked
+      // out the day rc redeploys.
       await check("hosted page, previous server", previous, [], true, { hosted: true });
+      // Same-origin, the server served the page itself, so a page that understands Bearer is
+      // never talking to a server that predates it. A bare 403 there is ambiguous, and guessing
+      // legacy would put the session token in the URL, so the page stays on the header.
+      await check("same-origin page, previous server", previous, [], false, { expectLockout: true });
     } finally {
       fs.rmSync(previous, { force: true });
     }

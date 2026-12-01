@@ -168,6 +168,29 @@ final class AgentDisambiguationTests: XCTestCase {
         // dd-hh:mm:ss
         XCTAssertEqual(ActiveAgentScanner.startDate(fromETime: "1-00:00:00")!.timeIntervalSince(now), -86400, accuracy: 2)
     }
+
+    // `ps -E` glues the environment onto argv, so "=" alone proves nothing: an argument like
+    // --config=value has one too, and mistaking it for a readable environment makes the scan
+    // claim the default ~/.codex home when macOS actually hid the environment.
+    func testCodexHomeIsNotGuessedFromAnArgumentThatLooksLikeAnAssignment() {
+        XCTAssertNil(ActiveAgentScanner.codexHome(fromPSOutput: "/opt/homebrew/bin/codex --config=value"))
+        XCTAssertNil(ActiveAgentScanner.codexHome(fromPSOutput: "codex --profile=work --sandbox=read-only"))
+        // A lone uppercase assignment could be an argument; real environments carry PATH.
+        XCTAssertNil(ActiveAgentScanner.codexHome(fromPSOutput: "codex FOO=bar"))
+    }
+
+    func testCodexHomeReadsARealEnvironment() {
+        XCTAssertEqual(
+            ActiveAgentScanner.codexHome(fromPSOutput: "codex PATH=/usr/bin:/bin HOME=/Users/x"),
+            expandedPath("~/.codex")
+        )
+        XCTAssertEqual(
+            ActiveAgentScanner.codexHome(
+                fromPSOutput: "codex PATH=/usr/bin CODEX_HOME=/Users/x/.codex-work"
+            ),
+            expandedPath("/Users/x/.codex-work")
+        )
+    }
 }
 
 // Guards the click regression: promoting blocked agents to the top re-ordered the list while

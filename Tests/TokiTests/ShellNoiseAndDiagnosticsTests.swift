@@ -298,5 +298,45 @@ final class ShellNoiseAndDiagnosticsTests: XCTestCase {
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
         XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "secret")
     }
+
+    // The mode has to be right before the bytes exist: createFile(contents:attributes:) writes
+    // first and chmods after, which leaves the secret readable for that window.
+    func testSecureStoreFileIsPrivateBeforeAnyBytesAreWritten() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secure-first-byte-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let handle = try SecureStore.createOwnerOnlyFile(at: url)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        try handle.write(contentsOf: Data("secret".utf8))
+        try handle.close()
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "secret")
+    }
+
+    // replaceItemAt keeps the destination's mode, so an existing 0o644 file would publish the
+    // new secret at 0o644 until the trailing chmod landed.
+    func testSecureStoreReplacesALooseExistingFileWithAPrivateOne() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("secure-replace-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("old".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+
+        try SecureStore.write(data: Data("new".utf8), to: url)
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "new")
+    }
+
+    func testLogRedactionCoversShortJWTsAndProviderKeys() {
+        let logger = DiagnosticLogger()
+        let redacted = logger.redacted(
+            "jwt eyJhbGciOiJub25lIn0.e30. and key xai-abcdefghijklmno"
+        )
+        // "e30" is {} -- a signed token with an empty payload is still a token.
+        XCTAssertFalse(redacted.contains("eyJhbGciOiJub25lIn0.e30."), redacted)
+        XCTAssertFalse(redacted.contains("xai-abcdefghijklmno"), redacted)
+    }
     #endif
 }

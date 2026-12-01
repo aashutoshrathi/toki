@@ -4476,14 +4476,30 @@ class Handler(BaseHTTPRequestHandler):
         deadline = time.monotonic() + BODY_READ_TIMEOUT
         chunks = []
         remaining = length
-        while remaining > 0:
-            if time.monotonic() > deadline:
-                return None
-            chunk = self.rfile.read(min(remaining, 64 * 1024))
-            if not chunk:
-                return None
-            chunks.append(chunk)
-            remaining -= len(chunk)
+        # read1() returns after a single raw read; a plain read(n) loops internally until it has
+        # n bytes, so the deadline check below would only run once for the whole body.
+        read_once = getattr(self.rfile, "read1", None) or self.rfile.read
+        try:
+            while remaining > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                # The socket timeout only measures inactivity, so bound each read by what is
+                # left of the deadline as well.
+                try:
+                    self.connection.settimeout(left)
+                    chunk = read_once(min(remaining, 64 * 1024))
+                except OSError:
+                    return None
+                if not chunk:
+                    return None
+                chunks.append(chunk)
+                remaining -= len(chunk)
+        finally:
+            try:
+                self.connection.settimeout(BODY_READ_TIMEOUT)
+            except OSError:
+                pass
         return b"".join(chunks)
 
     def _json(self, obj, code=200):

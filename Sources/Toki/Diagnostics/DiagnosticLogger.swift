@@ -53,15 +53,11 @@ final class DiagnosticLogger: @unchecked Sendable {
                 line += "\n"
                 let data = Data(line.utf8)
                 if !fileManager.fileExists(atPath: currentLogURL.path) {
-                    // Create owner-only from the first byte; the default umask would leave
-                    // diagnostics readable by every account on the Mac.
-                    guard fileManager.createFile(
-                        atPath: currentLogURL.path,
-                        contents: data,
-                        attributes: [.posixPermissions: 0o600]
-                    ) else {
-                        throw CocoaError(.fileWriteUnknown)
-                    }
+                    // Create owner-only from the first byte; createFile would write the line
+                    // while the file still carried the default umask.
+                    let handle = try SecureStore.createOwnerOnlyFile(at: currentLogURL)
+                    try handle.write(contentsOf: data)
+                    try handle.close()
                 } else {
                     try? fileManager.setAttributes(
                         [.posixPermissions: 0o600],
@@ -131,7 +127,8 @@ final class DiagnosticLogger: @unchecked Sendable {
         }.reduce(into: "", { $0.append($1) })
     }
 
-    private func redacted(_ value: String) -> String {
+    // Internal rather than private so the redaction rules can be tested directly.
+    func redacted(_ value: String) -> String {
         var result = value
         let home = fileManager.homeDirectoryForCurrentUser.path
         result = result.replacingOccurrences(of: home, with: "~")
@@ -140,7 +137,9 @@ final class DiagnosticLogger: @unchecked Sendable {
         // Provider-prefixed keys and JWTs first: the generic patterns below either miss the
         // hyphenated prefixes or only redact part of a JWT.
         result = replacingMatches(in: result, pattern: #"\b(sk-ant-[A-Za-z0-9_-]{10,}|sk-proj-[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{10,})\b"#, with: "<redacted-credential>")
-        result = replacingMatches(in: result, pattern: #"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#, with: "<redacted-jwt>")
+        // Any JWT shape, including one with an empty or tiny payload ("e30" for {}): the
+        // claims length says nothing about whether the token is real.
+        result = replacingMatches(in: result, pattern: #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])"#, with: "<redacted-jwt>")
         result = replacingMatches(in: result, pattern: #"(?i)\b(sk-[A-Za-z0-9]{20,}|[A-Za-z0-9+/]{40,}={0,2})\b"#, with: "<redacted-credential>")
         result = replacingMatches(in: result, pattern: #"https?://[^\s?#]+[?][^\s]+"#, with: "<redacted-url-query>")
         result = replacingMatches(in: result, pattern: #"\b[0-9a-fA-F]{24,}\b"#, with: "<redacted-id>")

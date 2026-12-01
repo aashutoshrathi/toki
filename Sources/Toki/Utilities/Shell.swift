@@ -50,23 +50,43 @@ let agentCommandSearchPath = [
 ].joined(separator: ":")
 
 enum SecureStore {
+    /// Creates a brand-new file that is owner-only from the instant it exists.
+    ///
+    /// `FileManager.createFile(contents:attributes:)` writes the bytes first and applies the
+    /// attributes afterwards, so the secret is briefly world-readable. `open` applies the mode
+    /// atomically at creation instead. The file must not already exist.
+    static func createOwnerOnlyFile(at url: URL) throws -> FileHandle {
+        let descriptor = open(url.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
     static func write(data: Data, to url: URL) throws {
         let resolved = url.resolvingSymlinksInPath()
         let directory = resolved.deletingLastPathComponent()
         let temporary = directory.appendingPathComponent(
             ".\(resolved.lastPathComponent).\(UUID().uuidString).tmp"
         )
-        // Create the replacement with owner-only permissions before any bytes are written.
-        // Writing first and chmod-ing afterwards leaves a window where the secret is readable.
-        guard FileManager.default.createFile(
-            atPath: temporary.path,
-            contents: data,
-            attributes: [.posixPermissions: 0o600]
-        ) else {
-            throw CocoaError(.fileWriteUnknown)
+        // Build the replacement at 0o600 before any bytes exist, so no intermediate state is
+        // readable by other accounts.
+        do {
+            let handle = try createOwnerOnlyFile(at: temporary)
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
         }
         do {
             if FileManager.default.fileExists(atPath: resolved.path) {
+                // replaceItemAt keeps the destination's mode, so tighten the old file first.
+                // Otherwise the replacement inherits the loose mode for as long as it takes the
+                // chmod below to land.
+                try? FileManager.default.setAttributes(
+                    [.posixPermissions: 0o600],
+                    ofItemAtPath: resolved.path
+                )
                 _ = try FileManager.default.replaceItemAt(resolved, withItemAt: temporary)
             } else {
                 try FileManager.default.moveItem(at: temporary, to: resolved)

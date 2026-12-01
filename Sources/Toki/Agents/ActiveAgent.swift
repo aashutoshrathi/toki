@@ -645,16 +645,35 @@ enum ActiveAgentScanner {
         guard let output = Shell.output("/bin/ps", ["-E", "-ww", "-p", String(pid), "-o", "command="]) else {
             return nil
         }
-        var sawEnvironment = false
+        return codexHome(fromPSOutput: output)
+    }
+
+    // Separated from the `ps` call so the parsing is testable without a live process.
+    static func codexHome(fromPSOutput output: String) -> String? {
+        // `ps -E` appends the environment after argv with no separator, so a token alone cannot
+        // prove one exists: an argument like `--config=value` contains "=" too. Environment
+        // names are plain uppercase identifiers, and the standard ones (PATH, HOME, ...) are
+        // present in any real environment but can never be spelled as an argv token, so they
+        // are the proof that macOS actually returned it.
+        var variables: [String: String] = [:]
         for token in output.split(separator: " ", omittingEmptySubsequences: true) {
-            if token.contains("=") { sawEnvironment = true }
-            guard token.hasPrefix("CODEX_HOME=") else { continue }
-            let value = String(token.dropFirst("CODEX_HOME=".count))
-            return value.isEmpty ? nil : expandedPath(value)
+            guard let separator = token.firstIndex(of: "=") else { continue }
+            let name = token[token.startIndex..<separator]
+            guard isEnvironmentName(name) else { continue }
+            variables[String(name)] = String(token[token.index(after: separator)...])
         }
-        // SIP can hide the environment entirely. Only a readable environment with no
-        // CODEX_HOME means the process used the default home; otherwise leave it unknown.
-        return sawEnvironment ? expandedPath("~/.codex") : nil
+        let standard: Set<String> = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR"]
+        guard !standard.isDisjoint(with: variables.keys) else { return nil }
+        if let codexHome = variables["CODEX_HOME"] {
+            return codexHome.isEmpty ? nil : expandedPath(codexHome)
+        }
+        // A readable environment with no CODEX_HOME means the process used the default home.
+        return expandedPath("~/.codex")
+    }
+
+    private static func isEnvironmentName(_ name: Substring) -> Bool {
+        guard let first = name.first, first.isUppercase || first == "_" else { return false }
+        return name.allSatisfy { $0.isUppercase || $0.isNumber || $0 == "_" }
     }
 
     // `session` is Claude's assigned transcript; every field it backs is read from that one file

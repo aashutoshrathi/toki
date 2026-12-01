@@ -230,9 +230,13 @@ function tokenedRequest(p, o, inQuery, scope) {
 // Probe with GET: old servers either return 403 same-origin or fail the header preflight cross-origin.
 async function resolveTokenTransport(generation, scope) {
   if (tokenTransport) return tokenTransport;
+  // Only a request that never carried the token may prove the server is legacy: its CORS
+  // policy refuses Authorization in the preflight, so fetch throws before anything is sent.
+  let legacyEvidence = false;
   try {
     const probe = await tokenedRequest("/api/agents", undefined, false, scope);
     if (probe.status != 403) {
+      // Any other answer means the server processed the Bearer header.
       if (generation == authGeneration) tokenTransport = "header";
       return tokenTransport;
     }
@@ -242,7 +246,13 @@ async function resolveTokenTransport(generation, scope) {
       if (generation == authGeneration) tokenTransport = "header";
       return tokenTransport;
     }
-  } catch (blocked) {}
+    // A bare 403 is ambiguous: either a server that predates Bearer, or one that supports it
+    // and rejected this token. Guessing wrong puts an expired session token in the URL, so
+    // stay on the header and let the request fail.
+  } catch (blocked) {
+    legacyEvidence = true;
+  }
+  if (!legacyEvidence) return "header";
   try {
     const probe = await tokenedRequest("/api/agents", undefined, true, scope);
     if (probe.ok) {
