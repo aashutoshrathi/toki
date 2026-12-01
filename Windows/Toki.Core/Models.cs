@@ -14,6 +14,8 @@ public sealed record QuotaWindow(string Label, double UsedPercent, DateTimeOffse
 
 public sealed record CodexResetCredits(int Count, IReadOnlyList<DateTimeOffset?> Expirations);
 
+internal enum ProviderSetup { None, ClaudeCode, CodexInstall, CodexSignIn }
+
 public sealed record ProviderSnapshot(
     string Id,
     string Name,
@@ -21,4 +23,6 @@ public sealed record ProviderSnapshot(
     IReadOnlyList<QuotaWindow> Windows,
     string? Error,
     DateTimeOffset CheckedAt,
-    CodexResetCredits? ResetCredits = null);
+    CodexResetCredits? ResetCredits = null) {
+    internal ProviderSetup Setup { get; init; }
+}

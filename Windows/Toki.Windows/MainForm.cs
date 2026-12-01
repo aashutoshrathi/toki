@@ -287,7 +287,7 @@ internal sealed partial class MainForm : Form {
 
     private void UpdateFlyout() {
         var status = _statusLabel.Text;
-        if (!_refreshing && _latestSnapshots.Count > 0) {
+        if (!_refreshing && _latestSnapshots.Any(snapshot => snapshot.Setup == ProviderSetup.None)) {
             status += $" Checked {_latestSnapshots.Max(snapshot => snapshot.CheckedAt).ToLocalTime():t}.";
         }
         _flyout.SetUsage(_latestSnapshots.Select(DisplaySnapshot).ToArray(), status, _refreshing);
@@ -359,14 +359,15 @@ internal sealed partial class MainForm : Form {
             RenderActivity();
             PublishRemote();
             _statusLabel.ForeColor = Theme.MutedText;
-            var failures = snapshots.Count(snapshot => snapshot.Error is not null);
-            if (snapshots.Count == 0) {
-                _statusLabel.Text = "No provider usage is available.";
-            } else {
-                _statusLabel.Text = failures > 0
-                    ? $"{failures} provider(s) unavailable. Check the account cards."
-                    : "Usage is current.";
-            }
+            var needsSetup = snapshots.Count(snapshot => snapshot.Setup != ProviderSetup.None);
+            var failures = snapshots.Count(snapshot => snapshot.Error is not null && snapshot.Setup == ProviderSetup.None);
+            _statusLabel.Text = snapshots.Count switch {
+                0 => "No provider usage is available.",
+                _ when needsSetup == snapshots.Count => "Connect a provider to see your usage.",
+                _ when failures > 0 => "Some provider usage is unavailable.",
+                _ when needsSetup > 0 => "One provider still needs setup.",
+                _ => "Usage is current."
+            };
             _lastCheckedLabel.Text = $"Last checked: {DateTimeOffset.Now:g}";
             UpdateTrayTooltip(snapshots);
             DeliverLowQuotaNotifications(snapshots, refreshStarted);

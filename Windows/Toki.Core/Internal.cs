@@ -1,7 +1,11 @@
 namespace Toki.Core;
 
-internal sealed class ProviderException : Exception {
-    internal ProviderException(string message) : base(message) { }
+internal class ProviderException : Exception {
+    internal ProviderException(string message, ProviderSetup setup = ProviderSetup.None) : base(message) {
+        Setup = setup;
+    }
+
+    internal ProviderSetup Setup { get; }
 }
 
 internal static class PathHelpers {

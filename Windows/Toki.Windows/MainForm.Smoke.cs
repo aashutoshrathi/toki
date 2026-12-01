@@ -78,11 +78,8 @@ internal sealed partial class MainForm {
                 break;
             case 2:
                 WindowTheme.VerifySupportedAttributes(_smokeSettings!.Handle);
-                foreach (var control in Descendants(_smokeSettings).Where(c => c is CheckBox or Button)) {
-                    Require(control.Visible, "All settings options must be visible.");
-                    for (Control? child = control; child?.Parent is { } parent; child = parent) {
-                        Require(parent.ClientRectangle.Contains(child.Bounds), "Settings options must not be clipped.");
-                    }
+                foreach (var control in Descendants(_smokeSettings).Where(c => (c is Label or CheckBox or Button) && c.Visible)) {
+                    VerifyReadable(control, "Settings");
                 }
                 SaveSmokeImage(_smokeSettings, "TOKI_SMOKE_SETTINGS_SCREENSHOT");
                 _smokeSettings.Close();
@@ -95,6 +92,7 @@ internal sealed partial class MainForm {
                 break;
             case 3:
                 Require(_flyout.Visible && !Visible, "Reopening usage must keep the dashboard hidden.");
+                VerifyFreshInstall();
                 Show();
                 Activate();
                 break;
@@ -276,14 +274,47 @@ internal sealed partial class MainForm {
         }
     }
 
+    private void VerifyFreshInstall() {
+        var previous = _latestSnapshots;
+        var normalHeight = _flyout.Height;
+        var now = DateTimeOffset.UtcNow;
+        const string diagnostic = @"Missing C:\Users\Private\.credentials.json";
+        RenderSnapshots([
+            new ProviderSnapshot("claude-code", "Claude Code", "Unavailable", [], diagnostic, now) { Setup = ProviderSetup.ClaudeCode },
+            new ProviderSnapshot("codex", "Codex", "Unavailable", [], diagnostic, now) { Setup = ProviderSetup.CodexInstall }
+        ]);
+        _flyout.SetUsage(_latestSnapshots, "Connect a provider to see your usage.", false);
+        _flyout.PerformLayout();
+        Require(_flyout.Height <= normalHeight, "Setup must fit in the compact flyout.");
+        var controls = Descendants(_flyout).ToArray();
+        Require(controls.OfType<LinkLabel>().Count() == 2, "Both provider setup guides must be available.");
+        Require(controls.All(control => !control.Text.Contains(diagnostic, StringComparison.Ordinal)), "Setup must not show credential paths.");
+        foreach (var control in controls.Where(c => (c is Label or Button) && c.Visible)) {
+            VerifyReadable(control, "Fresh install");
+        }
+        SaveSmokeImage(_flyout, "TOKI_SMOKE_SETUP_SCREENSHOT");
+        RenderSnapshots(previous);
+        UpdateFlyout();
+    }
+
+    private static void VerifyReadable(Control control, string surface) {
+        Require(control.GetPreferredSize(new Size(control.Width, 0)).Height <= control.Height,
+            $"{surface} text '{control.Text}' must fit vertically.");
+        if (control is Button or CheckBox || control is Label { AutoSize: true }) {
+            Require(control.GetPreferredSize(Size.Empty).Width <= control.Width || control.MaximumSize.Width > 0,
+                $"{surface} text '{control.Text}' must fit horizontally.");
+        }
+        for (Control? child = control; child?.Parent is { } parent; child = parent) {
+            Require(parent.ClientRectangle.Contains(child.Bounds), $"{surface} control '{control.Text}' must not be clipped.");
+        }
+    }
+
     private void VerifyFlyoutContent() {
         var controls = Descendants(_flyout).ToArray();
         foreach (var text in new[] { "Claude Code", "Codex", "75% left", "20% left", "60% left", "85% left" }) {
             var label = controls.OfType<Label>().Single(control => control.Text == text);
             Require(label.Visible && label.Width >= label.PreferredWidth, $"Flyout label '{text}' must be readable.");
-            for (Control? child = label; child?.Parent is { } parent; child = parent) {
-                Require(parent.ClientRectangle.Contains(child.Bounds), $"Flyout label '{text}' must not be clipped.");
-            }
+            VerifyReadable(label, "Flyout");
         }
         var bars = controls.OfType<QuotaBar>().ToArray();
         Require(bars.Length == 4 && bars.All(bar => bar.Visible && bar.Width >= _flyout.LogicalToDeviceUnits(200)), "All four fixture quota bars must be visible at usable widths.");

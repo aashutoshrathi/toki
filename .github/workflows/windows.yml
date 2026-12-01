@@ -68,6 +68,7 @@ jobs:
               throw "Toki.exe is missing from $($zip.Name)."
           }
           $env:TOKI_SMOKE_SCREENSHOT = Join-Path $PWD 'artifacts/windows/dashboard-smoke.png'
+          $env:TOKI_SMOKE_SETUP_SCREENSHOT = Join-Path $PWD 'artifacts/windows/setup-smoke.png'
           $env:TOKI_SMOKE_FLYOUT_SCREENSHOT = Join-Path $PWD 'artifacts/windows/flyout-smoke.png'
           $env:TOKI_SMOKE_SETTINGS_SCREENSHOT = Join-Path $PWD 'artifacts/windows/settings-smoke.png'
           $env:TOKI_SMOKE_ACTIVITY_SCREENSHOT = Join-Path $PWD 'artifacts/windows/activity-smoke.png'

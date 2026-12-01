@@ -37,7 +37,7 @@ internal static class CodexBinaryResolver {
                 }
             }
         }
-        throw new ProviderException(NotFoundMessage);
+        throw new ProviderException(NotFoundMessage, ProviderSetup.CodexInstall);
     }
 
     internal static string CodexHome(AppSettings settings, IReadOnlyDictionary<string, string?> environment, string homeDirectory) {

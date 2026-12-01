@@ -17,11 +17,11 @@ internal sealed class SettingsDialog : Form {
 
     internal SettingsDialog(AppSettings settings, bool? startupRegistered) {
         _startupRegistered = startupRegistered;
-        AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96, 96);
         DoubleBuffered = true;
         BackColor = Theme.Background;
-        ClientSize = new Size(720, 570);
+        ClientSize = new Size(640, 480);
         Font = new Font("Segoe UI", 9, FontStyle.Regular, GraphicsUnit.Point);
         ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -31,37 +31,51 @@ internal sealed class SettingsDialog : Form {
         Name = "TokiSettingsDialog";
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        Text = "Toki Settings - Windows Preview";
+        Text = "Toki Settings";
 
         var root = new BufferedTable {
-            BackColor = Theme.Background,
             ColumnCount = 1,
             Dock = DockStyle.Fill,
-            Padding = new Padding(24),
-            RowCount = 6
-        };
-        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 150));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 174));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-
-        root.Controls.Add(Theme.CreateLabel("Settings", 18, Theme.Text, true), 0, 0);
-        root.Controls.Add(Theme.CreateLabel("Leave a path blank to use automatic discovery. Overrides must be absolute paths that exist.", 9.5f, Theme.MutedText), 0, 1);
-
-        var fields = new BufferedTable {
-            BackColor = Theme.Background,
-            ColumnCount = 3,
-            Dock = DockStyle.Fill,
+            Padding = new Padding(18),
             RowCount = 3
         };
-        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
+        root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+        var viewport = new Panel { AutoScroll = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var content = new BufferedTable {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            Dock = DockStyle.Top,
+            RowCount = 4
+        };
+        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (var row = 0; row < content.RowCount; row++) {
+            content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        }
+        var heading = Theme.CreateLabel("Provider paths", 13, Theme.Text, true);
+        heading.Margin = new Padding(3, 0, 3, 4);
+        content.Controls.Add(heading, 0, 0);
+        var hint = Theme.CreateLabel("Leave paths blank to find providers automatically.", 9, Theme.MutedText);
+        hint.Margin = new Padding(3, 0, 3, 10);
+        content.Controls.Add(hint, 0, 1);
+
+        var fields = new BufferedTable {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 3,
+            Dock = DockStyle.Top,
+            Margin = new Padding(0, 0, 4, 12),
+            RowCount = 3
+        };
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         for (var row = 0; row < 3; row++) {
-            fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+            fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         }
 
         ConfigureTextBox(_claudeDirectoryTextBox, "ClaudeDirectoryTextBox", settings.ClaudeConfigDirectory);
@@ -71,18 +85,19 @@ internal sealed class SettingsDialog : Form {
         AddDirectoryRow(fields, 0, "&Claude directory", _claudeDirectoryTextBox, "ClaudeConfigDirectory");
         AddDirectoryRow(fields, 1, "Codex &home", _codexHomeTextBox, "CodexHome");
         AddExecutableRow(fields, 2, "Codex &executable", _codexExecutableTextBox);
-        root.Controls.Add(fields, 0, 2);
+        content.Controls.Add(fields, 0, 2);
 
         var options = new FlowLayoutPanel {
-            BackColor = Theme.Background,
-            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Top,
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false
         };
         _notificationsCheckBox.AutoSize = true;
         _notificationsCheckBox.Checked = settings.NotificationsEnabled;
         _notificationsCheckBox.ForeColor = Theme.Text;
-        _notificationsCheckBox.Margin = new Padding(0, 0, 28, 4);
+        _notificationsCheckBox.Margin = new Padding(0, 0, 0, 4);
         _notificationsCheckBox.Name = "NotificationsCheckBox";
         _notificationsCheckBox.Text = "Show &low-quota notifications";
         _doNotDisturbCheckBox.AutoSize = true;
@@ -110,20 +125,30 @@ internal sealed class SettingsDialog : Form {
             : "Windows Startup apps can override this registration.", 9, Theme.MutedText);
         options.Controls.Add(startupNote);
         MaskPaths();
-        root.Controls.Add(options, 0, 3);
+        content.Controls.Add(options, 0, 3);
+        viewport.Controls.Add(content);
+        root.Controls.Add(viewport, 0, 0);
 
-        _errorLabel.AutoSize = false;
-        _errorLabel.AutoEllipsis = true;
-        _errorLabel.Dock = DockStyle.Fill;
+        _errorLabel.AutoSize = true;
+        _errorLabel.Anchor = AnchorStyles.Left;
+        _errorLabel.Visible = false;
         _errorLabel.ForeColor = Theme.Error;
         _errorLabel.Name = "SettingsErrorLabel";
         _errorLabel.TextAlign = ContentAlignment.MiddleLeft;
-        root.Controls.Add(_errorLabel, 0, 4);
+        root.Controls.Add(_errorLabel, 0, 1);
+        root.SizeChanged += (_, _) => {
+            var width = Math.Max(1, root.DisplayRectangle.Width - _errorLabel.Margin.Horizontal);
+            _errorLabel.MaximumSize = new Size(width, 0);
+            hint.MaximumSize = new Size(Math.Max(1, width - LogicalToDeviceUnits(20)), 0);
+            startupNote.MaximumSize = hint.MaximumSize;
+        };
 
         var buttons = new FlowLayoutPanel {
-            BackColor = Theme.Background,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.RightToLeft,
+            Margin = new Padding(0, 10, 0, 0),
             WrapContents = false
         };
         _saveButton = Theme.CreateButton("Save", true);
@@ -131,14 +156,28 @@ internal sealed class SettingsDialog : Form {
         _saveButton.Click += SaveButton_Click;
         _cancelButton = Theme.CreateButton("Cancel");
         _cancelButton.DialogResult = DialogResult.Cancel;
+        foreach (var button in new[] { _saveButton, _cancelButton }) {
+            button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            button.MinimumSize = Size.Empty;
+        }
         _cancelButton.Name = "CancelSettingsButton";
         buttons.Controls.Add(_saveButton);
         buttons.Controls.Add(_cancelButton);
-        root.Controls.Add(buttons, 0, 5);
+        root.Controls.Add(buttons, 0, 2);
 
         Controls.Add(root);
         AcceptButton = _saveButton;
         CancelButton = _cancelButton;
+    }
+
+    protected override void OnLoad(EventArgs e) {
+        base.OnLoad(e);
+        var area = Screen.FromControl(this).WorkingArea;
+        var ideal = SizeFromClientSize(new Size(LogicalToDeviceUnits(640), LogicalToDeviceUnits(480)));
+        var inset = LogicalToDeviceUnits(12);
+        Size = new Size(Math.Min(ideal.Width, area.Width - inset), Math.Min(ideal.Height, area.Height - inset));
+        Location = new Point(Math.Clamp(Left, area.Left, area.Right - Width),
+            Math.Clamp(Top, area.Top, area.Bottom - Height));
     }
 
     protected override void OnHandleCreated(EventArgs e) {
@@ -163,10 +202,10 @@ internal sealed class SettingsDialog : Form {
     }
 
     private static void ConfigureTextBox(TextBox textBox, string name, string? value) {
-        textBox.Margin = new Padding(0, 9, 0, 0);
+        textBox.Margin = new Padding(0, 3, 0, 3);
         textBox.BackColor = Theme.Card;
         textBox.BorderStyle = BorderStyle.FixedSingle;
-        textBox.Dock = DockStyle.Fill;
+        textBox.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         textBox.ForeColor = Theme.Text;
         textBox.Name = name;
         textBox.Text = value ?? string.Empty;
@@ -174,16 +213,17 @@ internal sealed class SettingsDialog : Form {
 
     private static Label CreateFieldLabel(string text) {
         var label = Theme.CreateLabel(text, 9.5f, Theme.Text);
-        label.AutoSize = false;
-        label.Dock = DockStyle.Fill;
+        label.Anchor = AnchorStyles.Left;
+        label.Margin = new Padding(3, 3, 10, 3);
         label.TextAlign = ContentAlignment.MiddleLeft;
         return label;
     }
 
     private static Button CreateBrowseButton() {
-        var button = Theme.CreateButton("Browse...");
+        var button = Theme.CreateButton("Browse…");
         button.Margin = new Padding(8, 2, 0, 2);
-        button.MinimumSize = new Size(84, 32);
+        button.MinimumSize = Size.Empty;
+        button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         return button;
     }
 
@@ -322,6 +362,7 @@ internal sealed class SettingsDialog : Form {
 
     private void ShowValidationError(string error, TextBox textBox) {
         _errorLabel.Text = error;
+        _errorLabel.Visible = true;
         textBox.Focus();
         textBox.SelectAll();
     }

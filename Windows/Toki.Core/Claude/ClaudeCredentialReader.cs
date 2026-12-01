@@ -6,6 +6,8 @@ namespace Toki.Core.Claude;
 internal sealed record ClaudeCredential(string AccessToken, DateTimeOffset? ExpiresAt, string Source, string? Email);
 
 internal static class ClaudeCredentialReader {
+    private sealed class MissingCredentialsException() : ProviderException("no such file");
+
     internal const long MaximumBytes = 256 * 1024;
     internal const string CredentialsFileName = ".credentials.json";
 
@@ -23,17 +25,20 @@ internal static class ClaudeCredentialReader {
             return Read(Path.Combine(ExplicitDirectory(environmentDirectory, homeDirectory), CredentialsFileName), now);
         }
         var attempts = new List<string>();
+        var missingCredentials = true;
         foreach (var directory in CandidateDirectories(environment, homeDirectory)) {
             var path = Path.Combine(directory, CredentialsFileName);
             try {
                 return Read(path, now);
             } catch (ProviderException ex) {
+                missingCredentials &= ex is MissingCredentialsException;
                 attempts.Add($"{path} ({ex.Message})");
             }
         }
         var lookedIn = attempts.Count == 0 ? "the default Claude Code locations" : string.Join(", ", attempts);
         throw new ProviderException(
-            "Couldn't find your Claude Code sign-in. Open Claude Code and run /login, then refresh Toki. Toki looked in " + lookedIn + ".");
+            "Couldn't find your Claude Code sign-in. Open Claude Code and run /login, then refresh Toki. Toki looked in " + lookedIn + ".",
+            missingCredentials ? ProviderSetup.ClaudeCode : ProviderSetup.None);
     }
 
     internal static IReadOnlyList<string> CandidateDirectories(
@@ -71,13 +76,10 @@ internal static class ClaudeCredentialReader {
         FileAttributes attributes;
         long length;
         try {
-            if (!info.Exists) {
-                throw new ProviderException("no such file");
-            }
-            attributes = info.Attributes;
-            length = info.Length;
-        } catch (ProviderException) {
-            throw;
+            attributes = File.GetAttributes(info.FullName);
+            length = (attributes & FileAttributes.Directory) == 0 ? info.Length : 0;
+        } catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) {
+            throw new MissingCredentialsException();
         } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
             throw new ProviderException("the file couldn't be read (check its permissions)");
         }

@@ -41,7 +41,7 @@ internal sealed class ProviderCard : UserControl {
         nameLabel.TextAlign = ContentAlignment.MiddleLeft;
         layout.Controls.Add(nameLabel, 0, 0);
 
-        var detailLabel = Theme.CreateLabel(snapshot.Detail, 9, Theme.MutedText);
+        var detailLabel = Theme.CreateLabel(snapshot.Setup != ProviderSetup.None ? "Setup needed" : snapshot.Detail, 9, Theme.MutedText);
         detailLabel.AutoEllipsis = true;
         detailLabel.AutoSize = false;
         detailLabel.Dock = DockStyle.Fill;
@@ -53,21 +53,31 @@ internal sealed class ProviderCard : UserControl {
             BackColor = Theme.Card,
             Dock = DockStyle.Fill
         };
-        if (!string.IsNullOrWhiteSpace(snapshot.Error)) {
+        if (snapshot.Setup != ProviderSetup.None) {
+            var (instructions, guide) = ProviderSetupView.Create(snapshot.Setup);
+            var setup = new BufferedTable { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill };
+            setup.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            setup.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            setup.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            setup.Controls.Add(instructions, 0, 0);
+            setup.Controls.Add(guide, 0, 1);
+            content.Controls.Add(setup);
+        } else if (!string.IsNullOrWhiteSpace(snapshot.Error)) {
             content.Controls.Add(new Label {
                 AutoSize = false,
                 Dock = DockStyle.Fill,
                 Font = new Font("Segoe UI", 10, FontStyle.Regular, GraphicsUnit.Point),
                 ForeColor = Theme.Error,
                 Text = $"Usage unavailable\n\n{snapshot.Error}",
-                TextAlign = ContentAlignment.MiddleLeft
+                TextAlign = ContentAlignment.MiddleLeft,
+                UseMnemonic = false
             });
         } else {
             content.Controls.Add(CreateContent(snapshot));
         }
         layout.Controls.Add(content, 0, 2);
 
-        var checkedLabel = Theme.CreateLabel($"Checked {snapshot.CheckedAt.ToLocalTime():g}", 8.5f, Theme.MutedText);
+        var checkedLabel = Theme.CreateLabel(snapshot.Setup == ProviderSetup.None ? $"Checked {snapshot.CheckedAt.ToLocalTime():g}" : "", 8.5f, Theme.MutedText);
         checkedLabel.Dock = DockStyle.Fill;
         checkedLabel.TextAlign = ContentAlignment.MiddleLeft;
         layout.Controls.Add(checkedLabel, 0, 3);

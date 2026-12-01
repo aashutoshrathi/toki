@@ -60,7 +60,8 @@ internal sealed class CodexUsageProvider {
         await transport.InitializeAsync(cancellationToken);
         var rateLimits = await transport.RequestAsync(2, "account/rateLimits/read", null, cancellationToken);
         if (rateLimits.Error is { } error) {
-            throw new ProviderException(DescribeRateLimitError(error));
+            var message = DescribeRateLimitError(error, out var setup);
+            throw new ProviderException(message, setup);
         }
         if (rateLimits.Result is null) {
             throw new ProviderException("Codex app-server did not return rate limits.");
@@ -69,15 +70,20 @@ internal sealed class CodexUsageProvider {
         return new CodexAppServerPayload(rateLimits.Result, account.Error is null ? account.Result : null);
     }
 
-    internal static string DescribeRateLimitError(JsonElement error) {
+    internal static string DescribeRateLimitError(JsonElement error) => DescribeRateLimitError(error, out _);
+
+    private static string DescribeRateLimitError(JsonElement error, out ProviderSetup setup) {
+        setup = ProviderSetup.None;
         var message = JsonHelpers.TryGetString(error, "message") ?? "Codex rate limits unavailable";
         var code = error.TryGetProperty("code", out var codeElement) && codeElement.ValueKind == JsonValueKind.Number && codeElement.TryGetInt32(out var parsed) ? parsed : (int?)null;
         if (code == -32600 && message.Contains("authentication required", StringComparison.OrdinalIgnoreCase)) {
+            setup = ProviderSetup.CodexSignIn;
             return "Codex is signed out. Open Codex to sign in.";
         }
         if (code == -32603
             && message.StartsWith("failed to fetch codex rate limits: GET ", StringComparison.Ordinal)
             && message.Contains("/backend-api/wham/usage failed: 401 Unauthorized", StringComparison.Ordinal)) {
+            setup = ProviderSetup.CodexSignIn;
             return "Codex sign-in expired. Open Codex to sign in again.";
         }
         return CodexAppServerTransport.DescribeError(error) + ". Open Codex to check its connection, then refresh Toki.";

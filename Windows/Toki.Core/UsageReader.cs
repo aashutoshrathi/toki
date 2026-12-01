@@ -33,7 +33,9 @@ public static class UsageReader {
             var message = ex is ProviderException
                 ? ex.Message
                 : "Unexpected error reading " + name + " usage.";
-            return new ProviderSnapshot(id, name, "Unavailable", Array.Empty<QuotaWindow>(), message, checkedAt);
+            return new ProviderSnapshot(id, name, "Unavailable", Array.Empty<QuotaWindow>(), message, checkedAt) {
+                Setup = ex is ProviderException providerError ? providerError.Setup : ProviderSetup.None
+            };
         }
     }
 }
