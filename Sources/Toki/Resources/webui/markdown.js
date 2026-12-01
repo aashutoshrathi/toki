@@ -167,7 +167,9 @@
   }
 
   function renderMarkdown(source) {
-    let text = escapeHTML(source);
+    // The fence placeholder uses NUL sentinels. Strip any NUL the source already contains so
+    // user text cannot forge a placeholder and make the fence lookup dereference nothing.
+    let text = escapeHTML(source).replace(/\u0000/g, "\uFFFD");
     const fences = [];
     text = text.replace(/```([a-zA-Z0-9_.-]*)\n([\s\S]*?)```/g, function(_, lang, code) {
       fences.push({ lang: lang || "", code: code });
@@ -180,6 +182,12 @@
       const fence = lines[index].match(/^\u0000F(\d+)\u0000$/);
       if (fence) {
         const block = fences[Number(fence[1])];
+        if (!block) {
+          // Defensive: a forged placeholder must render as text, not throw.
+          output.push("<p>" + inlineMarkdown(lines[index]) + "</p>");
+          index++;
+          continue;
+        }
         const lang = block.lang ? '<span class="code-lang">' + block.lang + "</span>" : '<span class="code-lang">code</span>';
         output.push(
           '<div class="code-block"><div class="code-head">' + lang +

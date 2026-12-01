@@ -2555,6 +2555,37 @@ class RemoteControlHardeningTests(unittest.TestCase):
         self.assertIsNone(toki_remote._authority_parts("mac.ts.net:0", 443))
         self.assertIsNone(toki_remote._authority_parts("mac.ts.net:65536", 443))
 
+    def test_int_param_allows_negative_pids_only_when_requested(self):
+        q = {"pid": ["-123"], "offset": ["-4"]}
+        self.assertEqual(toki_remote.int_param(q, "pid", allow_negative=True), -123)
+        self.assertEqual(toki_remote.int_param(q, "pid"), 0)
+        self.assertEqual(toki_remote.int_param(q, "offset"), 0)
+
+    def test_send_rejects_non_object_json(self):
+        handler = toki_remote.Handler.__new__(toki_remote.Handler)
+        handler.path = "/api/send"
+        handler.headers = {}
+        handler.client_address = ("127.0.0.1", 50000)
+        captured = {}
+        handler._gate = lambda: True
+        handler._authed = lambda q: True
+        handler._read_body = lambda: b"[]"
+        handler._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+        handler.do_POST()
+        self.assertEqual(captured["code"], 400)
+        self.assertEqual(captured["obj"]["error"], "bad json")
+
+    def test_pair_rejects_non_object_json(self):
+        handler = toki_remote.Handler.__new__(toki_remote.Handler)
+        handler.headers = {}
+        handler.client_address = ("127.0.0.1", 50000)
+        captured = {}
+        handler._read_body = lambda: b"[]"
+        handler._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+        handler._pair({"token": [toki_remote.TOKEN]})
+        self.assertEqual(captured["code"], 400)
+        self.assertEqual(captured["obj"]["error"], "bad json")
+
     def test_handler_origin_scheme_matrix(self):
         from email.message import Message
 
@@ -2621,6 +2652,60 @@ class RemoteControlHardeningTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(code, 410)
         kill_mock.assert_not_called()
+
+
+class BodyReadDeadlineTests(unittest.TestCase):
+    """The socket timeout measures inactivity, so a buffered read could outlive the deadline."""
+
+    def _handler(self, length):
+        import socket
+
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        handler = toki_remote.Handler.__new__(toki_remote.Handler)
+        handler.headers = {"Content-Length": str(length)}
+        handler.connection = left
+        handler.rfile = left.makefile("rb")
+        self.addCleanup(handler.rfile.close)
+        return handler, right
+
+    def _trickle(self, sock, total, interval):
+        import threading
+
+        stop = threading.Event()
+
+        def run():
+            try:
+                for _ in range(total):
+                    if stop.is_set():
+                        return
+                    sock.sendall(b"x")
+                    time.sleep(interval)
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(stop.set)
+
+    def test_slow_trickle_is_cut_off_at_the_deadline(self):
+        # 100 bytes at 20 ms apart takes two seconds, far past a 0.25 s deadline.
+        handler, writer = self._handler(100)
+        self._trickle(writer, 100, 0.02)
+        started = time.monotonic()
+        with mock.patch.object(toki_remote, "BODY_READ_TIMEOUT", 0.25):
+            body = handler._read_body()
+        elapsed = time.monotonic() - started
+        self.assertIsNone(body)
+        self.assertLess(elapsed, 1.5, "the upload slot was held past the deadline")
+
+    def test_an_upload_inside_the_deadline_still_completes(self):
+        handler, writer = self._handler(40)
+        self._trickle(writer, 40, 0.01)
+        with mock.patch.object(toki_remote, "BODY_READ_TIMEOUT", 5):
+            body = handler._read_body()
+        self.assertEqual(body, b"x" * 40)
 
 
 if __name__ == "__main__":

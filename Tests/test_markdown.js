@@ -102,4 +102,14 @@ assert.match(fenced, /class="code-copy"/);
 assert.match(fenced, /<pre><code>let x = &quot;&lt;tag&gt;&quot;\n<\/code><\/pre>/);
 assert.doesNotMatch(fenced, /<tag>/);
 
+// A NUL sentinel in the source must not be mistaken for a fence placeholder or throw.
+const sentinel = renderMarkdown("before \u0000F0\u0000 after");
+assert.doesNotMatch(sentinel, /class="code-block"/);
+assert.match(sentinel, /before/);
+assert.match(sentinel, /after/);
+
+const forged = renderMarkdown("```js\ncode\n```\n\u0000F9\u0000");
+assert.match(forged, /class="code-block"/);
+assert.doesNotMatch(forged, /undefined/);
+
 console.log("markdown table and link tests passed");

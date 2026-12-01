@@ -94,6 +94,7 @@ enum ZedThreadStore {
         let readAt: Date
     }
     private nonisolated(unsafe) static var cache: [String: CacheEntry] = [:]
+    private static let cacheLock = NSLock()
 
     /// A read that failed says nothing about what the database holds, so it is only held long
     /// enough to keep a channel with no threads table from being re-queried on every scan.
@@ -115,14 +116,19 @@ enum ZedThreadStore {
     static func threads(inDatabase path: String, limit: Int) -> [Thread] {
         let now = Date()
         let signature = signature(of: path)
-        if let cached = cache[path], cached.signature == signature,
+        cacheLock.lock()
+        let cached = cache[path]
+        cacheLock.unlock()
+        if let cached, cached.signature == signature,
            cached.succeeded || now.timeIntervalSince(cached.readAt) < failedReadRetryInterval {
             return cached.threads
         }
         let raw = read(database: path, query: listQuery(limit: limit))
             ?? read(database: path, query: legacyListQuery(limit: limit))
         let threads = (raw?.split(separator: "\n").compactMap(parse(row:)) ?? [])
+        cacheLock.lock()
         cache[path] = CacheEntry(signature: signature, threads: threads, succeeded: raw != nil, readAt: now)
+        cacheLock.unlock()
         return threads
     }
 
