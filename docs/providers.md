@@ -111,19 +111,9 @@ Usage recorded under OpenCode's `sarvam` provider appears under Sarvam Code inst
 
 Vercel's `fx`. Auto-detected from its local usage ledger (`~/.fx/usage.jsonl`); no configuration. Toki aggregates today, this-week, and this-month token spend from that ledger, and reads the AI Gateway credit balance from `fx credits --json`. Session titles and activity come from `~/.fx/sessions/index.json`.
 
-## Cursor
-
-Detected when either the `cursor-agent` CLI or the Cursor desktop app is installed. Toki shows Cursor sessions and local AI-edit and chat activity. It reads usage from a plaintext desktop sign-in or, when that is unavailable, an existing file-backed CLI sign-in in `~/.cursor/auth.json`. Both sources can show the weekly allowance for The X Subscription or billing-cycle spend and tokens for legacy plans. If neither source is available, the card shows local activity only. For account usage, see [Cursor's usage guide](https://cursor.com/help/models-and-usage/usage-limits#how-do-i-check-my-usage).
-
-The legacy spend ring uses the cap reported by Cursor, which can be the team's shared cap. Set a personal display cap in dollars with a configured account:
-
-```json
-{ "label": "Cursor", "type": "cursor", "limit": 20 }
-```
-
 ## Grok Build
 
-Toki reads the weekly allowance and reset from the signed-in Grok Build CLI. When Cursor confirms The X Subscription and both providers report the same account and reset time, the Cursor & Grok card shows one weekly allowance and sessions from both tools.
+Auto-detected when the unified Grok Build / Cursor agent CLI (`grok` or `agent`, unified version `2.0.6` or later) is installed. Toki reads your weekly plan allowance, reset time, and any pay-as-you-go spend from `grok usage --json` (or `agent usage --json`), and reads the signed-in email from `whoami --format json`. API-key-only sessions (`XAI_API_KEY`) are shown without a subscription ring, and retired standalone Cursor account entries in existing configs are skipped automatically.
 
 ## Antigravity
 

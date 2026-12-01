@@ -127,12 +127,6 @@ struct ResetGrantItem: Identifiable, Hashable, Sendable {
     }
 }
 
-struct WeeklySubscriptionQuota: Hashable {
-    let email: String
-    let ratio: Double
-    let window: RateLimitWindow
-}
-
 struct AccountSnapshot: Identifiable, Hashable {
     var id: String
     var name: String
@@ -252,20 +246,6 @@ struct AccountSnapshot: Identifiable, Hashable {
     var isAgentDetectionOnly: Bool = false
     var isSignInExpired: Bool = false
     var lastActivity: Date? = nil
-    var weeklySubscriptionQuota: WeeklySubscriptionQuota? = nil
-    var sharedWithCursorID: String? = nil
-    var cursorIdentity: String? = nil
-
-    func sessionProviders(among snapshots: [AccountSnapshot]) -> Set<Provider> {
-        if provider == .cursor, snapshots.contains(where: { $0.sharedWithCursorID == id }) {
-            return [.cursor, .grok]
-        }
-        return [provider]
-    }
-
-    func sharedDisplayName(among snapshots: [AccountSnapshot]) -> String {
-        sessionProviders(among: snapshots).count > 1 ? "\(name) & Grok" : name
-    }
 
     static let loadingPrimary = "Refreshing"
 

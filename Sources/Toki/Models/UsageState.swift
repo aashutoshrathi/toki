@@ -56,11 +56,32 @@ struct UsageState: Codable {
         eventLastRecordedAt = try container.decodeIfPresent([String: Date].self, forKey: .eventLastRecordedAt) ?? [:]
         preferences = try container.decodeIfPresent(AppPreferences.self, forKey: .preferences) ?? AppPreferences()
         events = try container.decodeIfPresent([TokiEvent].self, forKey: .events) ?? []
-        history = try container.decodeIfPresent([UsageHistoryEntry].self, forKey: .history) ?? []
+        history = try Self.decodeHistory(from: container)
         session = try container.decodeIfPresent(SessionState.self, forKey: .session)
         autoRedeemedWindowEnds = try container.decodeIfPresent([String: Date].self, forKey: .autoRedeemedWindowEnds) ?? [:]
         autoRedeemedExpiries = try container.decodeIfPresent([String: Date].self, forKey: .autoRedeemedExpiries) ?? [:]
         autoRedeemedGrantIDs = try container.decodeIfPresent([String: String].self, forKey: .autoRedeemedGrantIDs) ?? [:]
+    }
+
+    // Decodes history one entry at a time so entries recorded by a retired or future provider
+    // (e.g. "cursor", "gemini") are dropped cleanly without failing the whole state file.
+    // Malformed entries for supported providers still throw so genuine corruption isn't hidden.
+    private static func decodeHistory(from container: KeyedDecodingContainer<CodingKeys>) throws -> [UsageHistoryEntry] {
+        guard container.contains(.history), !(try container.decodeNil(forKey: .history)) else {
+            return []
+        }
+        var entries = try container.nestedUnkeyedContainer(forKey: .history)
+        var decoded: [UsageHistoryEntry] = []
+        while !entries.isAtEnd {
+            let entryDecoder = try entries.superDecoder()
+            let probe = try entryDecoder.container(keyedBy: UsageHistoryEntry.ProviderProbeKeys.self)
+            if let rawProvider = try probe.decodeIfPresent(String.self, forKey: .provider),
+               Provider(rawValue: rawProvider) == nil {
+                continue
+            }
+            decoded.append(try UsageHistoryEntry(from: entryDecoder))
+        }
+        return decoded
     }
 }
 
@@ -329,6 +350,10 @@ struct UsageHistoryEntry: Codable, Identifiable, Hashable {
     var provider: Provider
     var remainingRatio: Double?
     var primary: String
+
+    fileprivate enum ProviderProbeKeys: String, CodingKey {
+        case provider
+    }
 }
 
 struct SessionState: Codable, Equatable {

@@ -17,9 +17,9 @@ extension AppConfig {
             let keys = try entry.container(keyedBy: AccountConfig.CodingKeys.self)
             let type = try keys.decodeIfPresent(String.self, forKey: .type)
                 ?? keys.decodeIfPresent(String.self, forKey: .provider)
-            // Onboarding persisted Gemini CLI accounts. Skip those entries so they
-            // cannot block access to other accounts in the same config.
-            guard type != "gemini" else { continue }
+            // Onboarding previously persisted Gemini CLI and Cursor accounts. Skip retired
+            // entries so they cannot block access to other accounts in the same config.
+            guard type != "gemini", type != "cursor" else { continue }
             accounts.append(try AccountConfig(from: entry))
         }
         self.init(

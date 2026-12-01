@@ -105,8 +105,7 @@ struct AccountGroupCard: View {
     }
 
     private var sessionCount: [ActiveAgent] {
-        let providers = Set(snapshots.flatMap { $0.sessionProviders(among: store.snapshots) })
-        return store.activeAgents.filter { providers.contains($0.provider) }
+        store.activeAgents.filter { $0.provider == provider }
     }
 
     private var rowBackground: Color {

@@ -159,8 +159,36 @@ final class StateCompatibilityTests: XCTestCase {
     // A state file written by a newer build that knows a provider this one doesn't must lose
     // only that pin, not the whole decode.
     func testUnknownPinnedProviderIsDroppedRatherThanThrown() throws {
-        let state = try decodeState(#"{"preferences": {"menuBarMode": "pinned", "menuBarPinnedProviders": ["codex", "gemini", "sentientOverlord"]}}"#)
+        let state = try decodeState(#"{"preferences": {"menuBarMode": "pinned", "menuBarPinnedProviders": ["codex", "cursor", "gemini", "sentientOverlord"]}}"#)
         XCTAssertEqual(state.preferences.menuBarPinnedProviders, [.codex])
+    }
+
+    func testRetiredProviderHistoryEntriesAreSkippedWithoutLosingValidHistory() throws {
+        let json = """
+        {
+          "preferences": {"dndEnabled": true, "menuBarPinnedProviders": ["cursor", "grok"]},
+          "history": [
+            {"id":"6C7E4C8E-0000-0000-0000-000000000001","timestamp":"2026-07-01T10:00:00Z","accountID":"claude","accountName":"Claude","provider":"claudeCode","remainingRatio":0.5,"primary":"50% left"},
+            {"id":"6C7E4C8E-0000-0000-0000-000000000002","timestamp":"2026-07-01T10:05:00Z","accountID":"cursor","accountName":"Cursor","provider":"cursor","remainingRatio":0.8,"primary":"80% left"},
+            {"id":"6C7E4C8E-0000-0000-0000-000000000003","timestamp":"2026-07-01T10:10:00Z","accountID":"grok","accountName":"Grok Build","provider":"grok","remainingRatio":0.95,"primary":"95% left"}
+          ]
+        }
+        """
+        let state = try decodeState(json)
+        XCTAssertTrue(state.preferences.dndEnabled)
+        XCTAssertEqual(state.preferences.menuBarPinnedProviders, [.grok])
+        XCTAssertEqual(state.history.map(\.provider), [.claudeCode, .grok])
+    }
+
+    func testMalformedHistoryEntryForSupportedProviderStillThrows() {
+        let json = """
+        {
+          "history": [
+            {"id":"6C7E4C8E-0000-0000-0000-000000000001","provider":"grok"}
+          ]
+        }
+        """
+        XCTAssertThrowsError(try decodeState(json))
     }
 
     // A state file written before the key existed adopts the current default, which is Stacked:
@@ -199,6 +227,28 @@ final class ConfigCompatibilityTests: XCTestCase {
 
     func testConfigWithOnlyGeminiCLIAccountsLoadsForOnboarding() throws {
         let json = #"{"accounts":[{"label":"Gemini","type":"gemini"}]}"#
+        let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+        XCTAssertTrue(config.accounts.isEmpty)
+    }
+
+    func testConfigSkipsRetiredCursorAccountsWithEitherSavedKey() throws {
+        let json = """
+        {
+          "accounts": [
+            {"id": "cursor", "label": "Cursor", "type": "cursor", "limit": 20},
+            {"name": "Legacy Cursor", "provider": "cursor"},
+            {"id": "grok", "label": "Grok Build", "type": "grok"}
+          ]
+        }
+        """
+        let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
+        try ConfigLoader.validate(config)
+        XCTAssertEqual(config.accounts.map(\.id), ["grok"])
+        XCTAssertEqual(config.accounts.map(\.provider), [.grok])
+    }
+
+    func testConfigWithOnlyCursorAccountsLoadsForOnboarding() throws {
+        let json = #"{"accounts":[{"label":"Cursor","type":"cursor"}]}"#
         let config = try JSONDecoder().decode(AppConfig.self, from: Data(json.utf8))
         XCTAssertTrue(config.accounts.isEmpty)
     }

@@ -51,7 +51,7 @@ final class AutoResetTests: XCTestCase {
 
     func testSkipsErroredAndUnsupportedProviders() {
         XCTAssertFalse(shouldAutoRedeemReset(snapshot(weeklyLeft: 2, isError: true), weeklyPercentLeft: 10, minimumHoursRemaining: 1, lastRedeemedWindowEnd: nil, now: now))
-        XCTAssertFalse(shouldAutoRedeemReset(snapshot(provider: .cursor, weeklyLeft: 2), weeklyPercentLeft: 10, minimumHoursRemaining: 1, lastRedeemedWindowEnd: nil, now: now))
+        XCTAssertFalse(shouldAutoRedeemReset(snapshot(provider: .grok, weeklyLeft: 2), weeklyPercentLeft: 10, minimumHoursRemaining: 1, lastRedeemedWindowEnd: nil, now: now))
     }
 
     func testCodexWithoutIdentityCannotRedeem() {
@@ -94,7 +94,7 @@ final class AutoResetTests: XCTestCase {
     func testExpiryNeedsABankedResetOnASupportedProvider() {
         let soon = now.addingTimeInterval(60)
         XCTAssertFalse(expiring(snapshot(weeklyLeft: 80, credits: 0, expiry: soon), within: 5))
-        XCTAssertFalse(expiring(snapshot(provider: .cursor, weeklyLeft: 80, expiry: soon), within: 5))
+        XCTAssertFalse(expiring(snapshot(provider: .grok, weeklyLeft: 80, expiry: soon), within: 5))
         XCTAssertFalse(expiring(snapshot(weeklyLeft: 80, expiry: soon, isError: true), within: 5))
     }
 
@@ -144,7 +144,7 @@ final class AutoResetTests: XCTestCase {
     }
 
     func testNoMarkerForProvidersWithoutResets() throws {
-        let account = snapshot(provider: .cursor, weeklyLeft: 60)
+        let account = snapshot(provider: .grok, weeklyLeft: 60)
         let weekly = try XCTUnwrap(account.secondaryWindow)
         XCTAssertNil(autoResetMarkerRatio(for: weekly, in: account, preferences: preferences(enabled: true, percentLeft: 10)))
     }

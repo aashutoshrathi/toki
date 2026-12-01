@@ -287,6 +287,7 @@ final class PiUsageClientTests: XCTestCase {
     }
 
     func testProcessClassificationIsNarrow() {
+        let verifiedGrok: Set<String> = ["/Users/x/.local/bin/agent", "/Users/x/.grok/bin/agent-host"]
         let matches: [(String, Provider)] = [
             ("/opt/homebrew/bin/opencode", .openCode),
             ("/usr/local/bin/copilot", .copilot),
@@ -294,11 +295,11 @@ final class PiUsageClientTests: XCTestCase {
             ("/opt/homebrew/bin/codex", .codex),
             ("node /x/@openai/codex/dist/cli.js", .codex),
             ("/usr/local/bin/claude", .claudeCode),
-            ("/usr/local/bin/cursor-agent", .cursor),
-            ("/Users/x/.local/bin/cursor-agent --use-system-ca /Users/x/.local/share/cursor-agent/versions/v/index.js", .cursor),
             ("/Users/x/.local/bin/agy", .antigravity),
             ("/Users/x/.local/bin/fx", .fx),
             ("/usr/local/bin/grok", .grok),
+            ("/Users/x/.local/bin/agent", .grok),
+            ("/Users/x/.grok/bin/agent-host", .grok),
             ("/opt/homebrew/bin/pi", .pi),
             ("node /x/@earendil-works/pi-coding-agent/dist/cli.js", .pi),
             ("bun /x/@mariozechner/pi-coding-agent/dist/cli.js", .pi),
@@ -308,7 +309,11 @@ final class PiUsageClientTests: XCTestCase {
             ("/usr/bin/node /Users/x/Library/Application Support/Zed/external_agents/registry/codex-acp/v_1/node_modules/@openai/codex/dist/cli.js", .zed)
         ]
         for (command, expected) in matches {
-            XCTAssertEqual(ActiveAgentScanner.providerForCommand(command), expected, command)
+            XCTAssertEqual(
+                ActiveAgentScanner.providerForCommand(command, verifiedGrokPaths: verifiedGrok),
+                expected,
+                command
+            )
         }
 
         let nonMatches = [
@@ -320,8 +325,15 @@ final class PiUsageClientTests: XCTestCase {
             "node /tmp/codex-helper.js",
             "/usr/local/bin/gemini",
             "node /x/bin/gemini",
+            "/usr/local/bin/cursor-agent",
             "node /tmp/cursor-helper.js",
             "/usr/local/bin/cursor",
+            "/usr/local/bin/agent",
+            "agent",
+            "/usr/local/bin/grok usage --json --leader-socket /tmp/toki-usage-123/grok.sock",
+            "/Users/x/.local/bin/agent usage --json",
+            "/Users/x/.local/bin/agent whoami --format json",
+            "/Users/x/.grok/bin/agent-host --leader-socket /tmp/toki-usage-123/grok.sock",
             "node /tmp/agy-helper.js",
             "node /tmp/fx-helper.js",
             "node /tmp/zed-helper.js",
@@ -329,7 +341,10 @@ final class PiUsageClientTests: XCTestCase {
             "/Applications/Zed.app/Contents/MacOS/zed"
         ]
         for command in nonMatches {
-            XCTAssertNil(ActiveAgentScanner.providerForCommand(command), command)
+            XCTAssertNil(
+                ActiveAgentScanner.providerForCommand(command, verifiedGrokPaths: verifiedGrok),
+                command
+            )
         }
     }
 

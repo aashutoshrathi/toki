@@ -4,121 +4,216 @@ import XCTest
 
 final class ProviderQuotaTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
-    private let reset = "2027-01-17T04:00:00.123Z"
+    private let reset = "2027-01-17T04:00:00Z"
 
-    func testCursorRequiresUnifiedCurrentIncludedAllowance() throws {
-        var response: [String: Any] = [
-            "isUnified": true,
-            "usagePercent": 13.25,
-            "hasNonZeroIncludedLimit": true,
-            "nextResetTimestampUtc": reset
-        ]
-        let usage = try XCTUnwrap(CursorUsageClient.parseUnifiedUsage(response, now: now))
-        XCTAssertEqual(usage.ratio, 0.8675, accuracy: 0.0001)
-        XCTAssertEqual(usage.window.resetAt, resetDate(reset))
-        response["usagePercent"] = false
-        XCTAssertNil(CursorUsageClient.parseUnifiedUsage(response, now: now))
-        response["usagePercent"] = 0
-        XCTAssertEqual(CursorUsageClient.parseUnifiedUsage(response, now: now)?.ratio, 1)
-        response["isUnified"] = false
-        XCTAssertNil(CursorUsageClient.parseUnifiedUsage(response, now: now))
-        response["isUnified"] = true
-        response["includedLimitZero"] = true
-        XCTAssertNil(CursorUsageClient.parseUnifiedUsage(response, now: now))
-    }
-
-    func testCursorOutageOnlyFallsBackForIdentifiedLegacyPlans() {
-        XCTAssertTrue(CursorUsageClient.isLegacyMembership("PRO"))
-        XCTAssertTrue(CursorUsageClient.isLegacyMembership("pro_plus"))
-        XCTAssertFalse(CursorUsageClient.isLegacyMembership("premium"))
-        XCTAssertFalse(CursorUsageClient.isLegacyMembership("ultra"))
-        XCTAssertFalse(CursorUsageClient.isLegacyMembership(nil))
-    }
-
-    func testCursorCacheRequiresTheCurrentLoginAndAnUnexpiredWindow() throws {
-        let reset = try XCTUnwrap(resetDate(self.reset))
-        let snapshot = AccountSnapshot(
-            id: "cursor", name: "Cursor", provider: .cursor, primary: "70% left", subtitle: "",
-            remainingRatio: 0.7, metrics: [],
-            primaryWindow: RateLimitWindow(label: "7d", percentLeft: 70, resetAt: reset),
-            cursorIdentity: "user_example"
-        )
-        let same = CursorAuth.Login.connected(.init(token: "fixture", userId: "user_example"))
-        let switched = CursorAuth.Login.connected(.init(token: "fixture", userId: "user_other"))
-        XCTAssertEqual(CursorUsageClient.verifiedPrevious(snapshot, login: same, now: now), snapshot)
-        XCTAssertNil(CursorUsageClient.verifiedPrevious(snapshot, login: switched, now: now))
-        XCTAssertNil(CursorUsageClient.verifiedPrevious(snapshot, login: same, now: reset))
-        XCTAssertNil(CursorUsageClient.verifiedPrevious(snapshot, login: .missing, now: now))
-    }
-
-    func testGrokSharesOnlyAVerifiedCursorAllowanceAndRetainsItsOwnReading() throws {
-        let grokAccount = AccountConfig(id: "grok", name: "Grok", provider: .grok)
-        let grokBilling: [String: Any] = [
-            "subscription_tier": "Fixture Plan",
-            "config": [
-                "creditUsagePercent": 13,
-                "currentPeriod": ["type": "USAGE_PERIOD_TYPE_WEEKLY", "end": reset]
-            ]
-        ]
-        var cursor = AccountSnapshot(
-            id: "cursor", name: "Cursor", provider: .cursor, primary: "", subtitle: "",
-            remainingRatio: 0.8675, metrics: [],
-            primaryWindow: RateLimitWindow(label: "7d", percentLeft: 87, resetAt: resetDate(reset))
-        )
-        let grok = try XCTUnwrap(GrokUsageClient.snapshot(
-            for: grokAccount, billing: grokBilling, email: "account@example.com", now: now
-        ))
-        XCTAssertEqual(emailAddress(in: grok), "account@example.com")
-        XCTAssertEqual(grok.accountInfo.first { $0.label == "Plan" }?.value, "Fixture Plan")
-        let standalone = RemoteControlServer.usagePayload(from: [grok], preferences: AppPreferences(), now: now)
-        XCTAssertEqual(standalone.first?["detail"] as? String, "Fixture Plan")
-        XCTAssertFalse(String(decoding: try JSONSerialization.data(withJSONObject: standalone), as: UTF8.self)
-            .contains("account@example.com"))
-        let cursorWindow = try XCTUnwrap(cursor.primaryWindow)
-        cursor.weeklySubscriptionQuota = WeeklySubscriptionQuota(email: "someone@example.com", ratio: 0.8675, window: cursorWindow)
-        XCTAssertEqual(UsageFetcher.reconcileSharedWeeklyQuota([cursor, grok])[1].remainingRatio, 0.87)
-
-        cursor.weeklySubscriptionQuota = WeeklySubscriptionQuota(email: "Account@example.com", ratio: 0.8675, window: cursorWindow)
-        let combined = UsageFetcher.reconcileSharedWeeklyQuota([cursor, grok])
-        let shared = combined[1]
-        XCTAssertEqual(shared.sharedWithCursorID, cursor.id)
-        XCTAssertNil(shared.remainingRatio)
-        XCTAssertNil(shared.primaryWindow)
-        XCTAssertEqual(accountGroups(for: combined).map(\.provider), [.cursor])
-        XCTAssertEqual(cursor.sessionProviders(among: combined), [.cursor, .grok])
-        XCTAssertEqual(cursor.sharedDisplayName(among: combined), "Cursor & Grok")
-        XCTAssertEqual(menuBarEntries(for: combined, mode: .pinned, pinnedProviders: [.grok, .cursor]).map(\.provider), [.cursor])
-        XCTAssertEqual(menuBarEntries(for: combined, mode: .pinned, pinnedProviders: [.grok]).first?.accountLabel, "Cursor & Grok")
-        let companion = RemoteControlServer.usagePayload(from: combined, preferences: AppPreferences(), now: now)
-        XCTAssertEqual(companion.compactMap { $0["id"] as? String }, [cursor.id])
-        let widget = WidgetDataStore.makeSnapshot(entries: [], awaitingInput: 0, snapshots: combined, updatedAt: now)
-        XCTAssertEqual(widget.entries.map(\.displayName), ["Cursor & Grok"])
-        XCTAssertEqual(UsageFetcher.reconcileSharedWeeklyQuota([shared])[0], grok)
-    }
-
-    func testGrokReadsIdentityOnlyFromAnUnambiguousCurrentCredential() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let authFile = root.appendingPathComponent("auth.json")
-        let currentScope = "https://auth.example.com::current"
-        let current = ["auth_mode": "oidc", "key": "fixture", "email": "current@example.com"]
-        var cache = [
-            "https://accounts.x.ai/sign-in": ["auth_mode": "web_login", "key": "fixture", "email": "stale@example.com"],
-            currentScope: current,
-        ]
-        func readEmail() throws -> String? {
-            try JSONSerialization.data(withJSONObject: cache).write(to: authFile)
-            return try GrokCredentialReader.readCredentials(path: authFile.path, requiresUniqueAccount: true).email
+    func testGrokParsesUnifiedUsageJSON() throws {
+        let account = AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
+        let input = Data(#"""
+        {
+          "status": "ok",
+          "plan": "Premium",
+          "period": "weekly",
+          "usedPercent": 1.9284940411700975,
+          "resetsAt": "2027-01-17T04:00:00Z",
+          "payAsYouGo": {
+            "mode": "unlimited",
+            "usedCents": 0
+          },
+          "partialFailure": null
         }
-        XCTAssertEqual(try readEmail(), "current@example.com")
+        """#.utf8)
 
-        cache[currentScope]?.removeValue(forKey: "email")
-        XCTAssertNil(try readEmail())
+        let snapshot = try XCTUnwrap(GrokUsageClient.snapshot(
+            for: account, data: input, email: "account@example.com", now: now
+        ))
+        XCTAssertEqual(snapshot.provider, .grok)
+        XCTAssertEqual(snapshot.provider.displayName, "Grok Build")
+        XCTAssertEqual(try XCTUnwrap(snapshot.remainingRatio), 1 - 1.9284940411700975 / 100, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.primaryWindow?.label, "7d")
+        XCTAssertEqual(snapshot.primaryWindow?.percentLeft, 98)
+        XCTAssertEqual(snapshot.primaryWindow?.resetAt, resetDate(reset))
+        XCTAssertEqual(snapshot.primaryWindow?.duration, 7 * 86_400)
+        XCTAssertEqual(snapshot.subtitle, "Premium")
+        XCTAssertEqual(emailAddress(in: snapshot), "account@example.com")
+        XCTAssertEqual(snapshot.accountInfo.first { $0.label == "Plan" }?.value, "Premium")
+        XCTAssertTrue(snapshot.metrics.isEmpty, "zero pay-as-you-go spend should not clutter metrics")
 
-        cache[currentScope] = current
-        cache["https://auth.example.com::other"] = ["auth_mode": "oidc", "key": "fixture", "email": "other@example.com"]
-        XCTAssertNil(try readEmail())
+        let payload = RemoteControlServer.usagePayload(from: [snapshot], preferences: AppPreferences(), now: now)
+        XCTAssertEqual(payload.first?["detail"] as? String, "Premium")
+        XCTAssertFalse(String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+            .contains("account@example.com"))
+    }
+
+    func testGrokSurfacesPayAsYouGoAndPartialFailureWithoutDroppingQuota() throws {
+        let account = AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
+        let input = Data(#"""
+        {
+          "status": "ok",
+          "plan": "SuperGrok",
+          "period": "weekly",
+          "usedPercent": 42.5,
+          "resetsAt": "2027-01-17T04:00:00Z",
+          "payAsYouGo": {
+            "mode": "capped",
+            "usedCents": 1250,
+            "limitCents": 5000
+          },
+          "partialFailure": "Billing cache is slightly delayed"
+        }
+        """#.utf8)
+
+        let snapshot = try XCTUnwrap(GrokUsageClient.snapshot(for: account, data: input, now: now))
+        XCTAssertEqual(try XCTUnwrap(snapshot.remainingRatio), 0.575, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.primaryWindow?.percentLeft, 58)
+        XCTAssertEqual(snapshot.metrics.first { $0.label == "Pay-as-you-go" }?.value, "\(formatUSD(12.5)) / \(formatUSD(50))")
+        XCTAssertEqual(snapshot.metrics.first { $0.label == "Notice" }?.value, "Billing cache is slightly delayed")
+    }
+
+    func testGrokHandlesModelEndpointAPIKeyMode() throws {
+        let account = AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
+        let input = Data(#"{"status":"modelEndpoint"}"#.utf8)
+        let snapshot = try XCTUnwrap(GrokUsageClient.snapshot(for: account, data: input, now: now))
+        XCTAssertTrue(snapshot.isAgentDetectionOnly)
+        XCTAssertNil(snapshot.remainingRatio)
+        XCTAssertNil(snapshot.primaryWindow)
+        XCTAssertEqual(snapshot.primary, "API key mode")
+    }
+
+    func testGrokRejectsUnsupportedPeriodsExpiredResetsAndInvalidPercent() {
+        let account = AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
+        let cases = [
+            #"{"status":"ok","period":"monthly","usedPercent":10,"resetsAt":"2027-01-17T04:00:00Z"}"#,
+            #"{"status":"ok","period":"weekly","usedPercent":10,"resetsAt":"2020-01-01T00:00:00Z"}"#,
+            #"{"status":"ok","period":"weekly","usedPercent":-1,"resetsAt":"2027-01-17T04:00:00Z"}"#,
+            #"{"status":"error"}"#
+        ]
+        for json in cases {
+            XCTAssertNil(GrokUsageClient.snapshot(for: account, data: Data(json.utf8), now: now), json)
+        }
+    }
+
+    func testGrokParsesVersionAndRequiresUnifiedMinimum() {
+        let unified = GrokUsageClient.parseVersion("grok 2.0.6 (945b2101f8a1, public 1.0.97) [unified]\n")
+        XCTAssertEqual(unified, .init(version: "2.0.6", isUnified: true))
+        XCTAssertTrue(unified.map(GrokUsageClient.isSupportedUnified) ?? false)
+
+        let future = GrokUsageClient.parseVersion("grok 2.1.0 (abc123) [unified]")
+        XCTAssertTrue(future.map(GrokUsageClient.isSupportedUnified) ?? false)
+
+        let olderUnified = GrokUsageClient.parseVersion("grok 2.0.5 (abc123) [unified]")
+        XCTAssertEqual(olderUnified, .init(version: "2.0.5", isUnified: true))
+        XCTAssertFalse(olderUnified.map(GrokUsageClient.isSupportedUnified) ?? true)
+
+        let legacy = GrokUsageClient.parseVersion("grok 1.9.4 (abc123)")
+        XCTAssertEqual(legacy, .init(version: "1.9.4", isUnified: false))
+        XCTAssertFalse(legacy.map(GrokUsageClient.isSupportedUnified) ?? true)
+
+        XCTAssertNil(GrokUsageClient.parseVersion("agent 3.1.0"))
+        XCTAssertNil(GrokUsageClient.parseVersion(""))
+    }
+
+    func testGrokParsesWhoAmIEmailAndUnauthenticatedErrors() {
+        let authenticated = Data(#"""
+        {
+          "status": "authenticated",
+          "isAuthenticated": true,
+          "userInfo": {"email": "dev@example.com", "userId": 123}
+        }
+        """#.utf8)
+        XCTAssertEqual(GrokUsageClient.parseWhoAmIEmail(authenticated), "dev@example.com")
+
+        let unauthenticated = Data(#"{"status":"unauthenticated","isAuthenticated":false,"message":"Not logged in"}"#.utf8)
+        XCTAssertNil(GrokUsageClient.parseWhoAmIEmail(unauthenticated))
+
+        XCTAssertTrue(GrokUsageClient.isUnauthenticatedError("Error: Not signed in. Run `grok login` to authenticate."))
+        XCTAssertTrue(GrokUsageClient.isUnauthenticatedError("Not logged in"))
+        XCTAssertFalse(GrokUsageClient.isUnauthenticatedError("network timeout"))
+    }
+
+    func testCLIJSONProcessCapturesStandardErrorOnNonZeroExit() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "echo 'Error: Not signed in. Run grok login.' >&2; exit 1"]
+        let command = try CLIJSONProcess(
+            process: process,
+            label: "Test CLI",
+            cancellation: CLIJSONProcess.Cancellation(),
+            captureStandardError: true
+        )
+        defer { command.close() }
+        XCTAssertThrowsError(try command.readOutput(timeout: 5)) { error in
+            guard let cliError = error as? CLICommandError else {
+                return XCTFail("Expected CLICommandError, got \(error)")
+            }
+            XCTAssertEqual(cliError.exitCode, 1)
+            XCTAssertTrue(GrokUsageClient.isUnauthenticatedError(cliError.standardError))
+        }
+    }
+
+    func testGrokResolverPrefersGrokFallsBackToAgentAndIgnoresUnrelatedAgent() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("grok-resolver-\(UUID().uuidString)")
+        let binA = root.appendingPathComponent("binA", isDirectory: true)
+        let binB = root.appendingPathComponent("binB", isDirectory: true)
+        let targetDir = root.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: binA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: binB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func makeExecutable(at url: URL) throws {
+            try "#!/bin/sh\nexit 0\n".write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+
+        // Unrelated `agent` in binA, real unified `agent` in binB pointing to target/agent-host.
+        let fakeAgent = binA.appendingPathComponent("agent")
+        let hostBinary = targetDir.appendingPathComponent("agent-host")
+        let realAgent = binB.appendingPathComponent("agent")
+        try makeExecutable(at: fakeAgent)
+        try makeExecutable(at: hostBinary)
+        try FileManager.default.createSymbolicLink(at: realAgent, withDestinationURL: hostBinary)
+
+        let searchPath = "\(binA.path):\(binB.path)"
+        var probed: [String] = []
+        let agentOnly = GrokUsageClient.resolveCLI(searchPath: searchPath) { url in
+            probed.append(url.path)
+            if url.path == fakeAgent.path { return "some-other-agent 4.0.0" }
+            if url.path == realAgent.path { return "grok 2.0.6 (hash, public 1.0.97) [unified]" }
+            return nil
+        }
+        guard case .unified(let resolvedAgent) = agentOnly else {
+            return XCTFail("Expected unified agent CLI, got \(agentOnly)")
+        }
+        XCTAssertEqual(resolvedAgent.commandName, "agent")
+        XCTAssertEqual(resolvedAgent.executableURL.path, realAgent.path)
+        XCTAssertEqual(probed, [fakeAgent.path, realAgent.path])
+
+        // Adding `grok` symlink to the same target prefers `grok` and deduplicates probes when outdated.
+        let realGrok = binA.appendingPathComponent("grok")
+        try FileManager.default.createSymbolicLink(at: realGrok, withDestinationURL: hostBinary)
+
+        probed.removeAll()
+        let prefersGrok = GrokUsageClient.resolveCLI(searchPath: searchPath) { url in
+            probed.append(url.path)
+            if url.path == realGrok.path { return "grok 2.0.6 (hash) [unified]" }
+            return nil
+        }
+        guard case .unified(let resolvedGrok) = prefersGrok else {
+            return XCTFail("Expected unified grok CLI, got \(prefersGrok)")
+        }
+        XCTAssertEqual(resolvedGrok.commandName, "grok")
+        XCTAssertEqual(probed, [realGrok.path])
+
+        // If the shared target is outdated, it is only probed once across grok + agent symlinks.
+        probed.removeAll()
+        let outdated = GrokUsageClient.resolveCLI(searchPath: searchPath) { url in
+            probed.append(url.path)
+            if url.path == realGrok.path { return "grok 2.0.5 (hash) [unified]" }
+            if url.path == fakeAgent.path { return "unrelated 1.0" }
+            return nil
+        }
+        XCTAssertEqual(outdated, .outdated(commandName: "grok", version: "2.0.5", isUnified: true))
+        XCTAssertEqual(probed, [realGrok.path, fakeAgent.path])
     }
 
     func testAntigravityEnablesSlashCommandsForUsageProbe() throws {

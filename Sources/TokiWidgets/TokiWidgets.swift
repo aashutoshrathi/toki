@@ -472,7 +472,6 @@ private struct ProviderGlyph: View {
         case "openCode": return "opencode-logo"
         case "grok": return "grok-logo"
         case "pi": return "pi-logo"
-        case "cursor": return "cursor-logo"
         case "antigravity": return "antigravity-logo"
         case "fx": return "fx-logo"
         case "sarvamCode": return "sarvam-code-logo"

@@ -11,13 +11,17 @@ PAGE="$WORK_DIR/og.html"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 logo() {
-  printf '<div style="width:60px;height:60px;border-radius:14px;background:%s;display:flex;align-items:center;justify-content:center"><img src="%s/%s-logo.svg" width="36" height="36"></div>' "$TILE" "$RES" "$1"
+  local STYLE=""
+  if [ "$1" = "grok" ]; then
+    STYLE=' style="filter:invert(1)"'
+  fi
+  printf '<div style="width:60px;height:60px;border-radius:14px;background:%s;display:flex;align-items:center;justify-content:center"><img src="%s/%s-logo.svg" width="36" height="36"%s></div>' "$TILE" "$RES" "$1" "$STYLE"
 }
 
 render() {
   local BG="$1" FG="$2" MUTED="$3" TILE="$4" SHADOW="$5" SHOT="$6" OUT="$7"
   local LOGOS=""
-  for provider in claude codex cursor opencode antigravity zed; do
+  for provider in claude codex grok opencode antigravity zed; do
     LOGOS+="$(logo "$provider")"
   done
 
