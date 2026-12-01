@@ -31,6 +31,7 @@ struct AvailableUpdate: Equatable {
     let releaseURL: URL
     let downloadURL: URL
     let isPrerelease: Bool
+    var digest: String? = nil
     var whyUpdate: String? = nil
 }
 
@@ -38,10 +39,12 @@ struct GitHubRelease: Decodable, Sendable {
     struct Asset: Decodable, Equatable, Sendable {
         let name: String
         let browserDownloadURL: URL
+        var digest: String? = nil
 
         enum CodingKeys: String, CodingKey {
             case name
             case browserDownloadURL = "browser_download_url"
+            case digest
         }
     }
 
@@ -233,6 +236,7 @@ final class UpdateChecker: ObservableObject {
         // failure here is not a failed switch. The commands below report the real outcome.
         _ = await BrewCask.run(BrewCask.trustCommand(for: target), brewBinary: install.brewBinary)
 
+        let appURL = UpdateInstaller.installedAppURL()
         var uninstalled = false
         for command in BrewCask.switchCommands(from: install.cask, to: target) {
             if command == BrewCask.refreshCommand {
@@ -246,13 +250,17 @@ final class UpdateChecker: ObservableObject {
                 continue
             }
             let result = await BrewCask.run(command, brewBinary: install.brewBinary, environment: BrewCask.pinnedTapEnvironment)
+            // An uninstall can remove the bundle and then fail (or time out) before updating
+            // the receipt. Treat any attempt as "may be removed" so recovery checks the disk.
+            if BrewCask.isUninstall(command) {
+                uninstalled = true
+            }
             guard result.succeeded else {
                 await recoverFromFailedCaskSwitch(
-                    install: install, target: target, uninstalled: uninstalled, failure: result
+                    install: install, target: target, uninstalled: uninstalled, appURL: appURL, failure: result
                 )
                 return
             }
-            if BrewCask.isUninstall(command) { uninstalled = true }
         }
         isSwitchingCask = false
         // The bundle on disk is a different build now, so the running process is stale.
@@ -270,6 +278,7 @@ final class UpdateChecker: ObservableObject {
         install: BrewCaskInstall,
         target: String,
         uninstalled: Bool,
+        appURL: URL,
         failure: BrewCaskResult
     ) async {
         let reason = BrewCask.failureReason(failure.output)
@@ -287,12 +296,37 @@ final class UpdateChecker: ObservableObject {
             return
         }
 
-        let restored = await BrewCask.run(BrewCask.installCommand(for: install.cask), brewBinary: install.brewBinary).succeeded
+        let caskroom = URL(fileURLWithPath: install.brewPrefix).appendingPathComponent("Caskroom", isDirectory: true)
+        let appExists = FileManager.default.fileExists(atPath: appURL.path)
+        let registeredCask = BrewCask.installedCask(bundleURL: appURL, caskroomBases: [caskroom])?.cask
+        if appExists, registeredCask == install.cask {
+            // The uninstall failed before removing anything. Running install here would let
+            // Homebrew upgrade the original cask and replace the running app while the user
+            // is told nothing changed.
+            DiagnosticLogger.shared.record(
+                .error, component: "updater", code: "cask_switch_failed",
+                detail: "to=\(target) uninstalled=true intact=true reason=\(reason ?? "unknown")"
+            )
+            caskSwitchError = [
+                "Couldn't switch to the \(target) cask, so nothing changed.", reason,
+            ].compactMap { $0 }.joined(separator: " ")
+            return
+        }
+        let appMissing = !appExists
+        let recovery = BrewCask.recoveryCommand(
+            for: install.cask,
+            appDir: appURL.deletingLastPathComponent().path,
+            reinstall: appMissing
+        )
+        let restored = await BrewCask.run(recovery, brewBinary: install.brewBinary).succeeded
+        let restoredOnDisk = FileManager.default.fileExists(atPath: appURL.path)
+        let restoredCask = BrewCask.installedCask(bundleURL: appURL, caskroomBases: [caskroom])?.cask
+        let restoredCorrectly = restored && restoredOnDisk && restoredCask == install.cask
         DiagnosticLogger.shared.record(
             .error, component: "updater", code: "cask_switch_failed",
-            detail: "to=\(target) uninstalled=true restored=\(restored) reason=\(reason ?? "unknown")"
+            detail: "to=\(target) uninstalled=true restored=\(restored) onDisk=\(restoredOnDisk) cask=\(restoredCask ?? "none") reason=\(reason ?? "unknown")"
         )
-        caskSwitchError = restored
+        caskSwitchError = restoredCorrectly
             ? [
                 "Couldn't switch to the \(target) cask, so nothing changed.", reason,
             ].compactMap { $0 }.joined(separator: " ")
@@ -372,7 +406,8 @@ final class UpdateChecker: ObservableObject {
             do {
                 let prepared = try await UpdateInstaller.prepare(
                     downloadURL: update.downloadURL,
-                    expectedVersion: update.version
+                    expectedVersion: update.version,
+                    expectedDigest: update.digest
                 )
                 persistPendingUpdate(target: update.version)
                 try UpdateInstaller.launchHelper(for: prepared)
@@ -408,6 +443,10 @@ final class UpdateChecker: ObservableObject {
         let cask = install.cask
         let upgrade = BrewCask.upgradeCommand(for: cask)
         var result = await BrewCask.run(upgrade, brewBinary: install.brewBinary)
+        if result.timedOut {
+            failBrewTimeout(result, cask: cask)
+            return
+        }
         guard result.status != nil else {
             failBrewHandoff(
                 code: "brew_missing",
@@ -424,6 +463,10 @@ final class UpdateChecker: ObservableObject {
         if result.succeeded, !brewDelivered(update) {
             _ = await BrewCask.run(BrewCask.refreshCommand, brewBinary: install.brewBinary)
             result = await BrewCask.run(upgrade, brewBinary: install.brewBinary)
+            if result.timedOut {
+                failBrewTimeout(result, cask: cask)
+                return
+            }
         }
 
         guard result.succeeded, brewDelivered(update) else {
@@ -467,6 +510,14 @@ final class UpdateChecker: ObservableObject {
         DiagnosticLogger.shared.record(.error, component: "updater", code: code, detail: detail ?? message)
         installError = message
         isInstalling = false
+    }
+
+    private func failBrewTimeout(_ result: BrewCaskResult, cask: String) {
+        failBrewHandoff(
+            code: "brew_timeout",
+            message: "brew did not finish in time. \(BrewCask.recoveryAdvice(for: cask))",
+            detail: "timedOut=true output=\(result.output.suffix(200))"
+        )
     }
 
     /// Reopens the app after brew replaced the bundle; these casks have no quit/reopen
@@ -653,6 +704,7 @@ final class UpdateChecker: ObservableObject {
                 releaseURL: release.htmlURL,
                 downloadURL: asset.browserDownloadURL,
                 isPrerelease: release.prerelease,
+                digest: asset.digest,
                 whyUpdate: release.body.flatMap(Self.whyUpdateLine(fromNotes:))
             )
             availableUpdate = update
