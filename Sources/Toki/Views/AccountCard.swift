@@ -14,6 +14,7 @@ struct AccountCard: View {
     @FocusState private var aliasFocused: Bool
     @State private var expandedTab: ExpandedTab
     @State private var confirmingReset = false
+    @State private var resetSnapshot: AccountSnapshot?
     @State private var selectedResetGroup: ResetCreditGroup? = nil
     @State private var unredeemableGroupNotice: ResetCreditGroup? = nil
     @State private var isHovered = false
@@ -310,6 +311,7 @@ struct AccountCard: View {
                             // Same confirm-first flow as the collapsed-card badge; a reset is a
                             // limited credit, so redeeming always asks first.
                             selectedResetGroup = nil
+                            resetSnapshot = snapshot
                             confirmingReset = true
                         } label: {
                             ZStack {
@@ -413,16 +415,21 @@ struct AccountCard: View {
         }
         .sheet(isPresented: $confirmingReset) {
             ResetConfirmationSheet(
-                snapshot: snapshot,
+                // Freeze the row the user opened the sheet from. A refresh can replace the
+                // login under the same id while the sheet is up.
+                snapshot: resetSnapshot ?? snapshot,
                 accountDisplayName: displayedAccountIdentifier,
                 selectedGroup: selectedResetGroup,
                 onConfirm: { targetGrantID in
+                    let confirmed = resetSnapshot ?? snapshot
                     selectedResetGroup = nil
+                    resetSnapshot = nil
                     confirmingReset = false
-                    store.consumeResetCredit(snapshot: snapshot, creditID: targetGrantID)
+                    store.consumeResetCredit(snapshot: confirmed, creditID: targetGrantID)
                 },
                 onCancel: {
                     selectedResetGroup = nil
+                    resetSnapshot = nil
                     confirmingReset = false
                 }
             )
@@ -607,6 +614,7 @@ struct AccountCard: View {
             } else if snapshot.resetCreditsAvailable > 0 {
                 Button {
                     selectedResetGroup = nil
+                    resetSnapshot = snapshot
                     confirmingReset = true
                 } label: {
                     ResetCreditBadge(count: snapshot.resetCreditsAvailable, expiry: snapshot.resetCreditExpiry, showsHelp: false)
@@ -813,6 +821,7 @@ struct AccountCard: View {
             if isResetting { return }
             if canRedeem {
                 selectedResetGroup = group
+                resetSnapshot = snapshot
                 confirmingReset = true
             } else {
                 unredeemableGroupNotice = group
@@ -860,6 +869,7 @@ struct AccountCard: View {
             if isResetting { return }
             if canRedeem {
                 selectedResetGroup = group
+                resetSnapshot = snapshot
                 confirmingReset = true
             } else {
                 unredeemableGroupNotice = group

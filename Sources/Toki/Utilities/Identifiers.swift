@@ -96,8 +96,11 @@ func claudeLabelPresentationIndex(
         if uuidMatches.count == 1 { return uuidMatches[0] }
     }
     if let organizationName, !organizationName.isEmpty {
+        // A label already scoped to a different UUID is another workspace, even if its
+        // display name happens to match.
         let nameMatches = sameEmail.filter {
-            labels[$0].organizationName?.caseInsensitiveCompare(organizationName) == .orderedSame
+            labels[$0].organizationUuid == nil
+                && labels[$0].organizationName?.caseInsensitiveCompare(organizationName) == .orderedSame
         }
         if nameMatches.count == 1 { return nameMatches[0] }
     }

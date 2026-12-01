@@ -64,7 +64,9 @@ extension UsageStore {
             defer {
                 resettingAccountIDs.remove(accountID)
                 if condition == nil {
-                    manualResetCompletedAt[accountID] = Date()
+                    if manualResetCompletedAt[accountID] == nil {
+                        manualResetCompletedAt[accountID] = Date()
+                    }
                     // A refresh that was queued while the reset ran must start now, not
                     // immediately in the refresh defer (which would observe the reset mid-flight).
                     refreshOnceIdle()
@@ -112,6 +114,11 @@ extension UsageStore {
             if redeemSpentNothing(result) {
                 completion?(result)
                 return
+            }
+            // Record completion before the confirming fetch starts, or that fetch looks
+            // like it began before the reset finished and gets discarded.
+            if condition == nil {
+                manualResetCompletedAt[accountID] = Date()
             }
             if isClaude {
                 refreshClaudeAfterReset()

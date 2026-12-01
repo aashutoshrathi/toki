@@ -221,6 +221,12 @@ struct ClaudeCodeUsageClient {
             }
             json = try await request(accessToken)
         }
+        // A token-only sign-in has no identity to bind a reset to. Resolve the profile only
+        // when the usage actually offers a reset credit, so ordinary refreshes stay one call.
+        if (current.email == nil || current.organizationUUID == nil),
+           ClaudeCodeUsage(json: json).resetCreditsAvailable > 0 {
+            current = try await verifiedRecord(current, expected: current, profile: profile(accessToken))
+        }
         return (json, current)
     }
 
