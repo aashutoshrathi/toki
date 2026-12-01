@@ -113,6 +113,36 @@ final class UpdateInstallerTests: XCTestCase {
         XCTAssertNotNil(error(stagedOverride: temp.appendingPathComponent("TokiUpdate-ABC/Missing.app")))
     }
 
+    func testHelperValidationRejectsStagingSymlinkedOutsideTemp() throws {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("UpdateInstallerTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let outside = FileManager.default.temporaryDirectory
+            .appendingPathComponent("UpdateInstallerTests-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let outsideApp = outside.appendingPathComponent("Toki.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideApp, withIntermediateDirectories: true)
+        let staging = temp.appendingPathComponent("TokiUpdate-ABC", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: staging.appendingPathComponent("Toki.app"),
+            withDestinationURL: outsideApp
+        )
+        let target = temp.appendingPathComponent("Applications/Toki.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+
+        XCTAssertNotNil(UpdateInstaller.validateHelperRequest(
+            stagedApp: staging.appendingPathComponent("Toki.app"),
+            targetApp: target,
+            parentPID: 123,
+            expectedVersion: "3.4.8",
+            temporaryDirectory: temp,
+            runningBundle: target
+        ))
+    }
+
     func testHelperInvocationClassifiesMalformedRequests() {
         XCTAssertEqual(UpdateInstaller.helperInvocation(arguments: ["Toki"]), .notHelper)
         XCTAssertEqual(UpdateInstaller.helperInvocation(arguments: ["Toki", "--other"]), .notHelper)

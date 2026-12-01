@@ -160,6 +160,13 @@ enum BrewCask {
         ["install", "--cask", qualified(cask)]
     }
 
+    /// `reinstall` ignores a receipt that already claims the cask is installed. An interrupted
+    /// uninstall can leave that receipt behind after removing the app, and a plain `install`
+    /// would then skip restoring the missing bundle.
+    static func reinstallCommand(for cask: String) -> [String] {
+        ["reinstall", "--cask", qualified(cask)]
+    }
+
     /// Homebrew records cask trust per cask, not per tap, so installing `toki` never trusts
     /// `toki-beta` and every switch command against the target is refused until this runs.
     static func trustCommand(for cask: String) -> [String] {
@@ -209,6 +216,10 @@ enum BrewCask {
                 }
                 do {
                     try process.run()
+                    // Put brew and its descendants in their own process group so a timeout
+                    // can stop the whole tree, not just the Ruby process. The parent may
+                    // race the child's exec; a failure here falls back to the PID below.
+                    _ = setpgid(process.processIdentifier, process.processIdentifier)
                     let deadline = Date().addingTimeInterval(timeout)
                     while process.isRunning && Date() < deadline {
                         Thread.sleep(forTimeInterval: 0.05)
@@ -216,16 +227,24 @@ enum BrewCask {
                     var timedOut = false
                     if process.isRunning {
                         timedOut = true
+                        let group = process.processIdentifier
+                        kill(-group, SIGTERM)
                         process.terminate()
-                        let graceDeadline = Date().addingTimeInterval(terminationGracePeriod)
+                        let graceDeadline = Date().addingTimeInterval(gracePeriod)
                         while process.isRunning && Date() < graceDeadline {
                             Thread.sleep(forTimeInterval: 0.05)
                         }
                         if process.isRunning {
+                            kill(-group, SIGKILL)
                             kill(process.processIdentifier, SIGKILL)
                         }
                     }
-                    process.waitUntilExit()
+                    // Bound the exit wait too: a process that ignores SIGKILL (or a zombie
+                    // parent) must not hold the continuation forever.
+                    let exitDeadline = Date().addingTimeInterval(2)
+                    while process.isRunning && Date() < exitDeadline {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
                     // A descendant can inherit the pipe and keep it open after brew exits.
                     // Drain what is already buffered, then stop waiting for EOF.
                     var output = String(data: collector.waitForFinish(timeout: 2), encoding: .utf8) ?? ""
@@ -235,7 +254,7 @@ enum BrewCask {
                         output += "brew timed out after \(Int(timeout.rounded()))s"
                     }
                     continuation.resume(returning: BrewCaskResult(
-                        status: timedOut ? 124 : process.terminationStatus,
+                        status: timedOut ? 124 : (process.isRunning ? nil : process.terminationStatus),
                         output: output,
                         timedOut: timedOut
                     ))

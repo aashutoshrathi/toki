@@ -211,13 +211,14 @@ final class BrewCaskTests: XCTestCase {
     func testRunEscalatesToKillWhenTermIsIgnored() async {
         let start = Date()
         let result = await BrewCask.run(
-            ["-c", "trap '' TERM; sleep 3"],
+            ["-c", "trap '' TERM; sleep 30"],
             brewBinary: "/bin/sh",
             timeout: 0.3,
             gracePeriod: 0.3
         )
         XCTAssertTrue(result.timedOut)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 6)
+        // TERM is ignored, so only SIGKILL can end the 30-second sleep this quickly.
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
     }
 
     /// A descendant that inherits the output pipe must not keep the caller waiting for EOF
@@ -225,13 +226,20 @@ final class BrewCaskTests: XCTestCase {
     func testRunDoesNotWaitForAnInheritedPipeForever() async {
         let start = Date()
         let result = await BrewCask.run(
-            ["-c", "sleep 5 & printf started"],
+            ["-c", "sleep 30 & printf started"],
             brewBinary: "/bin/sh",
             timeout: 5
         )
         XCTAssertFalse(result.timedOut)
         XCTAssertEqual(result.status, 0)
         XCTAssertTrue(result.output.contains("started"))
-        XCTAssertLessThan(Date().timeIntervalSince(start), 8)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 4)
+    }
+
+    func testRecoveryUsesReinstallWhenTheBundleIsMissing() {
+        XCTAssertEqual(
+            BrewCask.reinstallCommand(for: BrewCask.stableCask),
+            ["reinstall", "--cask", "aashutoshrathi/tap/toki"]
+        )
     }
 }

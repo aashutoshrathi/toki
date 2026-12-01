@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import Security
 
 struct PreparedUpdate {
     let stagedAppURL: URL
@@ -24,7 +25,21 @@ enum HelperInvocation: Equatable {
 // Reference box so the concurrent stderr read can hand its result back across the
 // DispatchGroup barrier without capturing a mutable local (which the compiler flags).
 private final class DataBox: @unchecked Sendable {
-    var data = Data()
+    private let lock = NSLock()
+    private var storage = Data()
+
+    var data: Data {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+        set {
+            lock.lock()
+            storage = newValue
+            lock.unlock()
+        }
+    }
 }
 
 /// Rejects a redirect before URLSession follows it, so the download can only move between
@@ -174,8 +189,10 @@ enum UpdateInstaller {
             return .invalid(error)
         }
         return .install(HelperRequest(
-            stagedAppURL: stagedApp,
-            targetAppURL: targetApp,
+            stagedAppURL: stagedApp.resolvingSymlinksInPath(),
+            // The target is the bundle this helper is running from, not whatever path the
+            // caller named. Validation above already proved the two are the same.
+            targetAppURL: Bundle.main.bundleURL.resolvingSymlinksInPath(),
             expectedVersion: expectedVersion,
             parentPID: parentPID
         ))
@@ -200,8 +217,12 @@ enum UpdateInstaller {
         guard !expectedVersion.isEmpty else {
             return "The update helper received an empty version."
         }
-        let staged = stagedApp.standardizedFileURL
-        let target = targetApp.standardizedFileURL
+        // Resolve symlinks before comparing. A staging entry that points outside the temp
+        // directory would otherwise pass the textual prefix check and then be moved into place.
+        let staged = stagedApp.resolvingSymlinksInPath()
+        let target = targetApp.resolvingSymlinksInPath()
+        let temp = temporaryDirectory.resolvingSymlinksInPath()
+        let running = runningBundle.resolvingSymlinksInPath()
         guard staged.lastPathComponent == "Toki.app", staged.pathExtension == "app" else {
             return "The staged update is not a Toki app bundle."
         }
@@ -211,15 +232,14 @@ enum UpdateInstaller {
         guard staged != target else {
             return "The staged update and the target are the same bundle."
         }
-        let stagingRoot = staged.deletingLastPathComponent().standardizedFileURL
+        let stagingRoot = staged.deletingLastPathComponent()
         guard stagingRoot.lastPathComponent.hasPrefix("TokiUpdate-") else {
             return "The staged update is not in a Toki update directory."
         }
-        guard stagingRoot.deletingLastPathComponent().standardizedFileURL
-            == temporaryDirectory.standardizedFileURL else {
+        guard stagingRoot.deletingLastPathComponent() == temp else {
             return "The staged update is outside the temporary directory."
         }
-        guard target == runningBundle.standardizedFileURL else {
+        guard target == running else {
             return "The update target is not the running app bundle."
         }
         var isDirectory: ObjCBool = false
@@ -247,10 +267,17 @@ enum UpdateInstaller {
             fputs("Toki update failed: the previous app did not exit.\n", stderr)
             return false
         }
+        // The staging path was resolved when the helper started. If it now resolves somewhere
+        // else, a symlink was swapped in while the parent was exiting; refuse the swap.
+        let stagedApp = request.stagedAppURL.resolvingSymlinksInPath()
+        guard stagedApp == request.stagedAppURL else {
+            fputs("Toki update failed: the staged update moved during installation.\n", stderr)
+            return false
+        }
         do {
             // Re-verify the copied bundle immediately before the swap. `prepare` verified the
             // mounted copy; this catches a staged bundle that changed on disk in between.
-            try verify(app: request.stagedAppURL, expectedVersion: request.expectedVersion)
+            try verify(app: stagedApp, expectedVersion: request.expectedVersion)
         } catch {
             DiagnosticLogger.shared.record(.error, component: "updater_helper", code: "staged_verify_failed", detail: diagnosticErrorDetail(error))
             DiagnosticLogger.shared.flush()
@@ -260,7 +287,6 @@ enum UpdateInstaller {
 
         let fileManager = FileManager.default
         let targetApp = request.targetAppURL
-        let stagedApp = request.stagedAppURL
         let backup = targetApp.deletingLastPathComponent()
             .appendingPathComponent("Toki.previous.app", isDirectory: true)
         do {
@@ -371,6 +397,32 @@ enum UpdateInstaller {
         }
 
         _ = try run("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app.path])
+
+        // A Developer ID build must keep the same publisher. Ad-hoc builds have no Team ID,
+        // so the digest check in `prepare` remains their integrity bound.
+        if let runningTeam = teamIdentifier(of: Bundle.main.bundleURL) {
+            guard teamIdentifier(of: app) == runningTeam else {
+                throw LocalizedErrorMessage("The downloaded app is not signed by the same publisher as this copy of Toki.")
+            }
+        }
+    }
+
+    static func teamIdentifier(of app: URL) -> String? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &staticCode) == errSecSuccess,
+              let staticCode else { return nil }
+        var information: CFDictionary?
+        guard SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &information
+        ) == errSecSuccess,
+              let dict = information as? [String: Any],
+              let team = dict["teamid"] as? String,
+              !team.isEmpty else {
+            return nil
+        }
+        return team
     }
 
     static func releaseMetadataMatches(
@@ -426,7 +478,11 @@ enum UpdateInstaller {
         _ = try run("/usr/bin/hdiutil", arguments: ["detach", mountURL.path])
     }
 
-    private static func run(_ executable: String, arguments: [String]) throws -> Data {
+    private static func run(
+        _ executable: String,
+        arguments: [String],
+        timeout: TimeInterval = 60
+    ) throws -> Data {
         let process = Process()
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -437,15 +493,43 @@ enum UpdateInstaller {
         try process.run()
         // Keep stdout and stderr separate (stdout is parsed as a plist for hdiutil), but
         // drain them concurrently so neither pipe can fill and deadlock the child.
+        let outBox = DataBox()
         let errBox = DataBox()
         let group = DispatchGroup()
         DispatchQueue.global().async(group: group) {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        }
+        DispatchQueue.global().async(group: group) {
             errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
         }
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        group.wait()
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        var timedOut = false
+        if process.isRunning {
+            timedOut = true
+            process.terminate()
+            let graceDeadline = Date().addingTimeInterval(5)
+            while process.isRunning && Date() < graceDeadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        // A descendant can inherit the pipe and keep it open after the child exits. Do not
+        // let that turn a bounded command into an unbounded wait.
+        _ = group.wait(timeout: .now() + 2)
+        let data = outBox.data
         let errData = errBox.data
-        process.waitUntilExit()
+        let exitDeadline = Date().addingTimeInterval(2)
+        while process.isRunning && Date() < exitDeadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if timedOut || process.isRunning {
+            throw LocalizedErrorMessage("\(executable) did not finish in time.")
+        }
         guard process.terminationStatus == 0 else {
             let detail = String(data: data, encoding: .utf8) ?? ""
             let errDetail = String(data: errData, encoding: .utf8) ?? ""

@@ -295,12 +295,18 @@ final class UpdateChecker: ObservableObject {
             return
         }
 
-        let restored = await BrewCask.run(BrewCask.installCommand(for: install.cask), brewBinary: install.brewBinary).succeeded
+        let appURL = UpdateInstaller.installedAppURL()
+        let appMissing = !FileManager.default.fileExists(atPath: appURL.path)
+        let recovery = appMissing
+            ? BrewCask.reinstallCommand(for: install.cask)
+            : BrewCask.installCommand(for: install.cask)
+        let restored = await BrewCask.run(recovery, brewBinary: install.brewBinary).succeeded
+        let restoredOnDisk = FileManager.default.fileExists(atPath: appURL.path)
         DiagnosticLogger.shared.record(
             .error, component: "updater", code: "cask_switch_failed",
-            detail: "to=\(target) uninstalled=true restored=\(restored) reason=\(reason ?? "unknown")"
+            detail: "to=\(target) uninstalled=true restored=\(restored) onDisk=\(restoredOnDisk) reason=\(reason ?? "unknown")"
         )
-        caskSwitchError = restored
+        caskSwitchError = restored && restoredOnDisk
             ? [
                 "Couldn't switch to the \(target) cask, so nothing changed.", reason,
             ].compactMap { $0 }.joined(separator: " ")
