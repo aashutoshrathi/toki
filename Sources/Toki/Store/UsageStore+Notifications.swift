@@ -37,9 +37,12 @@ extension UsageStore {
         let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         for snapshot in snapshots where !snapshot.isError {
             guard let ratio = snapshot.remainingRatio else { continue }
-            let previousRatio = previousByID[snapshot.id]?.remainingRatio
+            let previousSnapshot = previousByID[snapshot.id]
+            let previousRatio = previousSnapshot?.remainingRatio
+            // A loading/error row has no ratio. Treating that as "was above the threshold"
+            // re-fires the same low-quota alert on every refresh until the row recovers.
             if ratio <= preferences.lowQuotaThreshold,
-               previousRatio == nil || (previousRatio ?? 1) > preferences.lowQuotaThreshold {
+               previousSnapshot == nil || (previousRatio != nil && previousRatio! > preferences.lowQuotaThreshold) {
                 notifyOrRecord(
                     key: "lowQuota:\(snapshot.id)",
                     kind: .lowQuota,
@@ -112,13 +115,16 @@ extension UsageStore {
 
     func notifyOrRecord(key: String, kind: TokiEventKind, title: String, detail: String, at date: Date) {
         let cooldown = TimeInterval(max(preferences.notificationCooldownMinutes, 5) * 60)
-        if let last = usageState.eventLastRecordedAt[key],
+        let canAttemptDelivery = preferences.notificationsEnabled && !preferences.dndEnabled
+        // DND records the event but must not spend the delivery cooldown: otherwise turning
+        // DND off leaves the user waiting out a window in which nothing was delivered.
+        let cooldownKey = canAttemptDelivery ? key : "dnd:\(key)"
+        if let last = usageState.eventLastRecordedAt[cooldownKey],
            date.timeIntervalSince(last) < cooldown {
             return
         }
 
-        let canAttemptDelivery = preferences.notificationsEnabled && !preferences.dndEnabled
-        usageState.eventLastRecordedAt[key] = date
+        usageState.eventLastRecordedAt[cooldownKey] = date
         guard canAttemptDelivery else {
             appendEvent(
                 kind: kind,

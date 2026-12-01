@@ -40,6 +40,8 @@ struct ClaudeCodeUsageClient {
                 remainingRatio: nil,
                 metrics: [MetricLine(label: "Sign-in", value: expiry.localizedDescription)],
                 accountInfo: accountInfoLines(for: record),
+                organizationUUID: record.organizationUUID,
+                ownerAccountID: account.id,
                 isError: true,
                 switchTarget: switchTarget(for: record),
                 switchCommand: account.claudeSwapCommand,
@@ -58,6 +60,8 @@ struct ClaudeCodeUsageClient {
                 remainingRatio: nil,
                 metrics: [MetricLine(label: "Error", value: describe(error))],
                 accountInfo: accountInfoLines(for: record),
+                organizationUUID: record.organizationUUID,
+                ownerAccountID: account.id,
                 isError: true,
                 switchTarget: switchTarget(for: record),
                 switchCommand: account.claudeSwapCommand,
@@ -110,6 +114,11 @@ struct ClaudeCodeUsageClient {
         let percentLeft = Int((remainingRatio * 100).rounded())
         let primary = "\(percentLeft)% left"
         let email = record.email ?? current.credentials.flatMap(ClaudeCodeCredentialReader.emailIdentifier)
+        // A Keychain-to-file fallback changes the source but not the account. Keep the reset
+        // credits when the registry already pinned both email and organization; a source
+        // change with no identity to compare is still treated as a different account.
+        let creditsBelongToRecord = current.source == record.source
+            || (record.email != nil && record.organizationUUID != nil)
 
         return AccountSnapshot(
             id: record.id,
@@ -119,12 +128,15 @@ struct ClaudeCodeUsageClient {
             subtitle: email ?? "Claude Code OAuth usage",
             remainingRatio: remainingRatio,
             progressRatio: usedRatio,
-            resetCreditsAvailable: current.source == record.source ? usage.resetCreditsAvailable : 0,
-            resetCreditExpiry: current.source == record.source ? usage.resetCreditExpiry : nil,
-            resetCreditGroups: current.source == record.source ? usage.resetCreditGroups : [],
-            resetCreditGrants: current.source == record.source ? usage.resetCreditGrants : [],
+            resetCreditsAvailable: creditsBelongToRecord ? usage.resetCreditsAvailable : 0,
+            resetCreditExpiry: creditsBelongToRecord ? usage.resetCreditExpiry : nil,
+            resetCreditGroups: creditsBelongToRecord ? usage.resetCreditGroups : [],
+            resetCreditGrants: creditsBelongToRecord ? usage.resetCreditGrants : [],
             metrics: usage.metrics,
             accountInfo: accountInfoLines(for: record, credentials: current.credentials),
+            organizationUUID: record.organizationUUID
+                ?? current.credentials.flatMap(ClaudeCodeCredentialReader.organizationUUID),
+            ownerAccountID: account.id,
             switchTarget: switchTarget(for: record),
             switchCommand: account.claudeSwapCommand,
             emoji: record.label?.emoji,
@@ -160,6 +172,12 @@ struct ClaudeCodeUsageClient {
             }
         case .useToken(let token):
             accessToken = token
+            // A claude-swap record's token comes from the registry, not from the live
+            // sign-in. Verify the profile still names the email/org the registry recorded
+            // before trusting the usage or reset credits it returns.
+            if record.isSwapRecord {
+                current = try await verifiedRecord(record, expected: record, profile: profile(token))
+            }
         }
         let json: Any
         do {
@@ -245,13 +263,24 @@ struct ClaudeCodeUsageClient {
             }
             record = fallback
         }
+        var current = record
         let accessToken: String
         switch try disposition(for: record) {
-        case .expired(let expiry): throw expiry
-        case .useToken(let token): accessToken = token
+        case .expired:
+            // The Keychain entry can expire while the file-backed copy is still usable.
+            // Re-read before refusing the reset, the same way a usage refresh does.
+            current = try ClaudeCodeUsageClient(account: account, labels: []).reread(record)
+            guard case .useToken(let token) = try disposition(for: current) else {
+                throw ClaudeSignInExpiredError(accountLabel: record.email, isActiveAccount: record.isActive)
+            }
+            accessToken = token
+        case .useToken(let token):
+            accessToken = token
         }
-        guard let organizationUUID = record.organizationUUID
-            ?? record.credentials.flatMap(ClaudeCodeCredentialReader.organizationUUID) else {
+        // The credential's own organization is the authority for the reset endpoint; the
+        // registry metadata is only a fallback when the credential does not name one.
+        guard let organizationUUID = current.credentials.flatMap(ClaudeCodeCredentialReader.organizationUUID)
+            ?? current.organizationUUID else {
             throw LocalizedErrorMessage("No Claude organization found for this account")
         }
 

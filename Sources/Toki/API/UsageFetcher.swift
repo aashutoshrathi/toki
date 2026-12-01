@@ -272,6 +272,15 @@ enum UsageFetcher {
             }
             if containsRateLimit(snapshots),
                let previous = previousSnapshots(for: account, previousByID: previousByID) {
+                if account.provider == .claudeCode {
+                    // One claude-swap row can be rate-limited while its siblings are fresh.
+                    // Replace only the limited rows so a 429 does not roll back the whole group.
+                    let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                    let merged = snapshots.map { snapshot in
+                        isRateLimited(snapshot) ? (previousByID[snapshot.id] ?? snapshot) : snapshot
+                    }
+                    return AccountFetchResult(snapshots: merged, apiCallKeys: attemptedKeys)
+                }
                 return AccountFetchResult(snapshots: previous, apiCallKeys: attemptedKeys)
             }
             if suppressesAPICallTimestamp(snapshots) {
@@ -357,7 +366,11 @@ enum UsageFetcher {
         switch account.provider {
         case .claudeCode:
             let snapshots = previousByID.values
-                .filter { $0.provider == .claudeCode && ($0.id == account.id || $0.id.hasPrefix("claude-")) }
+                .filter {
+                    $0.provider == .claudeCode
+                        && ($0.ownerAccountID == account.id
+                            || ($0.ownerAccountID == nil && $0.id == account.id))
+                }
                 .filter { !$0.isLoadingPlaceholder }
                 .sorted { $0.id < $1.id }
             return snapshots.isEmpty ? nil : snapshots
@@ -375,10 +388,12 @@ enum UsageFetcher {
     }
 
     private static func containsRateLimit(_ snapshots: [AccountSnapshot]) -> Bool {
-        snapshots.contains { snapshot in
-            isRateLimitDescription(snapshot.subtitle)
-                || snapshot.metrics.contains { isRateLimitDescription($0.value) }
-        }
+        snapshots.contains(where: isRateLimited)
+    }
+
+    private static func isRateLimited(_ snapshot: AccountSnapshot) -> Bool {
+        isRateLimitDescription(snapshot.subtitle)
+            || snapshot.metrics.contains { isRateLimitDescription($0.value) }
     }
 
     private static func isRateLimit(_ error: Error) -> Bool {

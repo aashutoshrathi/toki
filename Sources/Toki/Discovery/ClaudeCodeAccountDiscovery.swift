@@ -82,7 +82,8 @@ enum ClaudeCodeAccountDiscovery {
                     organizationName: metadata.organizationName,
                     organizationUUID: metadata.organizationUuid,
                     labels: labels
-                )
+                ),
+                isSwapRecord: true
             )
         }
     }

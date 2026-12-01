@@ -1,13 +1,19 @@
 import Foundation
 
 extension UsageStore {
-    func refresh(keepsExistingSnapshots: Bool = true, minimumRefreshInterval: TimeInterval? = nil) {
+    func refresh(
+        keepsExistingSnapshots: Bool = true,
+        minimumRefreshInterval: TimeInterval? = nil,
+        queueIfBusy: Bool = false
+    ) {
         guard isNetworkAvailable else {
             logDebug("Refresh skipped - internet connection unavailable")
             return
         }
-        guard let config, !isRefreshing else {
-            if isRefreshing { logDebug("Refresh skipped - already in progress") }
+        guard let config else { return }
+        if isRefreshing {
+            if queueIfBusy { refreshAfterCurrent = true }
+            logDebug("Refresh skipped - already in progress")
             return
         }
         isRefreshing = true
@@ -20,6 +26,8 @@ extension UsageStore {
         let currentState = usageState
         let previousSnapshots = snapshots
         let startedForConnectivityGeneration = connectivityGeneration
+        let startedForConfigGeneration = configGeneration
+        let startedAt = Date()
 
         Task {
             defer {
@@ -36,8 +44,9 @@ extension UsageStore {
                 minimumRefreshInterval: minimumRefreshInterval
             )
             guard isNetworkAvailable,
-                  connectivityGeneration == startedForConnectivityGeneration else {
-                logDebug("Refresh result discarded - connectivity changed during fetch")
+                  connectivityGeneration == startedForConnectivityGeneration,
+                  configGeneration == startedForConfigGeneration else {
+                logDebug("Refresh result discarded - config or connectivity changed during fetch")
                 return
             }
             for key in response.apiCallKeys {
@@ -59,7 +68,13 @@ extension UsageStore {
             snapshots = sorted
             lastUpdated = Date()
             updateDerivedState(for: sorted)
-            autoRedeemResets(in: sorted, at: Date())
+            autoRedeemResets(in: sorted, at: startedAt)
+            // This refresh started after the manual reset, so its snapshots are the fresh
+            // observation the guard was waiting for.
+            for id in manualResetPending where (manualResetAt[id] ?? .distantFuture) < startedAt {
+                manualResetPending.remove(id)
+                manualResetAt.removeValue(forKey: id)
+            }
             refreshServiceStatus(for: sorted)
         }
     }

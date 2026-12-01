@@ -43,6 +43,12 @@ extension UsageStore {
         }
         resettingAccountIDs.insert(snapshot.id)
         let accountID = snapshot.id
+        if condition == nil {
+            // A manual reset must not be followed by auto-redeem on a snapshot fetched before
+            // the reset. Keep the account blocked until a refresh that started afterwards lands.
+            manualResetAt[accountID] = Date()
+            manualResetPending.insert(accountID)
+        }
         let expectedIdentity = snapshot.codexIdentity
         Task {
             defer { resettingAccountIDs.remove(accountID) }
@@ -103,6 +109,7 @@ extension UsageStore {
         }
         for snapshot in snapshots {
             guard !resettingAccountIDs.contains(snapshot.id),
+                  !manualResetPending.contains(snapshot.id),
                   let claim = autoRedeemClaim(
                       for: snapshot,
                       preferences: preferences,
@@ -350,30 +357,54 @@ extension UsageStore {
         if snapshot.provider.isClaudeAccount,
            let email = emailAddress(in: snapshot) {
             var labels = config.accountLabels ?? []
-            if let index = labels.firstIndex(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame }) {
-                labels[index].nickname = trimmed
+            let orgUUID = snapshot.organizationUUID
+            let orgName = organizationName(in: snapshot)
+            let sameEmail = labels.indices.filter {
+                labels[$0].email.caseInsensitiveCompare(email) == .orderedSame
+            }
+            let match: Int?
+            if let orgUUID, !orgUUID.isEmpty {
+                match = sameEmail.first { labels[$0].organizationUuid == orgUUID }
+            } else if let orgName, !orgName.isEmpty {
+                match = sameEmail.first {
+                    labels[$0].organizationName?.caseInsensitiveCompare(orgName) == .orderedSame
+                }
             } else {
+                // With no organization to disambiguate, only a single label for this email is
+                // safe to edit. Editing the first of several would rename another workspace.
+                match = sameEmail.count == 1 ? sameEmail[0] : nil
+            }
+            if let match {
+                labels[match].nickname = trimmed
+                if labels[match].organizationUuid == nil { labels[match].organizationUuid = orgUUID }
+                if labels[match].organizationName == nil { labels[match].organizationName = orgName }
+            } else if sameEmail.isEmpty || orgUUID != nil || orgName != nil {
                 labels.append(AccountLabelConfig(
                     email: email,
-                    organizationUuid: nil,
-                    organizationName: organizationName(in: snapshot),
+                    organizationUuid: orgUUID,
+                    organizationName: orgName,
                     nickname: trimmed,
                     emoji: nil,
                     color: nil
                 ))
+            } else {
+                return
             }
             config.accountLabels = labels
         } else if let index = config.accounts.firstIndex(where: { $0.id == snapshot.id }) {
             config.accounts[index].name = trimmed
-        } else if !config.accounts.contains(where: { $0.provider == snapshot.provider }) {
-            config.accounts.append(AccountConfig(id: snapshot.id, name: trimmed, provider: snapshot.provider))
         } else {
+            // Auto-detected/synthetic rows have no config entry. Writing one here would turn a
+            // transient discovery into a permanent account the user never connected.
             return
         }
 
         do {
             try ConfigLoader.save(config)
             self.config = config
+            // Labels are part of what a fetch resolves, so an in-flight fetch must not write
+            // snapshots named from the previous labels.
+            configGeneration &+= 1
             snapshots = snapshots.map { current in
                 guard current.id == snapshot.id else { return current }
                 var updated = current

@@ -48,6 +48,9 @@ extension UsageStore {
     }
 
     func reloadConfig() {
+        // Any fetch already in flight was started against the previous config. Bumping the
+        // generation makes it discard its result instead of writing stale snapshots back.
+        configGeneration &+= 1
         // Before anything that can write: saved state has to be in memory first, or a save from
         // either branch below persists the initializer's empty defaults over the real file and
         // takes accounts, events, history and the running session with it. A machine with no
@@ -63,7 +66,7 @@ extension UsageStore {
             snapshots = config?.accounts.map(AccountSnapshot.loading) ?? []
             updateDerivedState(for: snapshots)
             scheduleRefresh()
-            refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 60)
+            refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 60, queueIfBusy: true)
         } catch {
             DiagnosticLogger.shared.record(.error, component: "config", code: "load_failed", detail: diagnosticErrorDetail(error))
             config = nil
@@ -92,13 +95,15 @@ extension UsageStore {
         startProviderScan()
     }
 
-    // A machine with accounts already connected has been past the Keychain dialog long ago;
-    // holding the read back there would only stop a newly signed-in Claude Code from being picked
-    // up. It is the fresh install - the one that would get every prompt at once - that waits for
-    // the checklist to ask. The setup checklist reads this too, so the row cannot claim a state
-    // the scan doesn't actually honour.
+    // A machine with a Claude Code account already connected has been past the Keychain dialog
+    // long ago; holding the read back there would only stop a newly signed-in Claude Code from
+    // being picked up. A local-only install has no Claude account and must not inherit permission
+    // just because onboarding ended - that is what made the first popover open read Keychain
+    // before the checklist asked. The setup checklist reads this too, so the row cannot claim a
+    // state the scan doesn't actually honour.
     var allowsKeychainReads: Bool {
-        !needsOnboarding || preferences.keychainReadsApproved
+        preferences.keychainReadsApproved
+            || config?.accounts.contains(where: { $0.provider == .claudeCode }) == true
     }
 
     @discardableResult
@@ -173,6 +178,7 @@ extension UsageStore {
             guard !newAccounts.isEmpty else { return }
             connect(newAccounts)
         case .activateLocalUsage:
+            configGeneration &+= 1
             config = AppConfig(refreshMinutes: nil, accountLabels: nil, accounts: [], aiInstructions: nil)
             setNeedsOnboarding(false)
             configError = nil
@@ -182,7 +188,7 @@ extension UsageStore {
             usageState = StateLoader.load()
             syncPublishedState()
             scheduleRefresh()
-            refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 60)
+            refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 60, queueIfBusy: true)
         case .noAction:
             return
         }
