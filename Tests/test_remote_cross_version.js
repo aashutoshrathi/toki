@@ -197,7 +197,7 @@ function pageTransport(apiBase, token, fetchImpl) {
 // The hosted origin the server is built to allow. Requests from it are genuinely cross-origin.
 const HOSTED_ORIGIN = "https://rc.toki.aashutosh.dev";
 
-async function check(name, script, extraArgs, expectFallback, { hosted = false, expectLockout = false } = {}) {
+async function check(name, script, extraArgs, expectFallback, { hosted = false, expectLockout = false, expectLegacyPrompt = false } = {}) {
   const port = await freePort();
   const server = startServer(script, port, extraArgs);
   try {
@@ -225,7 +225,27 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
     try {
       agents = await mod.api("/api/agents");
     } catch (error) {
-      if (!expectLockout) throw error;
+      if (!expectLockout && !expectLegacyPrompt) throw error;
+    }
+
+    if (expectLegacyPrompt) {
+      // The header was refused while the server answered. That is not proof, so nothing may go
+      // into a URL until the user opts in.
+      assert.equal(mod.legacy, false, `${name}: the page fell back before the user opted in`);
+      assert.deepEqual(
+        requested.filter(url => url.includes("token=")),
+        [],
+        `${name}: the session token leaked before the opt-in`
+      );
+      globalThis.localStorage = {
+        getItem: key => (key === "toki.legacyAuth" ? "1" : null),
+        setItem() {},
+      };
+      try {
+        agents = await mod.api("/api/agents");
+      } finally {
+        delete globalThis.localStorage;
+      }
     }
 
     if (expectLockout) {
@@ -307,8 +327,9 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
     console.log("ok  a rejected fetch against a current server does not leak the token");
   }
 
-  // A server that really cannot read the header refuses it even with a dummy token, while the
-  // credential-free GET still answers. That is the only case that earns the query fallback.
+  // Both Bearer requests fail while the credential-free GET answers. That is consistent with a
+  // legacy server and with a connection reset, so it is not proof: the token must stay out of
+  // URLs until the user explicitly opts in.
   {
     const requested = [];
     const fetchImpl = async (url, options = {}) => {
@@ -321,25 +342,46 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       return new Response(JSON.stringify({ error: "bad token" }), { status: 403 });
     };
     const { mod } = pageTransport("http://127.0.0.1:1", "session", fetchImpl);
-    const agents = await mod.api("/api/agents");
-    assert.deepEqual(agents, [], "the legacy fallback should have read agents");
-    assert.equal(mod.legacy, true, "a server that refuses the header should fall back");
-    assert.ok(
-      requested.some(url => url.includes("token=")),
-      "the confirmed-legacy fallback should use the query token"
+    try {
+      await mod.api("/api/agents");
+    } catch {}
+    assert.equal(mod.legacy, false, "a refused header is not proof of a legacy server");
+    assert.deepEqual(
+      requested.filter(url => url.includes("token=")),
+      [],
+      "the session token must not be in a URL before the user opts in"
     );
-    console.log("ok  a confirmed legacy server falls back to the query token");
+
+    // Only the explicit opt-in may switch to the query transport.
+    globalThis.localStorage = {
+      getItem: key => (key === "toki.legacyAuth" ? "1" : null),
+      setItem() {},
+    };
+    try {
+      const agents = await mod.api("/api/agents");
+      assert.ok(Array.isArray(agents), "the opted-in legacy transport should read agents");
+      assert.equal(mod.legacy, true, "the opt-in should switch to the query transport");
+      assert.ok(
+        requested.some(url => url.includes("token=")),
+        "the opt-in should use the query token"
+      );
+    } finally {
+      delete globalThis.localStorage;
+    }
+    console.log("ok  a refused header waits for the explicit legacy opt-in");
   }
 
   const previous = previousServer();
   if (previous) {
     try {
       // The one that actually bites: cross-origin, the header is preflighted, and a server that
-      // does not allow it makes the browser block the request with no status to branch on. The
-      // credential-free probe then confirms the server cannot advertise Bearer, which is what
-      // earns the query-token fallback -- or every hosted user on an older Toki is locked out
-      // the day rc redeploys.
-      await check("hosted page, previous server", previous, [], true, { hosted: true });
+      // does not allow it makes the browser block the request with no status to branch on. That
+      // is a hint, not proof -- a reset looks the same -- so the page asks before it puts the
+      // session token in a URL, and the user's opt-in makes the fallback work.
+      await check("hosted page, previous server", previous, [], true, {
+        hosted: true,
+        expectLegacyPrompt: true,
+      });
       // Same-origin, the browser never preflights, so nothing proves the server cannot read the
       // header. A fresh bundled page is always its own server's vintage; only a tab left open
       // across a downgrade can land here, and it reports a bad token rather than leaking it.

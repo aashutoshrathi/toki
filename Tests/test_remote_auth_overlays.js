@@ -6,7 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const app = fs.readFileSync(path.join(__dirname, "../Sources/Toki/Resources/webui/app.js"), "utf8");
 const nodes = Object.fromEntries([
-  "modelpicker", "newsession", "confirm", "modelmirror", "screen", "paircontrols", "connectmethods", "pairtitle", "pairinstructions", "paircode",
+  "modelpicker", "newsession", "confirm", "modelmirror", "screen", "paircontrols", "connectmethods", "pairtitle", "pairinstructions", "paircode", "legacyauth",
 ].map(id => ["#" + id, { hidden: false, focus() { this.focused = true; }, setAttribute() {} }]));
 const ctx = vm.createContext({
   modelMirror: { timer: 42, openedKeys: false }, pendingConfirmAction: () => {},
@@ -32,4 +32,16 @@ assert.equal(ctx.mpAgent, null);
 assert.equal(ctx.TOKEN, "");
 assert.equal(nodes["#paircontrols"].hidden, false);
 assert.equal(nodes["#paircode"].focused, true);
+
+// The legacy opt-in is offered instead of locking the user out, and it keeps the session: only
+// the transport changes, so the user does not need a new pairing code.
+const promptSource = app.match(/^function showLegacyAuthPrompt\([\s\S]*?^}/m);
+assert.ok(promptSource, "showLegacyAuthPrompt");
+vm.runInContext(promptSource[0], ctx);
+ctx.connectionState = "reconnecting";
+ctx.TOKEN = "session";
+ctx.showLegacyAuthPrompt();
+assert.equal(nodes["#legacyauth"].hidden, false, "the legacy opt-in must be offered");
+assert.equal(nodes["#paircontrols"].hidden, true, "the code entry is not needed for the opt-in");
+assert.equal(ctx.TOKEN, "session", "the legacy prompt must not clear the session");
 console.log("remote authentication overlay tests passed");

@@ -129,7 +129,7 @@ input,textarea{font:inherit;color:var(--text)}
               border-radius:var(--r-md);background:var(--teal-surface);border:1px solid var(--teal-line);
               color:var(--teal-text);text-align:left;font-size:12px;line-height:1.45}
 .privacy-note strong{color:var(--teal-text);font-weight:650}
-#paircontrols[hidden],#connectmethods[hidden],.or[hidden],#scanbtn[hidden],#scanner[hidden]{display:none}
+#paircontrols[hidden],#connectmethods[hidden],.or[hidden],#scanbtn[hidden],#scanner[hidden],#legacyauth[hidden]{display:none}
 .or{display:flex;align-items:center;gap:10px;margin:16px 0;color:var(--text-3);font-size:12px}
 .or::before,.or::after{content:"";flex:1;height:1px;background:var(--line)}
 #manualfields{display:flex;flex-direction:column;gap:8px}
