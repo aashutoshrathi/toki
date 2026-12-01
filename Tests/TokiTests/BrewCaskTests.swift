@@ -242,4 +242,23 @@ final class BrewCaskTests: XCTestCase {
             ["reinstall", "--cask", "aashutoshrathi/tap/toki"]
         )
     }
+
+    func testRecoveryRestoresTheOriginalAppDirectory() {
+        XCTAssertEqual(
+            BrewCask.recoveryCommand(
+                for: BrewCask.stableCask,
+                appDir: "/Users/me/Applications",
+                reinstall: true
+            ),
+            ["reinstall", "--cask", "aashutoshrathi/tap/toki", "--appdir=/Users/me/Applications"]
+        )
+        XCTAssertEqual(
+            BrewCask.recoveryCommand(
+                for: BrewCask.stableCask,
+                appDir: "/Applications",
+                reinstall: false
+            ),
+            ["install", "--cask", "aashutoshrathi/tap/toki", "--appdir=/Applications"]
+        )
+    }
 }

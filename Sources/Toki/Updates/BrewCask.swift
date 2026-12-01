@@ -167,6 +167,17 @@ enum BrewCask {
         ["reinstall", "--cask", qualified(cask)]
     }
 
+    /// Recovery has to put the bundle back where it came from. Without `--appdir`, Homebrew
+    /// falls back to `/Applications` and a custom install directory stays empty.
+    static func recoveryCommand(for cask: String, appDir: String, reinstall: Bool) -> [String] {
+        [
+            reinstall ? "reinstall" : "install",
+            "--cask",
+            qualified(cask),
+            "--appdir=\(appDir)",
+        ]
+    }
+
     /// Homebrew records cask trust per cask, not per tap, so installing `toki` never trusts
     /// `toki-beta` and every switch command against the target is refused until this runs.
     static func trustCommand(for cask: String) -> [String] {
@@ -234,8 +245,10 @@ enum BrewCask {
                         while process.isRunning && Date() < graceDeadline {
                             Thread.sleep(forTimeInterval: 0.05)
                         }
+                        // Escalate against the group even when the leader exited: a TERM-
+                        // resistant descendant can outlive it and keep the pipe open.
+                        kill(-group, SIGKILL)
                         if process.isRunning {
-                            kill(-group, SIGKILL)
                             kill(process.processIdentifier, SIGKILL)
                         }
                     }

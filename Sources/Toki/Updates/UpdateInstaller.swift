@@ -24,6 +24,11 @@ enum HelperInvocation: Equatable {
 
 // Reference box so the concurrent stderr read can hand its result back across the
 // DispatchGroup barrier without capturing a mutable local (which the compiler flags).
+private struct FileIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+}
+
 private final class DataBox: @unchecked Sendable {
     private let lock = NSLock()
     private var storage = Data()
@@ -88,6 +93,11 @@ enum UpdateInstaller {
             expectedSHA256 = normalized
         } else {
             expectedSHA256 = nil
+        }
+        // A Developer ID build is authenticated by its designated requirement. An ad-hoc
+        // build has no publisher identity, so the release digest is the only bound it has.
+        if expectedSHA256 == nil, teamIdentifier(of: Bundle.main.bundleURL) == nil {
+            throw LocalizedErrorMessage("The release download has no checksum, so an ad-hoc build cannot verify it.")
         }
 
         var request = URLRequest(url: downloadURL)
@@ -250,6 +260,18 @@ enum UpdateInstaller {
         return nil
     }
 
+    private static func identity(of url: URL) -> FileIdentity? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return FileIdentity(device: info.st_dev, inode: info.st_ino)
+    }
+
+    private static func isSymlink(_ url: URL) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        return (info.st_mode & S_IFMT) == S_IFLNK
+    }
+
     /// Waits for the app that launched the helper to exit. A positive PID is required, and
     /// the wait is bounded so a stuck or reused PID cannot leave the helper running forever.
     static func waitForParentExit(pid: Int32, timeout: TimeInterval) -> Bool {
@@ -270,8 +292,15 @@ enum UpdateInstaller {
         // The staging path was resolved when the helper started. If it now resolves somewhere
         // else, a symlink was swapped in while the parent was exiting; refuse the swap.
         let stagedApp = request.stagedAppURL.resolvingSymlinksInPath()
-        guard stagedApp == request.stagedAppURL else {
+        guard stagedApp == request.stagedAppURL, !isSymlink(stagedApp) else {
             fputs("Toki update failed: the staged update moved during installation.\n", stderr)
+            return false
+        }
+        let targetApp = request.targetAppURL
+        let targetParent = targetApp.deletingLastPathComponent()
+        guard let stagedIdentity = identity(of: stagedApp),
+              let targetParentIdentity = identity(of: targetParent) else {
+            fputs("Toki update failed: the staged update or its destination disappeared.\n", stderr)
             return false
         }
         do {
@@ -284,16 +313,31 @@ enum UpdateInstaller {
             fputs("Toki update failed: \(error.localizedDescription)\n", stderr)
             return false
         }
+        // Pin the objects that were verified. A path swap between verification and the move
+        // would otherwise let a different bundle take the verified bundle's place.
+        guard identity(of: stagedApp) == stagedIdentity,
+              identity(of: targetParent) == targetParentIdentity,
+              !isSymlink(stagedApp) else {
+            fputs("Toki update failed: the staged update changed during verification.\n", stderr)
+            return false
+        }
 
         let fileManager = FileManager.default
-        let targetApp = request.targetAppURL
-        let backup = targetApp.deletingLastPathComponent()
-            .appendingPathComponent("Toki.previous.app", isDirectory: true)
+        let backup = targetParent.appendingPathComponent("Toki.previous.app", isDirectory: true)
         do {
-            try fileManager.createDirectory(at: targetApp.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fileManager.createDirectory(at: targetParent, withIntermediateDirectories: true)
             try? fileManager.removeItem(at: backup)
             if fileManager.fileExists(atPath: targetApp.path) {
                 try fileManager.moveItem(at: targetApp, to: backup)
+            }
+            guard identity(of: stagedApp) == stagedIdentity,
+                  identity(of: targetParent) == targetParentIdentity,
+                  !isSymlink(stagedApp) else {
+                if fileManager.fileExists(atPath: backup.path) {
+                    try? fileManager.moveItem(at: backup, to: targetApp)
+                }
+                fputs("Toki update failed: the staged update changed before the swap.\n", stderr)
+                return false
             }
             do {
                 try fileManager.moveItem(at: stagedApp, to: targetApp)
@@ -398,13 +442,25 @@ enum UpdateInstaller {
 
         _ = try run("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", app.path])
 
-        // A Developer ID build must keep the same publisher. Ad-hoc builds have no Team ID,
-        // so the digest check in `prepare` remains their integrity bound.
-        if let runningTeam = teamIdentifier(of: Bundle.main.bundleURL) {
-            guard teamIdentifier(of: app) == runningTeam else {
-                throw LocalizedErrorMessage("The downloaded app is not signed by the same publisher as this copy of Toki.")
+        // Enforce the running app's full designated requirement, not just a Team ID string.
+        // That binds the candidate to the same signing identity and certificate chain.
+        if let requirement = designatedRequirement(of: Bundle.main.bundleURL) {
+            var candidate: SecStaticCode?
+            guard SecStaticCodeCreateWithPath(app as CFURL, [], &candidate) == errSecSuccess,
+                  let candidate,
+                  SecStaticCodeCheckValidity(candidate, [], requirement) == errSecSuccess else {
+                throw LocalizedErrorMessage("The downloaded app does not satisfy this copy of Toki's signing requirement.")
             }
         }
+    }
+
+    static func designatedRequirement(of app: URL) -> SecRequirement? {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess,
+              let code else { return nil }
+        var requirement: SecRequirement?
+        guard SecCodeCopyDesignatedRequirement(code, [], &requirement) == errSecSuccess else { return nil }
+        return requirement
     }
 
     static func teamIdentifier(of app: URL) -> String? {
