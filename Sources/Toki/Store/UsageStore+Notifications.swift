@@ -38,11 +38,13 @@ extension UsageStore {
         for snapshot in snapshots where !snapshot.isError {
             guard let ratio = snapshot.remainingRatio else { continue }
             let previousSnapshot = previousByID[snapshot.id]
-            let previousRatio = previousSnapshot?.remainingRatio
-            // A loading/error row has no ratio. Treating that as "was above the threshold"
-            // re-fires the same low-quota alert on every refresh until the row recovers.
+            // A loading/error row has no ratio. Fall back to the last valid reading so a
+            // still-low account does not look like it recovered and re-fire the alert, while
+            // a genuinely first reading is still treated as a crossing.
+            let previousRatio = previousSnapshot?.remainingRatio ?? lastValidRatios[snapshot.id]
+            let hadValidReading = previousRatio != nil
             if ratio <= preferences.lowQuotaThreshold,
-               previousSnapshot == nil || (previousRatio != nil && previousRatio! > preferences.lowQuotaThreshold) {
+               !hadValidReading || previousRatio! > preferences.lowQuotaThreshold {
                 notifyOrRecord(
                     key: "lowQuota:\(snapshot.id)",
                     kind: .lowQuota,
@@ -61,6 +63,7 @@ extension UsageStore {
                     at: date
                 )
             }
+            lastValidRatios[snapshot.id] = ratio
         }
 
         guard let session else { return }

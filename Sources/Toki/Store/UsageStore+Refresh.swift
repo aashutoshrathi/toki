@@ -49,6 +49,13 @@ extension UsageStore {
                 logDebug("Refresh result discarded - config or connectivity changed during fetch")
                 return
             }
+            // A reset that started while this fetch was in flight makes its snapshots stale.
+            // Discard the whole result rather than writing pre-reset data back over the
+            // optimistic state; the queued refresh will read the post-reset account.
+            if manualResetPending.contains(where: { (manualResetAt[$0] ?? .distantPast) > startedAt }) {
+                logDebug("Refresh result discarded - a manual reset started during fetch")
+                return
+            }
             for key in response.apiCallKeys {
                 usageState.apiLastCalledAt[key] = response.fetchedAt
             }
@@ -69,11 +76,14 @@ extension UsageStore {
             lastUpdated = Date()
             updateDerivedState(for: sorted)
             autoRedeemResets(in: sorted, at: startedAt)
-            // This refresh started after the manual reset, so its snapshots are the fresh
-            // observation the guard was waiting for.
+            // This refresh started after the manual reset. Release the guard only when the
+            // account actually came back with a fresh, non-error reading; a cached or failed
+            // row must keep auto-redeem blocked.
             for id in manualResetPending where (manualResetAt[id] ?? .distantFuture) < startedAt {
-                manualResetPending.remove(id)
-                manualResetAt.removeValue(forKey: id)
+                if let snapshot = sorted.first(where: { $0.id == id }), !snapshot.isError {
+                    manualResetPending.remove(id)
+                    manualResetAt.removeValue(forKey: id)
+                }
             }
             refreshServiceStatus(for: sorted)
         }

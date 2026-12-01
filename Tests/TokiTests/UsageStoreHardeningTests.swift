@@ -14,15 +14,30 @@ final class UsageStoreHardeningTests: XCTestCase {
         XCTAssertFalse(store.allowsKeychainReads)
     }
 
-    func testAConnectedClaudeAccountUnlocksKeychainReads() {
+    func testAKeychainBackedClaudeAccountUnlocksKeychainReads() {
         let store = store()
+        var account = AccountConfig(id: "claude-code", name: "Claude Code", provider: .claudeCode)
+        account.claudeKeychainBacked = true
         store.config = AppConfig(
             refreshMinutes: nil,
             accountLabels: nil,
-            accounts: [AccountConfig(id: "claude-code", name: "Claude Code", provider: .claudeCode)],
+            accounts: [account],
             aiInstructions: nil
         )
         XCTAssertTrue(store.allowsKeychainReads)
+    }
+
+    func testAFileOnlyClaudeAccountDoesNotUnlockKeychainReads() {
+        let store = store()
+        var account = AccountConfig(id: "claude-code", name: "Claude Code", provider: .claudeCode)
+        account.claudeKeychainBacked = false
+        store.config = AppConfig(
+            refreshMinutes: nil,
+            accountLabels: nil,
+            accounts: [account],
+            aiInstructions: nil
+        )
+        XCTAssertFalse(store.allowsKeychainReads)
     }
 
     func testExplicitApprovalUnlocksKeychainReads() {
@@ -94,10 +109,11 @@ final class UsageStoreHardeningTests: XCTestCase {
         XCTAssertFalse(store.resettingAccountIDs.contains(snapshot.id))
     }
 
-    func testALoadingRowDoesNotReTriggerTheLowQuotaAlert() {
+    func testFirstLowReadingAlertsAndLoadingRowsDoNotRepeatIt() {
         let store = store()
         var preferences = store.preferences
         preferences.lowQuotaThreshold = 0.2
+        preferences.notificationsEnabled = false
         store.preferences = preferences
 
         let low = AccountSnapshot(
@@ -119,7 +135,18 @@ final class UsageStoreHardeningTests: XCTestCase {
             metrics: []
         )
 
+        // The first successful reading is a real crossing even though the previous row was
+        // a loading placeholder.
         store.evaluateEventsAndNotifications(for: [low], previous: [loading], at: Date())
+        XCTAssertEqual(store.usageState.events.count, 1)
+
+        // A later loading row must not look like a recovery and re-fire the same alert.
+        store.clearEvents()
+        store.evaluateEventsAndNotifications(
+            for: [low],
+            previous: [loading],
+            at: Date().addingTimeInterval(60)
+        )
         XCTAssertTrue(store.usageState.events.isEmpty)
     }
 }

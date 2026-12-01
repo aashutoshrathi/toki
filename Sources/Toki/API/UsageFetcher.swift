@@ -23,7 +23,12 @@ enum UsageFetcher {
     ) async -> UsageFetchResponse {
         let accounts = accountsIncludingAutoDetected(config.accounts)
         // uniquingKeysWith (not uniqueKeysWithValues) so duplicate account ids never trap.
-        let previousByID = Dictionary(previousSnapshots.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        // Claude rows are keyed by owner too: two configured accounts can expand the same
+        // swap registry and produce identical row ids.
+        let previousByID = Dictionary(
+            previousSnapshots.map { (previousKey(for: $0), $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         let fetchedAt = Date()
         // The reconcile and response construction live outside the task group: Swift 6.3.3
         // crashed type-checking them inside the closure's return-type inference, so the group
@@ -275,9 +280,14 @@ enum UsageFetcher {
                 if account.provider == .claudeCode {
                     // One claude-swap row can be rate-limited while its siblings are fresh.
                     // Replace only the limited rows so a 429 does not roll back the whole group.
-                    let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+                    let previousByID = Dictionary(
+                        previous.map { (previousKey(for: $0), $0) },
+                        uniquingKeysWith: { _, latest in latest }
+                    )
                     let merged = snapshots.map { snapshot in
-                        isRateLimited(snapshot) ? (previousByID[snapshot.id] ?? snapshot) : snapshot
+                        isRateLimited(snapshot)
+                            ? (previousByID[previousKey(for: snapshot)] ?? snapshot)
+                            : snapshot
                     }
                     return AccountFetchResult(snapshots: merged, apiCallKeys: attemptedKeys)
                 }
@@ -385,6 +395,12 @@ enum UsageFetcher {
             }
             return [snapshot]
         }
+    }
+
+    private static func previousKey(for snapshot: AccountSnapshot) -> String {
+        snapshot.provider == .claudeCode
+            ? "\(snapshot.ownerAccountID ?? "")\u{1f}\(snapshot.id)"
+            : snapshot.id
     }
 
     private static func containsRateLimit(_ snapshots: [AccountSnapshot]) -> Bool {

@@ -364,15 +364,26 @@ extension UsageStore {
             }
             let match: Int?
             if let orgUUID, !orgUUID.isEmpty {
-                match = sameEmail.first { labels[$0].organizationUuid == orgUUID }
+                let uuidMatches = sameEmail.filter { labels[$0].organizationUuid == orgUUID }
+                match = uuidMatches.count == 1 ? uuidMatches[0] : nil
             } else if let orgName, !orgName.isEmpty {
-                match = sameEmail.first {
+                let nameMatches = sameEmail.filter {
                     labels[$0].organizationName?.caseInsensitiveCompare(orgName) == .orderedSame
                 }
+                // A name is only safe when it is unique and no sibling label names a
+                // different workspace under the same email.
+                let conflicting = sameEmail.contains {
+                    labels[$0].organizationName != nil
+                        && labels[$0].organizationName?.caseInsensitiveCompare(orgName) != .orderedSame
+                }
+                match = nameMatches.count == 1 && !conflicting ? nameMatches[0] : nil
             } else {
-                // With no organization to disambiguate, only a single label for this email is
-                // safe to edit. Editing the first of several would rename another workspace.
-                match = sameEmail.count == 1 ? sameEmail[0] : nil
+                // With no organization to disambiguate, only an unscoped label is safe to
+                // edit, and only when there is exactly one.
+                let unscoped = sameEmail.filter {
+                    labels[$0].organizationUuid == nil && labels[$0].organizationName == nil
+                }
+                match = unscoped.count == 1 ? unscoped[0] : nil
             }
             if let match {
                 labels[match].nickname = trimmed

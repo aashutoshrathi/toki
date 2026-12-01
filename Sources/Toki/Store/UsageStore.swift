@@ -77,6 +77,9 @@ final class UsageStore: ObservableObject {
     /// reset must not auto-redeem against the pre-reset snapshot it is about to write back.
     var manualResetAt: [String: Date] = [:]
     var manualResetPending: Set<String> = []
+    /// Last non-error quota reading per row, so a loading/error refresh does not look like
+    /// the account recovered and re-fire the low-quota alert.
+    var lastValidRatios: [String: Double] = [:]
     var expiringResetTimer: Timer?
     var autoRedeemRetryTimes: [String: Date] = [:]
     var serviceStatusCheckedAt: Date?

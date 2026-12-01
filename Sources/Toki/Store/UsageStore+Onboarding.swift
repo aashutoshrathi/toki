@@ -103,7 +103,9 @@ extension UsageStore {
     // state the scan doesn't actually honour.
     var allowsKeychainReads: Bool {
         preferences.keychainReadsApproved
-            || config?.accounts.contains(where: { $0.provider == .claudeCode }) == true
+            || config?.accounts.contains(where: {
+                $0.provider == .claudeCode && $0.claudeKeychainBacked == true
+            }) == true
     }
 
     @discardableResult

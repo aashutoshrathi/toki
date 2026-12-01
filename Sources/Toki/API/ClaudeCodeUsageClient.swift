@@ -134,7 +134,8 @@ struct ClaudeCodeUsageClient {
             resetCreditGrants: creditsBelongToRecord ? usage.resetCreditGrants : [],
             metrics: usage.metrics,
             accountInfo: accountInfoLines(for: record, credentials: current.credentials),
-            organizationUUID: record.organizationUUID
+            organizationUUID: current.organizationUUID
+                ?? record.organizationUUID
                 ?? current.credentials.flatMap(ClaudeCodeCredentialReader.organizationUUID),
             ownerAccountID: account.id,
             switchTarget: switchTarget(for: record),
@@ -230,7 +231,10 @@ struct ClaudeCodeUsageClient {
               candidate.source == expected.source || (expected.email != nil && expected.organizationUUID != nil) else {
             throw LocalizedErrorMessage("Claude Code credential source has a different or unknown account identity")
         }
-        return candidate
+        var verified = candidate
+        if verified.email == nil { verified.email = email }
+        if verified.organizationUUID == nil { verified.organizationUUID = organizationUUID }
+        return verified
     }
 
     static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage?cedar_ember=1")!
@@ -277,6 +281,11 @@ struct ClaudeCodeUsageClient {
         case .useToken(let token):
             accessToken = token
         }
+        // A reread can land on a different login (for example the file copy after the
+        // Keychain entry expired). Verify the token's profile against the selected account
+        // before the organization in it can be used to redeem a reset.
+        let profile = try await requestJSON(url: profileURL, headers: oauthHeaders(accessToken: accessToken))
+        current = try verifiedRecord(current, expected: record, profile: profile)
         // The credential's own organization is the authority for the reset endpoint; the
         // registry metadata is only a fallback when the credential does not name one.
         guard let organizationUUID = current.credentials.flatMap(ClaudeCodeCredentialReader.organizationUUID)
