@@ -12,6 +12,9 @@ struct ClaudeCodeAccountRecord: Hashable {
     var credentials: String?
     var loadError: String?
     var label: AccountPresentation?
+    /// True when this row came from the claude-swap registry. Its token is stored separately
+    /// from the live sign-in, so usage must verify the profile still names the recorded account.
+    var isSwapRecord: Bool = false
 
     // The human-facing label for this account.
     //
