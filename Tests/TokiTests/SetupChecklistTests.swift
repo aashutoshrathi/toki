@@ -122,6 +122,19 @@ final class SetupChecklistTests: XCTestCase {
         XCTAssertNil(step(.accessibility, in: facts))
     }
 
+    // The check can see a grant made after launch, but the AX connection this process already
+    // opened cannot. The row has to offer the restart instead of disappearing.
+    func testAGrantThatArrivedAfterLaunchOffersARestart() {
+        var facts = SetupFacts()
+        facts.accessibilityGranted = true
+        facts.accessibilityNeedsRestart = true
+
+        let row = step(.accessibility, in: facts)
+        XCTAssertEqual(row?.status, .pending)
+        XCTAssertEqual(row?.actionLabel, "Restart Toki")
+        XCTAssertTrue(row?.detail.contains("restart Toki") ?? false)
+    }
+
     func testBareGhosttyScreenCaptureExplainsItsAccessibilityRequirement() {
         var facts = SetupFacts()
         facts.ghosttyScreenCaptureNeeded = true

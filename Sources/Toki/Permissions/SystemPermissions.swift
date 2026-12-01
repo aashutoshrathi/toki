@@ -104,6 +104,10 @@ struct SetupFacts: Equatable {
     var ghosttyScreenCaptureNeeded = false
     var terminalInputAccessibilityNeeded = false
     var accessibilityGranted = false
+    /// True when the grant arrived after this process launched. The check can see it, but the
+    /// AX connection this process already opened cannot, so the row offers the restart that
+    /// makes it usable instead of disappearing as if everything were fine.
+    var accessibilityNeedsRestart = false
     /// True once Toki has sent the user to the Accessibility pane in this run. A grant made
     /// over there does not reach a process that is already running, so this is what separates
     /// "not asked yet" from "asked, and still not trusted", which need different advice.
@@ -195,8 +199,20 @@ enum SetupChecklist {
 
         // On a first run this is listed whether or not an editor is open right now: the point is
         // to show the whole cost up front, not to wait until the click that needs it.
-        if !facts.accessibilityGranted,
-           isFirstRun || facts.workspaceAppRunning || facts.ghosttyScreenCaptureNeeded || facts.terminalInputAccessibilityNeeded {
+        if facts.accessibilityGranted {
+            // The grant is visible now but the AX connection this process opened is not, so the
+            // only useful row left is the restart that hands it over.
+            if facts.accessibilityNeedsRestart {
+                steps.append(SetupStep(
+                    kind: .accessibility,
+                    title: "Accessibility",
+                    detail: "Toki has the grant now. macOS only hands it to a running app at launch, so restart Toki to use it.",
+                    status: .pending,
+                    actionLabel: "Restart Toki",
+                    isOptional: true
+                ))
+            }
+        } else if isFirstRun || facts.workspaceAppRunning || facts.ghosttyScreenCaptureNeeded || facts.terminalInputAccessibilityNeeded {
             steps.append(accessibilityStep(facts))
         }
 
@@ -421,6 +437,7 @@ enum SetupChecklist {
         // time the app becomes active - which is exactly when TCC is least likely to answer fast.
         facts.automation = await SystemPermissions.automationStatuses(for: SystemPermissions.installed(scriptedTerminals))
         facts.accessibilityGranted = SystemPermissions.accessibilityGranted
+        facts.accessibilityNeedsRestart = SystemPermissions.accessibilityNeedsRestart
         facts.accessibilityRequested = accessibilityRequested
         facts.workspaceAppRunning = SystemPermissions.isRunning(anyOf: workspaceApps)
         facts.ghosttyScreenCaptureNeeded = remoteControlRunning
@@ -438,12 +455,28 @@ enum SetupChecklist {
 enum SystemPermissions {
     static var accessibilityGranted: Bool { AXIsProcessTrusted() }
 
+    /// What Accessibility read at launch. A grant made later is visible to the check but not to
+    /// the AX connection this process already opened, which is why the checklist can offer a
+    /// restart instead of silently claiming the permission works.
+    @MainActor private(set) static var accessibilityGrantedAtLaunch: Bool?
+
+    @MainActor
+    static func recordLaunchState() {
+        accessibilityGrantedAtLaunch = AXIsProcessTrusted()
+    }
+
+    @MainActor
+    static var accessibilityNeedsRestart: Bool {
+        guard let accessibilityGrantedAtLaunch else { return false }
+        return !accessibilityGrantedAtLaunch && AXIsProcessTrusted()
+    }
+
     @MainActor
     static func requestAccessibility() {
-        // Puts up macOS's own "open Privacy settings" prompt; the app must then be toggled on
-        // there by hand, which is why the settings pane is opened alongside it.
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        openPrivacySettings(anchor: "Privacy_Accessibility")
+        // The guide opens the pane and offers the app as a tile to drag in. It deliberately
+        // skips macOS's own prompt: the tile is the step the list accepts, and a dialog on top
+        // of Settings would only cover it.
+        PermissionGuideController.shared.showAccessibility()
     }
 
     @MainActor

@@ -3,6 +3,9 @@ import SwiftUI
 struct MenuContentView: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var updateChecker: UpdateChecker
+    /// Opens the standalone setup window. The app delegate owns the window, so the menu only
+    /// has to ask for it.
+    var onShowOnboarding: () -> Void = {}
     @ObservedObject private var remoteServer = RemoteControlServer.shared
     @State private var selectedTab: TokiTab = .accounts
     @State private var showConfig = false
@@ -266,6 +269,9 @@ struct MenuContentView: View {
                 .pointerOnHover()
                 .popover(isPresented: $showMoreActions, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 2) {
+                        moreActionRow(title: "Set up Toki…", icon: "sparkles") {
+                            onShowOnboarding()
+                        }
                         moreActionRow(title: "What's New", icon: "doc.text") {
                             showChangelog = true
                         }

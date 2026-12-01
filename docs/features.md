@@ -98,6 +98,18 @@ time, with Accessibility last because answering that one means a trip to System 
 any of them only turns off what it was for. The list stays until you have worked through it or
 put it away, so connecting an account does not sweep it off screen halfway through.
 
+A fresh install also gets a **setup window** with the account connect rows and the same checklist,
+so the whole first run fits in one place instead of a menu-bar popover that closes the moment you
+click System Settings. It can be reopened from **More › Set up Toki…** at any time.
+
+Accessibility gets a **guide beside System Settings** rather than a bare pane. Toki opens the
+right list and floats a panel next to it with the app as a tile: drag the tile into the list, and
+the guide closes once the grant lands. The panel follows the Settings window, hides when another
+app is in front, and reopens the pane if it was closed before the permission was granted. On
+macOS 27.3, where the list stops accepting dropped tiles, the guide says to use the pane's own
+`+` control instead. A grant made while Toki is running is visible to the check but not to the
+AX connection Toki already opened, so the checklist offers the restart that makes it usable.
+
 Afterwards the same list becomes a status board under Settings, and shows only what applies to
 this Mac right now: Automation lists the terminals you actually have installed, Accessibility
 appears while an editor whose windows Toki raises is running, Local Network while Remote Control

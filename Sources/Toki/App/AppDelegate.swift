@@ -107,6 +107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         DiagnosticLogger.shared.record(.info, component: "app", code: "launched", detail: "version=\(appVersion)")
         NSApp.setActivationPolicy(.accessory)
+        // What Accessibility read before anything could grant it. A grant made later is visible
+        // to the check but not to the AX connection this process already opened.
+        SystemPermissions.recordLaunchState()
         installEditMenu()
         installCLISymlink()
 
@@ -131,7 +134,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.contentSize = NSSize(width: popoverWidth(), height: popoverHeight())
         let popoverController = NSHostingController(
-            rootView: MenuContentView(store: store, updateChecker: updateChecker)
+            rootView: MenuContentView(
+                store: store,
+                updateChecker: updateChecker,
+                onShowOnboarding: { [weak self] in
+                    self?.popover.performClose(nil)
+                    self?.showOnboardingWindow()
+                }
+            )
         )
         // Keep AppKit's hosting layer clear so the popover's native material remains visible.
         popoverController.view.wantsLayer = true
@@ -141,6 +151,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
 
         updateChecker.startAutomaticChecks()
+
+        // A fresh install gets the setup window once. Reopening it is the More menu's job, so
+        // someone who closes it is not interrupted again on the next launch.
+        Task { @MainActor in
+            for await needsOnboarding in store.$needsOnboarding.values {
+                guard needsOnboarding, !hasAutoShownOnboardingWindow else { continue }
+                hasAutoShownOnboardingWindow = true
+                showOnboardingWindow()
+            }
+        }
 
         // Two independent publishers, so each is cached and the item rebuilt from both.
         Task { @MainActor in
@@ -210,6 +230,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var latestContentWidth: CGFloat = 0
     private var notchController: NotchWindowController?
     private var railController: RailWindowController?
+    private let onboardingWindow = OnboardingWindowController.make()
+    private var hasAutoShownOnboardingWindow = false
+
+    private func showOnboardingWindow() {
+        onboardingWindow.show(store: store)
+    }
 
     // Replaces the status item rather than duplicating it. With no notch the toggle is a
     // no-op, so the app can never end up with no visible surface.
