@@ -191,6 +191,11 @@ class RemoteControlHostAndOriginTests(unittest.TestCase):
         self.assertTrue(toki_remote.origin_allowed("https://mac.ts.net", "mac.ts.net"))
         self.assertTrue(toki_remote.origin_allowed("http://127.0.0.1:8765", "127.0.0.1:8765"))
 
+    def test_a_custom_port_must_match_between_host_and_origin(self):
+        self.assertTrue(toki_remote.origin_allowed("https://mac.ts.net:8766", "mac.ts.net:8766"))
+        self.assertFalse(toki_remote.origin_allowed("https://mac.ts.net:8765", "mac.ts.net:8766"))
+        self.assertFalse(toki_remote.origin_allowed("https://mac.ts.net", "mac.ts.net:8766"))
+
     def test_any_other_page_may_not_post(self):
         self.assertFalse(toki_remote.origin_allowed("https://evil.example", "mac.ts.net"))
         self.assertFalse(toki_remote.origin_allowed("null", "mac.ts.net"))
@@ -1453,6 +1458,958 @@ class ModelExtractionTests(unittest.TestCase):
             con.close()
             with mock.patch.object(toki_remote, "HOME", home):
                 self.assertEqual(toki_remote.agy_model(transcript), "gemini-4-neon")
+
+    def test_antigravity_gen_metadata_handles_unexpected_types_and_corrupt_db(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as home:
+            conv_dir = os.path.join(home, ".gemini", "antigravity-cli", "conversations")
+            os.makedirs(conv_dir)
+
+            def make_case(cid, value=None, corrupt=False):
+                logs_dir = os.path.join(home, ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "logs")
+                os.makedirs(logs_dir)
+                transcript = os.path.join(logs_dir, "transcript_full.jsonl")
+                open(transcript, "w").close()
+                db = os.path.join(conv_dir, cid + ".db")
+                if corrupt:
+                    with open(db, "wb") as f:
+                        f.write(b"not a valid sqlite database")
+                else:
+                    con = sqlite3.connect(db)
+                    con.execute("CREATE TABLE gen_metadata (idx INTEGER, data)")
+                    con.execute("INSERT INTO gen_metadata VALUES (1, ?)", (value,))
+                    con.commit()
+                    con.close()
+                return transcript
+
+            int_transcript = make_case("cid-int", 12345)
+            float_transcript = make_case("cid-float", 3.14)
+            null_transcript = make_case("cid-null", None)
+            corrupt_transcript = make_case("cid-corrupt", corrupt=True)
+            text_transcript = make_case("cid-text", "header gemini-3.5-flash-lite active gemini-4-neon-high")
+            blob_transcript = make_case("cid-blob", b"\x00\xffgemini-4-neon")
+
+            with mock.patch.object(toki_remote, "HOME", home):
+                self.assertIsNone(toki_remote.agy_model(int_transcript))
+                self.assertIsNone(toki_remote.agy_model(float_transcript))
+                self.assertIsNone(toki_remote.agy_model(null_transcript))
+                self.assertIsNone(toki_remote.agy_model(corrupt_transcript))
+                self.assertEqual(toki_remote.agy_model(text_transcript), "gemini-4-neon-high")
+                self.assertEqual(toki_remote.agy_model(blob_transcript), "gemini-4-neon")
+
+            # Non-dict and deeply-nested JSONL lines must never crash model extraction.
+            nondict_logs = os.path.join(home, ".gemini", "antigravity-cli", "brain", "cid-nondict", ".system_generated", "logs")
+            os.makedirs(nondict_logs)
+            nondict_transcript = os.path.join(nondict_logs, "transcript.jsonl")
+            with open(nondict_transcript, "w") as f:
+                f.write('[1, 2, 3]\n"plain string"\n42\n' + ("[" * 2000) + "0" + ("]" * 2000) + "\n")
+            with mock.patch.object(toki_remote, "HOME", home):
+                self.assertIsNone(toki_remote.agy_model(nondict_transcript))
+            with open(nondict_transcript, "a") as f:
+                f.write(json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-recovered"}) + "\n")
+            with mock.patch.object(toki_remote, "HOME", home):
+                self.assertEqual(toki_remote.agy_model(nondict_transcript), "gemini-4-neon-recovered")
+
+
+class ExtendedMobileBackendTests(unittest.TestCase):
+    def setUp(self):
+        with toki_remote.SPAWNED_AGENTS_LOCK:
+            toki_remote.SPAWNED_AGENTS.clear()
+            toki_remote.SPAWNED_BOUNDS.clear()
+            toki_remote.SPAWNED_RECENT_PIDS.clear()
+        with toki_remote.SPAWN_RATE_LOCK:
+            toki_remote.SPAWN_TIMESTAMPS.clear()
+        with toki_remote.AGY_MODELS_LOCK:
+            toki_remote.AGY_MODELS_CACHE["at"] = 0.0
+            toki_remote.AGY_MODELS_CACHE["models"] = []
+            toki_remote.AGY_MODELS_CACHE["fetching"] = False
+
+    def test_ctrl_c_and_shift_tab_mapped_for_all_backends(self):
+        for key in ("ctrl_c", "shift_tab"):
+            self.assertIn(key, toki_remote.NAMED_KEYS)
+            self.assertIn(key, toki_remote.TMUX_KEYS)
+            self.assertIn(key, toki_remote.ITERM_KEYS)
+            self.assertIn(key, toki_remote.GHOSTTY_RAW_KEYS)
+            self.assertIn(key, toki_remote.REX_KEYS)
+            self.assertIn(key, toki_remote.SYS_EVENTS_MODIFIED_KEYS)
+
+    def test_slow_rex_discovery_accepts_the_transcript_created_during_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            transcript = Path(d) / "own.jsonl"
+            now = [time.time()]
+            def fake_shell(cmd, **kwargs):
+                if cmd == ["/bin/ps", "-axo", "pid="]:
+                    return "11\n"
+                if "run" in cmd:
+                    transcript.write_text('{"type":"user"}\n')
+                    return json.dumps({"block_ids": ["block:01a2235f-2ede-7737-ba33-954d4da6ddc5"]})
+                if "process" in cmd:
+                    now[0] += 4
+                    return json.dumps({"foreground": {"pid": 5867}})
+                return "ttys012\n"
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/mock/codex"), \
+                 mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": "rex"}]), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value="/mock/rex"), \
+                 mock.patch.object(toki_remote, "shell", side_effect=fake_shell), \
+                 mock.patch.object(toki_remote.time, "time", side_effect=lambda: now[0]), \
+                 mock.patch.object(toki_remote, "_pid_alive", return_value=True):
+                result, error, status = toki_remote.spawn_session("codex", d, host="rex")
+                self.assertEqual(status, 200, error)
+                row = {"pid": result["pid"], "provider": "codex", "cwd": d,
+                       "tty": "ttys012", "session": str(transcript)}
+                guarded = toki_remote._apply_spawned_session_guards([row], now=now[0] + 60)
+                self.assertEqual(guarded[0]["session"], str(transcript))
+                self.assertEqual(toki_remote.SPAWNED_BOUNDS, [])
+
+    def test_pidless_launches_guard_new_agents_but_not_existing_or_other_workspaces(self):
+        for host in ("iterm", "terminal", "ghostty"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as d:
+                toki_remote.SPAWNED_BOUNDS.clear()
+                toki_remote.SPAWNED_RECENT_PIDS.clear()
+                toki_remote.SPAWNED_AGENTS.clear()
+                with mock.patch.object(toki_remote, "find_provider_binary", return_value="/mock/claude"), \
+                     mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": host}]), \
+                     mock.patch.object(toki_remote, "shell", return_value="11\n12\n"), \
+                     mock.patch.object(toki_remote, "osascript", return_value=True), \
+                     mock.patch.object(toki_remote, "osascript_out", return_value="terminal-id"), \
+                     mock.patch.object(toki_remote, "_pid_alive", return_value=True):
+                    result, error, status = toki_remote.spawn_session("claude", d, host=host)
+                    self.assertEqual(status, 200, error)
+                    self.assertIsNone(result["pid"])
+                    old = {"pid": 11, "provider": "claude", "cwd": d, "session": "old"}
+                    new = {"pid": 21, "provider": "claude", "cwd": d, "session": "old"}
+                    other = {"pid": 22, "provider": "claude", "cwd": d + "-other", "session": "other"}
+                    with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                        guarded = toki_remote._apply_spawned_session_guards([old, new, other])
+                        self.assertEqual(guarded[0]["session"], "old")
+                        self.assertIsNone(guarded[1]["session"])
+                        self.assertEqual(guarded[2]["session"], "other")
+                        later = dict(new, session="old")
+                        self.assertIsNone(toki_remote._apply_spawned_session_guards([later], now=time.time() + 60)[0]["session"])
+                    with mock.patch.object(toki_remote, "_session_predates", return_value=False):
+                        fresh = dict(new, session="own")
+                        self.assertEqual(toki_remote._apply_spawned_session_guards([fresh])[0]["session"], "own")
+                        self.assertEqual(toki_remote.SPAWNED_BOUNDS, [])
+
+    def test_claude_project_reader_skips_nonobject_and_deep_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            transcript = Path(d) / "history.jsonl"
+            transcript.write_text('[1,2]\nnull\n' + '[' * 2000 + '0' + ']' * 2000 + '\n' + json.dumps({"cwd": d}) + '\n')
+            self.assertEqual(toki_remote._claude_session_cwd(transcript), d)
+
+    def test_pending_launch_guards_wait_for_discovery_and_do_not_rebind_claimed_pids(self):
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.path.realpath(d)
+            for timestamp in (100, 100):
+                toki_remote._register_spawned_agent({
+                    "pid": None, "provider": "claude", "cwd": cwd, "tty": None,
+                    "spawned_at": timestamp, "known_pids": {11},
+                })
+            self.assertEqual(toki_remote.SPAWNED_AGENTS, [], "unknown launchers must not create fake selectable rows")
+            self.assertEqual(toki_remote._apply_spawned_session_guards([], now=106), [])
+            self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 2)
+            rows = [{"pid": pid, "provider": "claude", "cwd": cwd, "session": "own"} for pid in (21, 22)]
+            with mock.patch.object(toki_remote, "_pid_alive", return_value=True), \
+                 mock.patch.object(toki_remote, "_session_predates", side_effect=lambda provider, session, cutoff: cutoff > 102):
+                for now in (106, 107):
+                    guarded = toki_remote._apply_spawned_session_guards([dict(row) for row in rows], now=now)
+                    self.assertEqual([a["session"] for a in guarded], ["own", "own"])
+            self.assertEqual(toki_remote.SPAWNED_BOUNDS, [], "both launches must be consumed without orphan guards")
+
+    def test_satisfied_explicit_launch_cannot_be_claimed_by_pending_guard(self):
+        for use_tty in (False, True):
+            with self.subTest(use_tty=use_tty), tempfile.TemporaryDirectory() as d:
+                toki_remote.SPAWNED_BOUNDS.clear()
+                toki_remote.SPAWNED_RECENT_PIDS.clear()
+                cwd = os.path.realpath(d)
+                toki_remote._register_spawned_agent(dict(pid=None, tty=None, provider="claude",
+                    cwd=cwd, spawned_at=100, known_pids={11}))
+                toki_remote._register_spawned_agent(dict(pid=None if use_tty else 21,
+                    tty="ttys001" if use_tty else None, provider="claude", cwd=cwd, spawned_at=102))
+                row = dict(pid=21, tty="ttys001", provider="claude", cwd=cwd, session="own")
+                with mock.patch.object(toki_remote, "_pid_alive", return_value=True), mock.patch.object(toki_remote, "_session_predates", return_value=False):
+                    toki_remote._apply_spawned_session_guards([dict(row)], ps_rows=[row], now=103)
+                with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                    result = toki_remote._apply_spawned_session_guards([dict(row)], now=104)
+                self.assertEqual(result[0]["session"], "own")
+                self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 1)
+                self.assertIsNone(toki_remote.SPAWNED_BOUNDS[0]["pid"])
+
+    def test_delayed_registration_excludes_a_satisfied_explicit_launch(self):
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.path.realpath(d)
+            with mock.patch.object(toki_remote.time, "time", return_value=102):
+                toki_remote._register_spawned_agent(dict(pid=21, tty=None, provider="claude", cwd=cwd, spawned_at=102))
+            row = dict(pid=21, provider="claude", cwd=cwd, session="own")
+            with mock.patch.object(toki_remote, "_session_predates", return_value=False):
+                toki_remote._apply_spawned_session_guards([dict(row)], now=103)
+            self.assertEqual(toki_remote.SPAWNED_BOUNDS, [])
+            with mock.patch.object(toki_remote.time, "time", return_value=104):
+                toki_remote._register_spawned_agent(dict(pid=None, tty=None, provider="claude", cwd=cwd,
+                    spawned_at=100, known_pids={11}))
+            with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                result = toki_remote._apply_spawned_session_guards([dict(row)], now=105)
+            self.assertEqual(result[0]["session"], "own")
+            self.assertIsNone(toki_remote.SPAWNED_BOUNDS[0]["pid"])
+
+    def test_unambiguous_pending_launch_keeps_metadata_and_releases_pid_snapshot(self):
+        toki_remote._register_spawned_agent(dict(pid=None, tty=None, provider="claude", cwd="/",
+            title="my prompt", model="model-x", spawned_at=100, known_pids={11}))
+        rows = [dict(pid=True, provider="claude", cwd="/", session="old"),
+                dict(pid=99, process=False, provider="claude", cwd="/", session="old"),
+                dict(pid=21, provider="claude", cwd="/", session="old")]
+        with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+            result = toki_remote._apply_spawned_session_guards(rows, now=101)
+        self.assertEqual(result[0]["session"], "old")
+        self.assertEqual(result[1]["session"], "old")
+        self.assertEqual(result[2]["title"], "my prompt")
+        self.assertEqual(result[2]["_spawned_model"], "model-x")
+        self.assertIsNone(toki_remote.SPAWNED_BOUNDS[0]["known_pids"])
+
+    def test_codex_project_reader_skips_malformed_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            transcript = Path(d) / "history.jsonl"
+            transcript.write_text('[1]\n' + '[' * 2000 + '0' + ']' * 2000 + '\n' +
+                json.dumps({"type": "session_meta", "payload": [1]}) + '\n' +
+                json.dumps({"type": "session_meta", "payload": {"cwd": d}}) + '\n')
+            self.assertEqual(toki_remote.codex_session_cwd(str(transcript)), d)
+
+    def test_workspace_files_real_git_names(self):
+        import shutil
+        import subprocess
+        if not shutil.which("git"):
+            self.skipTest("git unavailable")
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", d], check=True)
+            names = ["café.js", 'say"hello.js', "two\nlines.js"]
+            for name in names:
+                (Path(d) / name).write_text("")
+            self.assertEqual(set(toki_remote.workspace_files(d)), set(names))
+
+    def test_later_pidless_launch_does_not_inherit_an_earlier_launch_cutoff(self):
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.path.realpath(d)
+            for timestamp, known in ((100, {11}), (110, {11, 21})):
+                toki_remote._register_spawned_agent({
+                    "pid": None, "provider": "claude", "cwd": cwd, "tty": None,
+                    "spawned_at": timestamp, "known_pids": known,
+                })
+            rows = [{"pid": pid, "provider": "claude", "cwd": cwd, "session": "A"} for pid in (21, 22)]
+            with mock.patch.object(toki_remote, "_pid_alive", return_value=True), \
+                 mock.patch.object(toki_remote, "_session_predates", side_effect=lambda provider, session, cutoff: 101 < cutoff):
+                guarded = toki_remote._apply_spawned_session_guards(rows, now=111)
+                self.assertEqual(guarded[0]["session"], "A")
+                self.assertIsNone(guarded[1]["session"], "B must not show A's transcript")
+
+    def test_ambiguous_launches_use_newest_cutoff_without_orphan_guards(self):
+        with tempfile.TemporaryDirectory() as d:
+            cwd = os.path.realpath(d)
+            for timestamp in (100, 110):
+                toki_remote._register_spawned_agent(dict(pid=None, tty=None, provider="claude", cwd=cwd,
+                    spawned_at=timestamp, known_pids={11}, title="prompt", model="model-x"))
+            rows = [dict(pid=pid, provider="claude", cwd=cwd, session="old") for pid in (21, 22)]
+            with mock.patch.object(toki_remote, "_session_predates", side_effect=lambda provider, session, cutoff: 101 < cutoff):
+                result = toki_remote._apply_spawned_session_guards(rows, now=111)
+            self.assertEqual([a["session"] for a in result], [None, None])
+            self.assertEqual({b["pid"] for b in toki_remote.SPAWNED_BOUNDS}, {21, 22})
+            self.assertTrue(all(b["model"] is None for b in toki_remote.SPAWNED_BOUNDS))
+
+    def test_pidless_launcher_does_not_start_if_process_snapshot_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/mock/claude"), \
+                 mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": "terminal"}]), \
+                 mock.patch.object(toki_remote, "shell", return_value=None), \
+                 mock.patch.object(toki_remote, "osascript") as launch:
+                result, error, status = toki_remote.spawn_session("claude", d, host="terminal")
+            self.assertEqual(status, 503)
+            launch.assert_not_called()
+            self.assertEqual(toki_remote.SPAWNED_BOUNDS, [])
+
+    def test_workspace_files_preserves_git_paths_with_unicode_quotes_and_newlines(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = ["café.js", 'say"hello.js', "two\nlines.js"]
+            def fake_git(cmd, **kwargs):
+                self.assertIn("-z", cmd)
+                return "\0".join(paths) + "\0"
+            with mock.patch.object(toki_remote.subprocess, "check_output", side_effect=fake_git):
+                self.assertEqual(toki_remote.workspace_files(d), paths)
+
+    def test_ghostty_and_terminal_send_ctrl_c_and_shift_tab(self):
+        captured = []
+        with mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (captured.append(src), True)[1]):
+            self.assertTrue(toki_remote.ghostty_write("ttys001", key="ctrl_c"))
+            self.assertIn("input text (character id 3) to t", captured[-1])
+            self.assertTrue(toki_remote.ghostty_write("ttys001", key="shift_tab"))
+            self.assertIn('"[Z") to t', captured[-1])
+
+        captured.clear()
+        with mock.patch.object(toki_remote, "focus_terminal_tab", return_value=True), \
+             mock.patch.object(toki_remote.time, "sleep"), \
+             mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (captured.append(src), True)[1]):
+            self.assertTrue(toki_remote.send_terminal_input("ttys001", None, "ctrl_c", False))
+            self.assertIn("key code 8 using control down", captured[-1])
+            self.assertTrue(toki_remote.send_terminal_input("ttys001", None, "shift_tab", False))
+            self.assertIn("key code 48 using shift down", captured[-1])
+
+    def test_claude_edit_tool_emits_capped_diff_and_timestamps(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            self.addCleanup(os.unlink, f.name)
+            ts = "2026-11-28T10:00:00Z"
+            f.write(json.dumps({
+                "type": "user", "timestamp": ts,
+                "message": {"content": "Fix styles"},
+            }) + "\n")
+            f.write(json.dumps({
+                "type": "assistant", "timestamp": ts,
+                "message": {"content": [
+                    {"type": "text", "text": "Updating styles."},
+                    {"type": "tool_use", "id": "tu_1", "name": "Edit", "input": {
+                        "file_path": "/tmp/styles.css",
+                        "old_string": "color: red;",
+                        "new_string": "color: blue;\n" * 60,
+                    }},
+                ]},
+            }) + "\n")
+            path = f.name
+        entries, _ = toki_remote.parse_claude_transcript(path, 0)
+        self.assertEqual(entries[0]["ts"], ts)
+        self.assertEqual(entries[1]["ts"], ts)
+        tool = entries[2]
+        self.assertEqual(tool["tool"], "Edit")
+        self.assertEqual(tool["diff"]["old"], "color: red;")
+        self.assertTrue(tool["diff"]["new"].endswith("\n…"))
+        self.assertLessEqual(len(tool["diff"]["new"].splitlines()), toki_remote.MAX_DIFF_LINES + 1)
+
+        # Permission attention keeps exact "Allow Edit?" prompt while attaching diff and detail.
+        with mock.patch.object(toki_remote, "quiet_enough", return_value=True):
+            att = toki_remote.claude_attention(path)
+        self.assertEqual(att["prompt"], "Allow Edit?")
+        self.assertEqual(att["detail"], "/tmp/styles.css")
+        self.assertEqual(att["diff"]["old"], "color: red;")
+
+    def test_build_provider_command_uses_verified_flags_without_shell_interpolation(self):
+        self.assertEqual(
+            toki_remote.build_provider_command("claude", "/bin/claude", model="sonnet", prompt="-fix; rm -rf /"),
+            ["/bin/claude", "--model", "sonnet", "--", "-fix; rm -rf /"],
+        )
+        self.assertEqual(
+            toki_remote.build_provider_command("codex", "/bin/codex", model="gpt-5.4", prompt="check tests"),
+            ["/bin/codex", "-m", "gpt-5.4", "--", "check tests"],
+        )
+        self.assertEqual(
+            toki_remote.build_provider_command("opencode", "/bin/opencode", model="ignored", prompt="-hello"),
+            ["/bin/opencode", "--prompt=-hello"],
+        )
+        self.assertEqual(
+            toki_remote.build_provider_command("antigravity", "/bin/agy", model="gemini-4-neon-high", prompt="-check"),
+            ["/bin/agy", "--model", "gemini-4-neon-high", "--prompt-interactive=-check"],
+        )
+
+    def test_agy_model_discovery_parses_cli_output_caches_and_falls_back_to_dbs(self):
+        sample = (
+            "\r\x1b[2K⠋ Fetching available models...\r\x1b[2K"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "claude-opus-4-6-thinking   Claude Opus 4.6 (Thinking)\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "Header without double space\n"
+        )
+        self.assertEqual(
+            toki_remote.parse_agy_models_output(sample),
+            ["gemini-4-neon-high", "claude-opus-4-6-thinking"],
+        )
+
+        calls = []
+        with mock.patch.object(toki_remote, "find_provider_binary", return_value="/bin/agy"), \
+             mock.patch.object(toki_remote, "shell", side_effect=lambda cmd, timeout=5: (calls.append(cmd), sample)[1]):
+            first = toki_remote.discover_agy_models(blocking=True)
+            second = toki_remote.discover_agy_models()
+        self.assertEqual(first, ["gemini-4-neon-high", "claude-opus-4-6-thinking"])
+        self.assertEqual(second, first)
+        self.assertEqual(len(calls), 1)
+
+        # When `agy models` fails offline, fall back to recently updated local conversation DBs.
+        with toki_remote.AGY_MODELS_LOCK:
+            toki_remote.AGY_MODELS_CACHE["at"] = 0.0
+            toki_remote.AGY_MODELS_CACHE["models"] = []
+            toki_remote.AGY_MODELS_CACHE["fetching"] = False
+        with tempfile.TemporaryDirectory() as home:
+            conv_dir = os.path.join(home, ".gemini", "antigravity-cli", "conversations")
+            os.makedirs(conv_dir)
+            open(os.path.join(conv_dir, "cid-1.db"), "wb").close()
+            with mock.patch.object(toki_remote, "HOME", home), \
+                 mock.patch.object(toki_remote, "find_provider_binary", return_value="/bin/agy"), \
+                 mock.patch.object(toki_remote, "shell", return_value=None), \
+                 mock.patch.object(toki_remote, "agy_model", return_value="gemini-4-neon"):
+                fallback = toki_remote.discover_agy_models(blocking=True)
+        self.assertEqual(fallback, ["gemini-4-neon"])
+
+    def test_spawn_session_rejects_unlisted_provider_bad_model_and_missing_dir(self):
+        for bad_provider in ("bash", ["claude"], {"id": "claude"}, 123, None):
+            res, err, code = toki_remote.spawn_session(bad_provider, "/tmp")
+            self.assertIsNone(res)
+            self.assertEqual(code, 400)
+            self.assertIn("provider", err)
+
+        with mock.patch.object(toki_remote, "find_provider_binary", return_value="/bin/claude"):
+            res, err, code = toki_remote.spawn_session("claude", "/nonexistent/toki/path/xyz")
+            self.assertIsNone(res)
+            self.assertEqual(code, 400)
+
+            res, err, code = toki_remote.spawn_session("claude", "/tmp", model="--evil flag")
+            self.assertIsNone(res)
+            self.assertEqual(code, 400)
+
+            # Long multibyte prompt exceeding tmux byte cap returns 413 without using a rate-limit slot.
+            with mock.patch.object(toki_remote, "tmux_binary", return_value="/opt/homebrew/bin/tmux"), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None):
+                res, err, code = toki_remote.spawn_session("claude", "/tmp", prompt="あ" * 4500, host="tmux")
+                self.assertIsNone(res)
+                self.assertEqual(code, 413)
+                with toki_remote.SPAWN_RATE_LOCK:
+                    self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
+
+                # Unpaired UTF-16 surrogate in JSON prompt returns 400 cleanly instead of crashing.
+                res, err, code = toki_remote.spawn_session("claude", "/tmp", prompt="bad \ud800 surrogate", host="tmux")
+                self.assertIsNone(res)
+                self.assertEqual(code, 400)
+                with toki_remote.SPAWN_RATE_LOCK:
+                    self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
+
+                # Embedded NUL byte in prompt returns 400 cleanly without using a rate-limit slot.
+                res, err, code = toki_remote.spawn_session("claude", "/tmp", prompt="bad\x00prompt", host="tmux")
+                self.assertIsNone(res)
+                self.assertEqual(code, 400)
+                with toki_remote.SPAWN_RATE_LOCK:
+                    self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
+
+    def test_spawn_session_via_tmux_registers_overlay_and_rate_limits(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmux_cmds = []
+            def fake_shell(cmd, timeout=5, input_text=None):
+                tmux_cmds.append(cmd)
+                return "%9\t/dev/ttys042\t4242\t/private/tmp/tmux-501/default\n"
+
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
+                 mock.patch.object(toki_remote, "tmux_binary", return_value="/opt/homebrew/bin/tmux"), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None), \
+                 mock.patch.object(toki_remote, "shell", side_effect=fake_shell):
+                res, err, code = toki_remote.spawn_session(
+                    "claude", d, model="sonnet", prompt="Inspect layout", host="tmux"
+                )
+            self.assertIsNone(err)
+            self.assertEqual(code, 200)
+            self.assertEqual(res["pid"], 4242)
+            self.assertEqual(res["tty"], "ttys042")
+            self.assertEqual(res["host"], "tmux")
+            self.assertTrue(res["promptForwarded"])
+            # Positional args ensure zero shell interpolation.
+            self.assertIn('exec "$@"', tmux_cmds[0])
+            self.assertEqual(tmux_cmds[0][-5:], ["/usr/local/bin/claude", "--model", "sonnet", "--", "Inspect layout"])
+
+            merged = toki_remote.merge_spawned_agents([], [])
+            self.assertEqual(len(merged), 1)
+            self.assertEqual(merged[0]["pid"], 4242)
+            self.assertEqual(merged[0]["tmux"], {"socket": "/private/tmp/tmux-501/default", "pane": "%9"})
+            self.assertEqual(merged[0]["_spawned_model"], "sonnet")
+
+            # Enforce spawn rate limit (4 more allowed -> 5 total, 6th returns 429).
+            for _ in range(4):
+                self.assertTrue(toki_remote._check_spawn_rate_limit())
+            self.assertFalse(toki_remote._check_spawn_rate_limit())
+
+    def test_spawn_session_via_rex_uses_rex_run_and_resolves_block_pid_and_tty(self):
+        with tempfile.TemporaryDirectory() as d:
+            seen_cmds = []
+            def fake_shell(cmd, timeout=5, input_text=None):
+                seen_cmds.append(cmd)
+                if cmd == ["/bin/ps", "-axo", "pid="]:
+                    return "11\n"
+                if "run" in cmd:
+                    return json.dumps({
+                        "window_id": "window:01a2235f-2ef1-787b-a2d9-de9fdb3651b5",
+                        "block_ids": ["block:01a2235f-2ede-7737-ba33-954d4da6ddc5"],
+                        "revision": 34,
+                    })
+                if "process" in cmd:
+                    return json.dumps({"foreground": {"pid": 5867, "name": "codex"}})
+                if cmd[0] == "/bin/ps":
+                    return "ttys012\n"
+                return None
+
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/opt/homebrew/bin/codex"), \
+                 mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value="/usr/local/bin/rex"), \
+                 mock.patch.object(toki_remote, "shell", side_effect=fake_shell):
+                res, err, code = toki_remote.spawn_session("codex", d, model="gpt-5.4", host="rex")
+
+            self.assertIsNone(err)
+            self.assertEqual(code, 200)
+            self.assertEqual(res["host"], "rex")
+            self.assertEqual(res["pid"], 5867)
+            self.assertIn("run", seen_cmds[1])
+            merged = toki_remote.merge_spawned_agents([], [])
+            self.assertEqual(len(merged), 1)
+            self.assertEqual(merged[0]["pid"], 5867)
+            self.assertEqual(merged[0]["tty"], "ttys012")
+            self.assertEqual(merged[0]["rex_block"], "block:01a2235f-2ede-7737-ba33-954d4da6ddc5")
+            self.assertEqual(merged[0]["host"], toki_remote.REX_BUNDLE_ID)
+
+    def test_spawn_session_via_ghostty_uses_surface_configuration_and_reads_tty(self):
+        with tempfile.TemporaryDirectory() as d:
+            scripts = []
+            def fake_osascript_out(src):
+                scripts.append(src)
+                return "/dev/ttys019\n"
+
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
+                 mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None), \
+                 mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: True), \
+                 mock.patch.object(toki_remote.sys, "platform", "darwin"), \
+                 mock.patch.object(toki_remote, "osascript_out", side_effect=fake_osascript_out), \
+                 mock.patch.object(toki_remote, "shell", return_value="7711\n"):
+                res, err, code = toki_remote.spawn_session("claude", d, model="sonnet", host="ghostty")
+
+            self.assertIsNone(err)
+            self.assertEqual(code, 200)
+            self.assertEqual(res["host"], "ghostty")
+            self.assertEqual(res["pid"], 7711)
+            self.assertIn("new surface configuration", scripts[0])
+            self.assertIn("initial working directory", scripts[0])
+            self.assertIn("return id of t", scripts[0])
+
+            # Ghostty 1.3.1 returns terminal id (no tty property) — still succeeds cleanly with pid=None.
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
+                 mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None), \
+                 mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: True), \
+                 mock.patch.object(toki_remote.sys, "platform", "darwin"), \
+                 mock.patch.object(toki_remote, "osascript_out", return_value="8f3a-ghostty-term-id\n"):
+                res2, err2, code2 = toki_remote.spawn_session("claude", d, model="sonnet", host="ghostty")
+            self.assertIsNone(err2)
+            self.assertEqual(code2, 200)
+            self.assertIsNone(res2["pid"])
+
+            # iTerm2 passes base64 payload with zero backslashes so iTerm escape parsing cannot mangle \t or \n.
+            iterm_scripts = []
+            tricky_prompt = r"Match C:\new\tab\n and 'quotes' $HOME"
+            with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
+                 mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
+                 mock.patch.object(toki_remote, "rex_binary", return_value=None), \
+                 mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: p != "/Applications/Ghostty.app"), \
+                 mock.patch.object(toki_remote.sys, "platform", "darwin"), \
+                 mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (iterm_scripts.append(src), True)[1]):
+                res3, err3, code3 = toki_remote.spawn_session("claude", d, model="sonnet", prompt=tricky_prompt, host="iterm")
+            self.assertIsNone(err3)
+            self.assertEqual(code3, 200)
+            self.assertIn("base64.b64decode", iterm_scripts[0])
+            self.assertNotIn(r"\t", iterm_scripts[0])
+            self.assertNotIn(r"\n", iterm_scripts[0])
+
+    def test_close_session_handles_tmux_rex_readonly_process_and_rejects_thread_store(self):
+        with toki_remote.CLOSED_PIDS_LOCK:
+            toki_remote.CLOSED_PIDS.clear()
+
+        res, err, code = toki_remote.close_session(-42)
+        self.assertIsNone(res)
+        self.assertEqual(code, 400)
+
+        thread_row = {"pid": 9001, "provider": "zed", "tty": None, "host": None, "process": False}
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[thread_row]):
+            res, err, code = toki_remote.close_session(9001)
+            self.assertIsNone(res)
+            self.assertEqual(code, 422)
+
+        # Shared desktop app backends (any `app-server` subcommand, `.app/Contents/`, and Zed external
+        # agents) cannot be closed individually, while a normal CLI whose prompt merely mentions them stays closable.
+        codex_app = {"pid": 9004, "provider": "codex", "tty": None, "host": "com.openai.chat",
+                     "command": "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server"}
+        codex_pkg_daemon = {"pid": 9008, "provider": "codex", "tty": None, "host": "com.openai.codex",
+                            "command": "/Users/me/.codex/packages/app-server-daemon/releases/1.0/bin/codex app-server --listen unix:///tmp/codex.sock"}
+        node_in_app = {"pid": 9009, "provider": "claude", "tty": None, "host": "com.anthropic.claudefordesktop",
+                       "command": "/usr/local/bin/node /Applications/Claude.app/Contents/Resources/server.js"}
+        zed_ext = {"pid": 9005, "provider": "zed", "tty": None, "host": "dev.zed.Zed",
+                   "command": "/Users/me/Library/Application Support/Zed/external_agents/claude/bin/agent"}
+        cli_with_app_prompt = {"pid": 9007, "provider": "claude", "tty": "ttys007",
+                               "command": "claude -- Inspect /Applications/Foo.app/Contents/Info.plist app-server"}
+        self.assertFalse(toki_remote.agent_can_close(codex_app))
+        self.assertFalse(toki_remote.agent_can_close(codex_pkg_daemon))
+        self.assertFalse(toki_remote.agent_can_close(node_in_app))
+        self.assertFalse(toki_remote.agent_can_close(zed_ext))
+        self.assertTrue(toki_remote.agent_can_close(cli_with_app_prompt))
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[codex_app]):
+            res, err, code = toki_remote.close_session(9004)
+            self.assertIsNone(res)
+            self.assertEqual(code, 422)
+
+        # Non-ASCII or malformed close_token returns 400 (never TypeError from compare_digest).
+        for bad_tok in ("not-hex", "é" * 24, "0123456789abcdef"):
+            res, err, code = toki_remote.close_session(9003, close_token=bad_tok)
+            self.assertIsNone(res)
+            self.assertEqual(code, 400)
+
+        # Even if discover_agents still had the old command, close_token is verified strictly against live ps.
+        stale_token = toki_remote.close_identity(9003, "codex", "/opt/homebrew/bin/codex")
+        stale_row = {"pid": 9003, "provider": "codex", "tty": None, "command": "/opt/homebrew/bin/codex"}
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[stale_row]), \
+             mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex --recycled\n"):
+            res, err, code = toki_remote.close_session(9003, close_token=stale_token)
+        self.assertIsNone(res)
+        self.assertEqual(code, 410)
+
+        # Agent in tmux inside Rex: if tmux kill-pane fails, must NOT fall through to `rex block close`.
+        tmux_in_rex = {
+            "pid": 9006, "provider": "claude", "tty": "ttys006",
+            "host": toki_remote.REX_BUNDLE_ID,
+            "tmux": {"socket": "/tmp/tmux-501/default", "pane": "%7"},
+            "command": "/usr/local/bin/claude",
+        }
+        seen_tmux_rex = []
+        def fake_tmux_rex_shell(cmd, timeout=5, input_text=None):
+            seen_tmux_rex.append(cmd)
+            if "kill-pane" in cmd:
+                return None  # simulate tmux kill-pane failure
+            if cmd[0] == "/bin/ps":
+                return "/usr/local/bin/claude\n"
+            return ""
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[tmux_in_rex]), \
+             mock.patch.object(toki_remote, "tmux_binary", return_value="/opt/homebrew/bin/tmux"), \
+             mock.patch.object(toki_remote, "rex_target_for_agent") as rex_mock, \
+             mock.patch.object(toki_remote, "shell", side_effect=fake_tmux_rex_shell), \
+             mock.patch.object(toki_remote.os, "kill") as kill_mock:
+            res, err, code = toki_remote.close_session(9006)
+        self.assertIsNone(err)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["how"], "sigterm")
+        rex_mock.assert_not_called()
+        kill_mock.assert_called_once_with(9006, toki_remote.signal.SIGTERM)
+
+        # Close token mismatch (e.g., recycled PID with a different command) is rejected.
+        ro_proc = {"pid": 9003, "provider": "codex", "tty": None, "host": "com.todesktop.230313mzl4w4u92",
+                   "command": "/opt/homebrew/bin/codex"}
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[ro_proc]), \
+             mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex --different\n"):
+            res, err, code = toki_remote.close_session(9003, close_token="deadbeef0000000000000000")
+        self.assertIsNone(res)
+        self.assertEqual(code, 410)
+
+        # A read-only standalone OS process (e.g., Codex CLI in Cursor) can be safely terminated.
+        valid_token = toki_remote.close_identity(9003, "codex", "/opt/homebrew/bin/codex")
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[ro_proc]), \
+             mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex\n"), \
+             mock.patch.object(toki_remote.os, "kill") as kill_mock:
+            res, err, code = toki_remote.close_session(9003, close_token=valid_token)
+        self.assertIsNone(err)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["how"], "sigterm")
+        kill_mock.assert_called_once_with(9003, toki_remote.signal.SIGTERM)
+
+        self.assertEqual(toki_remote.terminal_label({"host": toki_remote.REX_BUNDLE_ID}), "Rex")
+        self.assertEqual(toki_remote.terminal_label({"host": toki_remote.GHOSTTY_BUNDLE_ID}), "Ghostty")
+        self.assertEqual(toki_remote.terminal_label({"tmux": {"socket": "/tmp/s", "pane": "%1"}, "host_name": "Rex"}), "tmux · Rex")
+        self.assertEqual(toki_remote.terminal_label({"host": "com.todesktop.230313mzl4w4u92"}), "Cursor")
+
+        rex_agent = {"pid": 9002, "provider": "codex", "tty": "ttys005", "host": toki_remote.REX_BUNDLE_ID,
+                     "rex_block": "block:01a2235f-2ede-7737-ba33-954d4da6ddc5"}
+        seen = []
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[rex_agent]), \
+             mock.patch.object(toki_remote, "tmux_pane_for_tty", return_value=(None, None)), \
+             mock.patch.object(toki_remote, "rex_binary", return_value="/usr/local/bin/rex"), \
+             mock.patch.object(toki_remote, "shell", side_effect=lambda cmd, timeout=5, input_text=None: (seen.append(cmd), "")[1]):
+            res, err, code = toki_remote.close_session(9002)
+        self.assertIsNone(err)
+        self.assertEqual(code, 200)
+        self.assertEqual(res["how"], "rex")
+        self.assertIn("close", seen[0])
+        self.assertEqual(toki_remote.merge_spawned_agents([rex_agent], []), [])
+
+    def test_agy_session_distinguishes_colocated_pids_via_open_handles(self):
+        cid_a = "2953773b-834b-4afc-a13a-cafe99e08af8"
+        cid_b = "93fcb84a-cb27-4656-ab34-433c381befff"
+        lsof_a = f"p38855\nf14\nn/Users/pupa/.gemini/antigravity-cli/brain/{cid_a}\nf16\nn/Users/pupa/.gemini/antigravity-cli/conversations/{cid_a}.db\n"
+        lsof_b = f"p86223\nf130\nn/Users/pupa/.gemini/antigravity-cli/brain/{cid_b}\n"
+        self.assertEqual(toki_remote.parse_agy_conversation_id(lsof_a), cid_a)
+        self.assertEqual(toki_remote.parse_agy_conversation_id(lsof_b), cid_b)
+
+        with tempfile.TemporaryDirectory() as home:
+            for cid in (cid_a, cid_b):
+                logs = os.path.join(home, ".gemini", "antigravity-cli", "brain", cid, ".system_generated", "logs")
+                os.makedirs(logs)
+                open(os.path.join(logs, "transcript_full.jsonl"), "w").close()
+            with mock.patch.object(toki_remote.os.path, "expanduser", return_value=os.path.join(home, ".gemini", "antigravity-cli")), \
+                 mock.patch.object(toki_remote, "agy_conversation_id_for_pid", side_effect=lambda p: cid_a if p == 38855 else cid_b):
+                path_a = toki_remote.newest_agy_session("/Users/pupa/projects/toki", pid=38855)
+                path_b = toki_remote.newest_agy_session("/Users/pupa/projects/toki", pid=86223)
+            self.assertIn(cid_a, path_a)
+            self.assertIn(cid_b, path_b)
+            self.assertNotEqual(path_a, path_b)
+
+            # When lsof resolves a cid whose transcript doesn't exist yet, return None rather than
+            # falling through to another co-located session's transcript in history.jsonl.
+            cid_new = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            with open(os.path.join(home, ".gemini", "antigravity-cli", "history.jsonl"), "w") as hf:
+                hf.write(json.dumps({"workspace": "/Users/pupa/projects/toki", "conversationId": cid_a, "timestamp": 100}) + "\n")
+            with mock.patch.object(toki_remote.os.path, "expanduser", return_value=os.path.join(home, ".gemini", "antigravity-cli")), \
+                 mock.patch.object(toki_remote, "agy_conversation_id_for_pid", return_value=cid_new):
+                self.assertIsNone(toki_remote.newest_agy_session("/Users/pupa/projects/toki", pid=99999))
+
+    def test_parse_agy_transcript_extracts_tool_summaries_params_and_edit_diffs(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            self.addCleanup(os.unlink, f.name)
+            f.write(json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-11-29T00:05:00Z",
+                "content": "Inspecting files.",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/tmp/foo.swift", "StartLine": 10, "EndLine": 40}},
+                    {"name": "run_command", "args": {"CommandLine": "swift test", "toolSummary": "Run Swift tests", "WaitMsBeforeAsync": 5000}},
+                    {"name": "edit_file", "args": {"Path": "/tmp/foo.swift", "Target": "let a = 1", "Replacement": "let a = 2"}},
+                ],
+            }) + "\n")
+            path = f.name
+        entries, _ = toki_remote.parse_agy_transcript(path, 0)
+        tools = [e for e in entries if e["role"] == "tool"]
+        self.assertEqual(len(tools), 3)
+        self.assertEqual(tools[0]["text"], "/tmp/foo.swift")
+        self.assertIn("L10–40", tools[0]["detail"])
+        self.assertEqual(tools[1]["text"], "Run Swift tests")
+        self.assertEqual(tools[1]["detail"], "swift test")
+        self.assertTrue(any(k == "CommandLine" for k, _ in tools[1]["params"]))
+        self.assertEqual(tools[2]["diff"]["old"], "let a = 1")
+        self.assertEqual(tools[2]["diff"]["new"], "let a = 2")
+
+    def test_list_subdirectories_and_workspace_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "alpha"))
+            os.makedirs(os.path.join(d, ".hidden"))
+            os.makedirs(os.path.join(d, "src"))
+            with open(os.path.join(d, "src", "app.js"), "w") as f:
+                f.write("console.log(1)\n")
+            with open(os.path.join(d, "README.md"), "w") as f:
+                f.write("# hi\n")
+
+            listing = toki_remote.list_subdirectories(d)
+            self.assertEqual([x["name"] for x in listing["dirs"]], ["alpha", "src"])
+            self.assertIsNone(toki_remote.list_subdirectories(os.path.join(d, "missing")))
+
+            files = toki_remote.workspace_files(d, "app")
+            self.assertEqual(files, [os.path.join("src", "app.js")])
+
+    def test_spawned_session_ignores_preexisting_transcript_and_marks_starting(self):
+        with tempfile.TemporaryDirectory() as d:
+            old_file = os.path.join(d, "old.jsonl")
+            with open(old_file, "w") as f:
+                f.write('{"type":"user","message":{"content":"previous session"}}\n')
+            old_ts = time.time() - 600
+            os.utime(old_file, (old_ts, old_ts))
+
+            spawned_at = time.time()
+            toki_remote._register_spawned_agent({
+                "pid": 8181,
+                "provider": "claude",
+                "tty": "ttys081",
+                "cwd": d,
+                "command": "/usr/local/bin/claude",
+                "title": "myproj",
+                "model": "sonnet",
+                "host": "com.googlecode.iterm2",
+                "spawned_at": spawned_at,
+            })
+
+            # Simulate Swift's snapshot picking up the spawned PID but falling back to the older transcript.
+            snapshot_agent = [{
+                "pid": 8181, "ppid": 1, "provider": "claude", "tty": "ttys081",
+                "cwd": d, "command": "/usr/local/bin/claude",
+                "title": "Previous Old Chat", "session": old_file,
+            }]
+            with mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                guarded = toki_remote.merge_spawned_agents(snapshot_agent, [])
+            self.assertEqual(len(guarded), 1)
+            self.assertIsNone(guarded[0]["session"])
+            self.assertEqual(guarded[0]["title"], "myproj")
+            self.assertTrue(guarded[0].get("_starting"))
+
+            # Once the CLI writes its own brand-new transcript, it is accepted immediately.
+            new_file = os.path.join(d, "new.jsonl")
+            with open(new_file, "w") as f:
+                f.write('{"type":"user","message":{"content":"fresh session"}}\n')
+            snapshot_agent[0]["session"] = new_file
+            snapshot_agent[0]["title"] = "Fresh Chat"
+            snapshot_agent[0].pop("_starting", None)
+            guarded2 = toki_remote.merge_spawned_agents(snapshot_agent, [])
+            self.assertEqual(guarded2[0]["session"], new_file)
+            self.assertEqual(guarded2[0]["title"], "Fresh Chat")
+            self.assertFalse(guarded2[0].get("_starting", False))
+            # Bound is cleared immediately once the session writes its own transcript.
+            with toki_remote.SPAWNED_AGENTS_LOCK:
+                self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 0)
+
+            # A live idle spawned process keeps its bound past 5 minutes; once it exits, the bound
+            # drops immediately so a new process on a reused TTY is not affected.
+            t0 = time.time() - 600
+            toki_remote._register_spawned_agent({
+                "pid": 8282, "provider": "claude", "tty": "ttys082", "cwd": d,
+                "command": "/usr/local/bin/claude", "title": "idleproj", "spawned_at": t0,
+            })
+            idle_agent = [{"pid": 8282, "ppid": 1, "provider": "claude", "tty": "ttys082",
+                           "cwd": d, "command": "/usr/local/bin/claude", "title": "Old", "session": old_file}]
+            with mock.patch.object(toki_remote, "_pid_alive", return_value=True), \
+                 mock.patch.object(toki_remote, "_session_predates", return_value=True):
+                res_alive = toki_remote._apply_spawned_session_guards(idle_agent, [], now=t0 + 600)
+            self.assertIsNone(res_alive[0]["session"])
+            self.assertEqual(res_alive[0]["title"], "idleproj")
+
+            reused_tty_agent = [{"pid": 8383, "ppid": 1, "provider": "claude", "tty": "ttys082",
+                                 "cwd": d, "command": "/usr/local/bin/claude", "title": "Resumed", "session": old_file}]
+            with mock.patch.object(toki_remote, "_pid_alive", return_value=False):
+                res_reused = toki_remote._apply_spawned_session_guards(reused_tty_agent, [], now=t0 + 610)
+            self.assertEqual(res_reused[0]["session"], old_file)
+            with toki_remote.SPAWNED_AGENTS_LOCK:
+                self.assertEqual(len(toki_remote.SPAWNED_BOUNDS), 0)
+
+    def test_app_managed_backend_identifies_actual_codex_subcommand(self):
+        # Standalone sessions mentioning `app-server` in ordinary args or flag values stay closable.
+        standalone_cmds = [
+            ("codex", "codex fix app-server crash"),
+            ("codex", "codex -m o3 --search explain app-server"),
+            ("codex", "codex --cd app-server"),
+            ("codex", "codex -C app-server"),
+            ("codex", "codex -p app-server"),
+            ("codex", "codex -i app-server"),
+            ("codex", "codex -- app-server"),
+            ("codex", "codex -c model=o3 -- app-server"),
+            ("codex", "codex exec debug app-server"),
+            ("codex", "/Users/me/Application Support/JetBrains/codex fix app-server"),
+            ("codex", "/usr/local/bin/node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js fix app-server"),
+            ("claude", "claude app-server"),
+            ("claude", "claude --model sonnet explain app-server"),
+        ]
+        with mock.patch.object(toki_remote, "_process_argv", return_value=None):
+            for idx, (provider, cmd) in enumerate(standalone_cmds, start=9100):
+                row = {"pid": idx, "provider": provider, "tty": "ttys009", "command": cmd}
+                self.assertTrue(toki_remote.agent_can_close(row), f"expected closable: {cmd}")
+
+        # Genuine `app-server` invocations (and ambiguous flattened values before `app-server` when
+        # exact argv is unavailable) stay protected on both discovery and the live SIGTERM fallback.
+        backend_cmds = [
+            "codex app-server",
+            "codex -c model=o3 --enable unified_exec --no-daemon app-server --listen unix:///tmp/codex.sock",
+            "codex --config=model=o3 -cfoo=bar app-server --stdio",
+            'codex -c foo = "bar" app-server --listen stdio://',
+            'codex -c a=["x", "y"] app-server',
+            "codex -c developer_instructions=be helpful app-server",
+            "codex --config=developer_instructions=be helpful app-server",
+            "codex --cd My Project app-server",
+            "codex --cd /tmp dir app-server",
+            "codex --cd=My Project app-server",
+            "codex --remote unix:///tmp/my dir/codex.sock app-server",
+            "codex --future-flag val app-server",
+            "codex -i a.png b.png app-server",
+            "codex --image=a.png b.png app-server",
+            "/Users/me/Application Support/JetBrains/codex app-server",
+            "/opt/homebrew/bin/codex-aarch64-apple-darwin -s read-only -a never app-server",
+            "/usr/local/bin/node /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js -c a=b app-server --stdio",
+            "/usr/local/bin/node --no-warnings /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js app-server",
+        ]
+        with mock.patch.object(toki_remote, "_process_argv", return_value=None):
+            for idx, cmd in enumerate(backend_cmds, start=9200):
+                row = {"pid": idx, "provider": "codex", "tty": None, "command": cmd}
+                self.assertFalse(toki_remote.agent_can_close(row), f"expected protected: {cmd}")
+                with mock.patch.object(toki_remote, "discover_agents", return_value=[row]):
+                    res, err, code = toki_remote.close_session(idx)
+                    self.assertIsNone(res)
+                    self.assertEqual(code, 422)
+
+            # Fallback close path before SIGTERM must also reject ambiguous flattened app-server commands.
+            for live_cmd in (
+                "codex --cd My Project app-server",
+                "codex --cd /tmp dir app-server",
+                "codex -c developer_instructions=be helpful app-server",
+            ):
+                stale_row = {"pid": 9299, "provider": "codex", "tty": None, "command": "/opt/homebrew/bin/codex"}
+                with mock.patch.object(toki_remote, "discover_agents", return_value=[stale_row]), \
+                     mock.patch.object(toki_remote, "shell", return_value=live_cmd + "\n"), \
+                     mock.patch.object(toki_remote.os, "kill") as kill_mock:
+                    res, err, code = toki_remote.close_session(9299)
+                self.assertIsNone(res)
+                self.assertEqual(code, 410)
+                kill_mock.assert_not_called()
+
+        # When exact OS argv is available (e.g. macOS KERN_PROCARGS2), argument boundaries containing
+        # spaces are preserved precisely for both protected backends and standalone sessions.
+        for idx, argv in enumerate([
+            ["codex", "-c", 'shell_environment_policy.inherit = "all"', "app-server", "--stdio"],
+            ["codex", "--cd", "My Project", "app-server"],
+            ["codex", "-c", "developer_instructions=be helpful", "app-server"],
+        ], start=9301):
+            row = {"pid": idx, "provider": "codex", "tty": None, "command": " ".join(argv)}
+            with mock.patch.object(toki_remote, "_process_argv", return_value=argv):
+                self.assertFalse(toki_remote.agent_can_close(row), f"expected protected argv: {argv}")
+
+        for idx, argv in enumerate([
+            ["codex", "--cd", "/Users/me/My Project", "fix app-server crash"],
+            ["codex", "-c", "model=o3", "--search", "explain", "app-server"],
+            ["codex", "-c", "developer_instructions=be helpful", "fix", "app-server"],
+        ], start=9311):
+            row = {"pid": idx, "provider": "codex", "tty": "ttys009", "command": " ".join(argv)}
+            with mock.patch.object(toki_remote, "_process_argv", return_value=argv):
+                self.assertTrue(toki_remote.agent_can_close(row), f"expected closable argv: {argv}")
+
+    def test_spawn_options_endpoint_survives_malformed_agy_metadata(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as home:
+            conv_dir = os.path.join(home, ".gemini", "antigravity-cli", "conversations")
+            os.makedirs(conv_dir)
+
+            bad_cid = "bad-conv-id"
+            bad_logs = os.path.join(home, ".gemini", "antigravity-cli", "brain", bad_cid, ".system_generated", "logs")
+            os.makedirs(bad_logs)
+            bad_transcript = os.path.join(bad_logs, "transcript.jsonl")
+            with open(bad_transcript, "w") as f:
+                f.write('[1, 2]\n"not-a-dict"\n')
+            con = sqlite3.connect(os.path.join(conv_dir, bad_cid + ".db"))
+            con.execute("CREATE TABLE gen_metadata (idx INTEGER, data)")
+            con.execute("INSERT INTO gen_metadata VALUES (1, ?)", (98765,))
+            con.commit()
+            con.close()
+
+            good_cid = "good-conv-id"
+            con = sqlite3.connect(os.path.join(conv_dir, good_cid + ".db"))
+            con.execute("CREATE TABLE gen_metadata (idx INTEGER, data BLOB)")
+            con.execute("INSERT INTO gen_metadata VALUES (1, ?)", (b"pro\x00gemini-4-neon-valid",))
+            con.commit()
+            con.close()
+
+            active_agents = [
+                {"pid": 7777, "provider": "antigravity", "session": bad_transcript, "cwd": home},
+            ]
+            captured = {}
+            handler = toki_remote.Handler.__new__(toki_remote.Handler)
+            handler.path = "/api/spawn/options"
+            handler.headers = {"Host": "127.0.0.1:8765"}
+            handler.client_address = ("127.0.0.1", 54321)
+            handler._gate = lambda: True
+            handler._authed = lambda q: True
+            handler._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+
+            def fake_binary(provider_id):
+                return f"/usr/local/bin/{provider_id}" if provider_id in ("claude", "codex", "antigravity") else None
+
+            with mock.patch.object(toki_remote, "HOME", home), \
+                 mock.patch.object(toki_remote, "discover_agents", return_value=active_agents), \
+                 mock.patch.object(toki_remote, "find_provider_binary", side_effect=fake_binary), \
+                 mock.patch.object(toki_remote, "discover_launch_hosts", return_value=[{"id": "tmux", "label": "tmux", "background": True}]), \
+                 mock.patch.object(toki_remote, "warm_agy_models_async"), \
+                 mock.patch.object(toki_remote, "codex_recent_files", return_value=[]), \
+                 mock.patch.object(toki_remote, "opencode_query", return_value=[]):
+                handler.do_GET()
+
+            self.assertEqual(captured["code"], 200)
+            by_id = {p["id"]: p for p in captured["obj"]["providers"]}
+            self.assertEqual(set(by_id.keys()), {"claude", "codex", "antigravity"})
+            self.assertIn("gemini-4-neon-valid", by_id["antigravity"]["models"])
 
 
 if __name__ == "__main__":

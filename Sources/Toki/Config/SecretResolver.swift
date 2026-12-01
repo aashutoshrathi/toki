@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 enum SecretResolver {
     static func resolve(account: AccountConfig) throws -> String {
@@ -19,7 +20,7 @@ enum SecretResolver {
     ///   key-fetching command. A command that can legitimately block on the user - a Keychain
     ///   read, which puts up an access prompt - needs far longer, because the clock is really
     ///   measuring how quickly someone notices a dialog.
-    static func runShell(_ command: String, timeout: TimeInterval = 15) throws -> String {
+    static func runShell(_ command: String, timeout: TimeInterval = 15, loadLoginProfile: Bool = true) throws -> String {
         let process = Process()
         let outputPipe = Pipe()
         let errorPipe = Pipe()
@@ -31,42 +32,63 @@ enum SecretResolver {
         // garble a surfaced error.
         let sentinel = "__TOKI_OUTPUT_\(UUID().uuidString)__"
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", "printf '%s' '\(sentinel)'; printf '%s' '\(sentinel)' >&2; \(command)"]
+        process.arguments = [loadLoginProfile ? "-lc" : "-fc", "printf '%s' '\(sentinel)'; printf '%s' '\(sentinel)' >&2; \(command)"]
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = outputPipe
         process.standardError = errorPipe
+
+        // Register terminationHandler before run() instead of calling waitUntilExit() on another
+        // thread: NSConcreteTask's off-thread waitUntilExit() polls slowly and can miss fast child
+        // exits under load, causing spurious timeouts.
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        let terminationStatus = OSAllocatedUnfairLock<Int32?>(initialState: nil)
+        process.terminationHandler = { finished in
+            terminationStatus.withLock { $0 = finished.terminationStatus }
+            exitSemaphore.signal()
+        }
+
         try process.run()
         // Read pipes concurrently to avoid deadlock if child writes more than pipe buffer (64KB).
-        let group = DispatchGroup()
-        var outputData = Data()
-        var errorData = Data()
-        group.enter()
-        DispatchQueue.global().async {
-            outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+        let outputData = OSAllocatedUnfairLock(initialState: Data())
+        let errorData = OSAllocatedUnfairLock(initialState: Data())
+        let pipeGroup = DispatchGroup()
+        let outputReader = outputPipe.fileHandleForReading
+        let errorReader = errorPipe.fileHandleForReading
+        pipeGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = outputReader.readDataToEndOfFile()
+            outputData.withLock { $0 = data }
+            pipeGroup.leave()
         }
-        group.enter()
-        DispatchQueue.global().async {
-            errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+        pipeGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = errorReader.readDataToEndOfFile()
+            errorData.withLock { $0 = data }
+            pipeGroup.leave()
         }
+
         // Bounded so a hung process can't block Toki indefinitely.
         let deadline = DispatchTime.now() + timeout
-        let processGroup = DispatchGroup()
-        processGroup.enter()
-        DispatchQueue.global().async {
-            process.waitUntilExit()
-            processGroup.leave()
-        }
-        let exited = processGroup.wait(timeout: deadline) == .success
+        let exited = exitSemaphore.wait(timeout: deadline) == .success
         if !exited {
             process.terminate()
-            _ = group.wait(timeout: .now() + 2)
+            if exitSemaphore.wait(timeout: .now() + 1) != .success,
+               process.isRunning,
+               process.processIdentifier > 0 {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exitSemaphore.wait(timeout: .now() + 1)
+            }
+            _ = pipeGroup.wait(timeout: .now() + 2)
             throw LocalizedErrorMessage("API key command timed out")
         }
-        _ = group.wait(timeout: .now() + 2)
-        let output = discardingLoginShellNoise(String(data: outputData, encoding: .utf8) ?? "", before: sentinel)
-        let error = discardingLoginShellNoise(String(data: errorData, encoding: .utf8) ?? "", before: sentinel)
-        guard process.terminationStatus == 0 else {
+        _ = pipeGroup.wait(timeout: .now() + 2)
+
+        let rawOutput = outputData.withLock { $0 }
+        let rawError = errorData.withLock { $0 }
+        let output = discardingLoginShellNoise(String(data: rawOutput, encoding: .utf8) ?? "", before: sentinel)
+        let error = discardingLoginShellNoise(String(data: rawError, encoding: .utf8) ?? "", before: sentinel)
+        let status = terminationStatus.withLock { $0 } ?? process.terminationStatus
+        guard status == 0 else {
             let message = error.trimmingCharacters(in: .whitespacesAndNewlines)
             throw LocalizedErrorMessage(message.isEmpty ? "API key command failed" : message)
         }

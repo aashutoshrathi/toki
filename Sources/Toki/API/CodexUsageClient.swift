@@ -44,6 +44,7 @@ struct CodexUsageClient {
             resetCreditsAvailable: rateLimits.resetCreditsAvailable,
             resetCreditExpiry: rateLimits.resetCreditExpiry,
             resetCreditGroups: [],
+            resetCreditGrants: rateLimits.resetCreditGrants,
             metrics: rateLimits.metrics + usage.metrics,
             accountInfo: CodexAccountInfo.lines(from: payload.account)
                 + Self.binaryInfoLines(payload.binarySource),
@@ -255,29 +256,38 @@ enum CodexAppServerClient {
             guard live.resetCreditsAvailable > 0 else {
                 throw LocalizedErrorMessage("Codex reports no reset available right now, so none was redeemed.")
             }
-            if let condition,
-               !autoRedeemConditionHolds(
-                   condition,
-                   weeklyWindow: weeklyQuotaWindow(among: [live.primaryWindow, live.secondaryWindow].compactMap { $0 }),
-                   soonestExpiry: live.resetCreditExpiry,
-                   now: Date()
-               ) {
-                throw LocalizedErrorMessage("The auto-redeem trigger no longer holds on live data, so no reset was redeemed.")
-            }
         } catch let error as ResetNotAttempted {
             throw error
         } catch {
             throw ResetNotAttempted(reason: error.localizedDescription)
         }
 
-        let sanitizedCreditID = (creditID == "codex-reset") ? nil : creditID
+        let sanitizedCreditID = Self.codexCreditID(creditID)
+        if let sanitizedCreditID, live.hasCreditDetails {
+            guard live.resetCreditGrants.contains(where: { $0.redemptionID == sanitizedCreditID }) else {
+                throw ResetNotAttempted(reason: "The selected reset is no longer available to redeem.")
+            }
+        }
+        let selectedCreditID = sanitizedCreditID
+            ?? (creditID == nil ? live.resetCreditGrants.first?.redemptionID : nil)
+        let creditExpiry = selectedCreditID.flatMap { selected in
+            live.resetCreditGrants.first(where: { $0.redemptionID == selected })?.expiry
+        }
+        if let condition,
+           !autoRedeemConditionHolds(
+               condition,
+               weeklyWindow: weeklyQuotaWindow(among: [live.primaryWindow, live.secondaryWindow].compactMap { $0 }),
+               soonestExpiry: selectedCreditID == nil ? live.resetCreditExpiry : creditExpiry,
+               now: Date()
+           ) {
+            throw ResetNotAttempted(reason: "The auto-redeem trigger no longer holds on live data, so no reset was redeemed.")
+        }
         var params: [String: Any] = ["idempotencyKey": UUID().uuidString]
-        if let creditID = sanitizedCreditID ?? live.soonestExpiringCreditID {
+        if let creditID = selectedCreditID {
             params["creditId"] = creditID
         }
         let paramsData = try JSONSerialization.data(withJSONObject: params)
         let paramsString = String(data: paramsData, encoding: .utf8) ?? "{}"
-        let creditExpiry = sanitizedCreditID == nil ? live.resetCreditExpiry : nil
 
         var lastError: String?
         for attempt in 1...consumeAttempts {
@@ -307,10 +317,15 @@ enum CodexAppServerClient {
                     timeout: TimeInterval(consumePollSeconds)
                 )
                 guard let result = try result(from: response),
-                      let outcome = (result as? [String: Any])?["outcome"] as? String else {
+                      let resultData = result as? [String: Any],
+                      let outcome = resultData["outcome"] as? String else {
                     throw LocalizedErrorMessage("Codex did not confirm the reset.")
                 }
-                return RedeemedReset(outcome: outcome, creditExpiry: creditExpiry)
+                return RedeemedReset(
+                    outcome: outcome,
+                    creditExpiry: creditExpiry,
+                    creditID: selectedCreditID
+                )
             } catch {
                 lastError = error.localizedDescription
             }
@@ -322,6 +337,13 @@ enum CodexAppServerClient {
             )
         }
         throw LocalizedErrorMessage("Codex did not confirm the reset. It may still have been redeemed, so Toki is reading your usage again before you retry.")
+    }
+
+    private static func codexCreditID(_ creditID: String?) -> String? {
+        guard let creditID, !creditID.isEmpty else { return nil }
+        // Legacy callers used this display ID. New callers pass redemptionID only.
+        if creditID == "codex-reset" { return nil }
+        return creditID
     }
 
     private static func accountInfo(from response: CodexRPCResponse) throws -> [String: Any] {

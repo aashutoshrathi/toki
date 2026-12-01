@@ -75,9 +75,7 @@ struct MenuContentView: View {
 
     private var contentBody: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let update = updateChecker.availableUpdate {
-                UpdateAvailableBanner(update: update, updateChecker: updateChecker)
-            }
+            UpdateStatusBanners(updateChecker: updateChecker)
             if let session = store.session {
                 SessionRecordingCard(startedAt: session.startedAt)
             }

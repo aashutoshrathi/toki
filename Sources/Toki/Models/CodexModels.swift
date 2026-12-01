@@ -99,6 +99,8 @@ struct CodexRateLimits {
     var resetCreditExpiry: Date?
     // Redeemed first, as the Codex TUI does, so a credit about to lapse is not left to expire.
     var soonestExpiringCreditID: String?
+    var resetCreditGrants: [ResetGrantItem] = []
+    var hasCreditDetails = false
     var primaryWindow: RateLimitWindow?
     var secondaryWindow: RateLimitWindow?
     // The soonest reset across all windows, tracked as a unix timestamp so the earliest wins
@@ -132,12 +134,37 @@ struct CodexRateLimits {
         if let reset = earliestResetText, let base = subtitle {
             subtitle = "\(base) · \(reset.prefix(1).uppercased() + reset.dropFirst())"
         }
-        if let resetCredits = data["rateLimitResetCredits"] as? [String: Any],
-           let count = optionalNumber(firstValue(resetCredits, keys: ["availableCount"])) {
-            resetCreditsAvailable = Int(count)
-            let soonest = soonestExpiringCredit(in: resetCredits)
-            resetCreditExpiry = soonest?.expiry
-            soonestExpiringCreditID = soonest?.id
+        if let resetCredits = data["rateLimitResetCredits"] as? [String: Any] {
+            let reportedCount = optionalNumber(firstValue(resetCredits, keys: ["availableCount"]))
+            let available = creditGrants(in: resetCredits)
+            hasCreditDetails = resetCredits["credits"] is [[String: Any]]
+            let targetCount = reportedCount.map { Self.saneCount($0) } ?? available.count
+            resetCreditGrants = Array(available.prefix(targetCount))
+            if resetCreditGrants.count < targetCount {
+                let missing = targetCount - resetCreditGrants.count
+                var usedIDs = Set(resetCreditGrants.map(\.id))
+                var nextID = resetCreditGrants.count + 1
+                for _ in 0..<missing {
+                    while usedIDs.contains("codex-synthetic-reset-\(nextID)") { nextID += 1 }
+                    resetCreditGrants.append(ResetGrantItem(
+                        id: "codex-synthetic-reset-\(nextID)",
+                        label: "Rate Limit Reset",
+                        kind: .standard,
+                        count: 1,
+                        expiry: nil,
+                        clears: ["five_hour", "seven_day"],
+                        isNext: false
+                    ))
+                    usedIDs.insert("codex-synthetic-reset-\(nextID)")
+                    nextID += 1
+                }
+            }
+            if !resetCreditGrants.isEmpty {
+                resetCreditGrants[0].isNext = true
+            }
+            resetCreditsAvailable = targetCount
+            resetCreditExpiry = resetCreditGrants.compactMap(\.expiry).first
+            soonestExpiringCreditID = resetCreditGrants.first(where: { $0.expiry != nil })?.redemptionID
             if resetCreditsAvailable > 0 {
                 var value = "\(resetCreditsAvailable) available"
                 if let expiry = resetCreditExpiry {
@@ -162,23 +189,66 @@ struct CodexRateLimits {
         return (data["rateLimits"] as? [String: Any]) ?? [:]
     }
 
-    // The credits detail array is optional — the backend may only return availableCount.
-    // When it is present, each credit carries an expiresAt unix timestamp (seconds) or null
-    // for credits that never expire. We surface the soonest non-null expiry so the user knows
-    // the deadline for redeeming before the credit lapses.
-    private func soonestExpiringCredit(in resetCredits: [String: Any]) -> (expiry: Date, id: String?)? {
-        guard let credits = resetCredits["credits"] as? [[String: Any]] else { return nil }
-        var earliest: (expiry: Date, id: String?)?
-        for credit in credits {
-            guard let expiresAt = optionalNumber(firstValue(credit, keys: ["expiresAt"])) else {
-                continue
+    private static func saneCount(_ value: Double) -> Int {
+        guard value.isFinite, value >= 0 else { return 0 }
+        return value >= 10_000 ? 10_000 : Int(value.rounded(.towardZero))
+    }
+
+    private func creditGrants(in resetCredits: [String: Any]) -> [ResetGrantItem] {
+        guard let credits = resetCredits["credits"] as? [[String: Any]] else { return [] }
+        var grants: [(item: ResetGrantItem, index: Int)] = []
+        var usedIDs = Set(credits.compactMap { firstValue($0, keys: ["id", "creditId", "creditID"]) as? String })
+        for (index, credit) in credits.enumerated() {
+            if let status = credit["status"] as? String {
+                let normalizedStatus = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if ["unavailable", "not_available", "redeemed", "expired", "consumed", "used"].contains(normalizedStatus) {
+                    continue
+                }
             }
-            let date = Date(timeIntervalSince1970: expiresAt)
-            if earliest == nil || date < earliest!.expiry {
-                earliest = (date, credit["id"] as? String)
+            let realID = (firstValue(credit, keys: ["id", "creditId", "creditID"]) as? String)
+                .flatMap { $0.isEmpty ? nil : $0 }
+            var itemID = realID ?? "codex-synthetic-detail-\(index + 1)"
+            if realID == nil {
+                while usedIDs.contains(itemID) { itemID += "-missing" }
+                usedIDs.insert(itemID)
             }
+            let expiry: Date? = {
+                if let value = optionalNumber(credit["expiresAt"]) {
+                    guard value.isFinite else { return nil }
+                    let normalized = value > 100_000_000_000 ? value / 1000 : value
+                    guard normalized >= Date.distantPast.timeIntervalSince1970,
+                          normalized <= Date.distantFuture.timeIntervalSince1970 else { return nil }
+                    return Date(timeIntervalSince1970: normalized)
+                }
+                return resetDate(credit["expiresAt"])
+            }()
+            let item = ResetGrantItem(
+                id: itemID,
+                redemptionID: realID,
+                label: (credit["title"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+                kind: .standard,
+                count: 1,
+                expiry: expiry,
+                clears: ["five_hour", "seven_day"]
+            )
+            grants.append((item, index))
         }
-        return earliest
+        let sorted = grants
+            .sorted {
+                switch ($0.item.expiry, $1.item.expiry) {
+                case let (left?, right?):
+                    if left != right { return left < right }
+                    return $0.index < $1.index
+                case (nil, nil): return $0.index < $1.index
+                case (_?, nil): return true
+                case (nil, _?): return false
+                }
+            }
+        var seenIDs = Set<String>()
+        return sorted.compactMap { grant in
+            guard let redemptionID = grant.item.redemptionID else { return grant.item }
+            return seenIDs.insert(redemptionID).inserted ? grant.item : nil
+        }
     }
 
     private enum WindowSlot {
