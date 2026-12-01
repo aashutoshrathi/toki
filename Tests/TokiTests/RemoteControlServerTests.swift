@@ -419,6 +419,30 @@ final class RemoteControlServerTests: XCTestCase {
         XCTAssertNil(url)
     }
 
+    func testHostedLocalNetworkAndTunnelTailscaleFallbackMatchesBindPolicy() {
+        let lanFallback = RemoteControlServer.makeConnectURL(
+            companionAppMode: .hosted,
+            hostMode: .localNetwork,
+            host: "192.168.1.10",
+            localNetworkHost: "192.168.1.10",
+            tailscaleIP: "100.101.102.103",
+            token: "abc",
+            port: 8765
+        )
+        XCTAssertEqual(lanFallback, "http://100.101.102.103:8765/?token=abc")
+
+        let tunnelFallback = RemoteControlServer.makeConnectURL(
+            companionAppMode: .hosted,
+            hostMode: .tunnel,
+            host: nil,
+            localNetworkHost: nil,
+            tailscaleIP: "100.101.102.103",
+            token: "abc",
+            port: 8765
+        )
+        XCTAssertNil(tunnelFallback)
+    }
+
     func testStatusDiagnosticReportsDisconnectedBackend() {
         let json = #"{"BackendState":"Stopped","Self":{"DNSName":""}}"#
         let message = RemoteControlServer.statusDiagnostic(from: Data(json.utf8))

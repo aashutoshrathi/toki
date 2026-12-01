@@ -429,7 +429,7 @@ final class RemoteControlServer: ObservableObject {
                 components?.percentEncodedFragment = parameters.percentEncodedQuery
                 return components?.url?.absoluteString
             }
-            if hostMode == .tailscale {
+            if Self.reach(for: hostMode).bind == "0.0.0.0" {
                 return tailscaleDirectURL(ip: tailscaleIP, port: port, token: token)
             }
             return nil

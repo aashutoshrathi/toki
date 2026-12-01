@@ -4001,9 +4001,17 @@ def device_name(user_agent):
 
 def parse_forwarded_for(forwarded_for):
     """Parse X-Forwarded-For strictly. Returns (client_ip_or_none, is_valid)."""
-    raw = (forwarded_for or "").strip()
-    if not raw:
-        return None, True
+    if isinstance(forwarded_for, (list, tuple)):
+        values = [v for v in forwarded_for if v is not None]
+        if not values:
+            return None, True
+        if any(not str(v).strip() for v in values):
+            return None, False
+        raw = ",".join(str(v) for v in values)
+    else:
+        raw = (forwarded_for or "").strip()
+        if not raw:
+            return None, True
     hops = []
     for part in raw.split(","):
         token = part.strip()
@@ -4332,9 +4340,29 @@ class Handler(BaseHTTPRequestHandler):
             # Connect URLs carry the token; keep them out of browser and edge caches.
             self.send_header("Cache-Control", "no-store")
 
+    def _forwarded_for_values(self):
+        get_all = getattr(self.headers, "get_all", None)
+        if callable(get_all):
+            vals = get_all("X-Forwarded-For")
+            return vals if vals else None
+        val = self.headers.get("X-Forwarded-For")
+        return [val] if val is not None else None
+
+    def _has_proxy_headers(self):
+        return any(
+            self.headers.get(name) is not None
+            for name in ("X-Forwarded-Proto", "X-Forwarded-Host", "Forwarded", "CF-Connecting-IP", "Via")
+        )
+
     def _gate(self):
         """Reject the request unless the peer and the Host it asked for are both permitted."""
-        if not request_allowed(self.client_address[0], self.headers.get("X-Forwarded-For")):
+        xff = self._forwarded_for_values()
+        if ACCESS_POLICY not in ("any", "tunnel") and self._has_proxy_headers():
+            forwarded, valid = parse_forwarded_for(xff)
+            if not valid or forwarded is None:
+                self._json({"error": "not reachable from this network"}, 403)
+                return False
+        if not request_allowed(self.client_address[0], xff):
             self._json({"error": "not reachable from this network"}, 403)
             return False
         if not host_allowed(self.headers.get("Host")):
@@ -4380,7 +4408,7 @@ class Handler(BaseHTTPRequestHandler):
         if not candidate:
             return False
         now = time.time()
-        ip, _ = client_ip(self.client_address[0], self.headers.get("X-Forwarded-For"))
+        ip, _ = client_ip(self.client_address[0], self._forwarded_for_values())
         with AUTH_LOCK:
             for token in [t for t, d in SESSIONS.items() if d["expires"] <= now]:
                 del SESSIONS[token]
@@ -4403,12 +4431,20 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(direct, "ipv4_mapped", None):
             direct = direct.ipv4_mapped
         if direct.is_loopback:
-            xfp = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-            if xfp in ("http", "https"):
-                return xfp
+            get_all = getattr(self.headers, "get_all", None)
+            raw_protos = get_all("X-Forwarded-Proto") if callable(get_all) else (
+                [self.headers.get("X-Forwarded-Proto")] if self.headers.get("X-Forwarded-Proto") is not None else []
+            )
+            protos = [p.strip().lower() for val in (raw_protos or []) for p in str(val).split(",") if p.strip()]
+            if protos:
+                last = protos[-1]
+                return last if last in ("http", "https") else "invalid"
             host = split_host(self.headers.get("Host")).lower().rstrip(".")
-            if host.endswith(".ts.net") or host.endswith(".trycloudflare.com"):
+            if host.endswith(".trycloudflare.com"):
                 return "https"
+            if host.endswith(".ts.net"):
+                # Tailscale Serve supports both HTTPS (sends X-Forwarded-Proto) and plain HTTP (omits it).
+                return None
         return "http"
 
     def _pair(self, q):
@@ -4458,7 +4494,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 del SESSIONS[token]
             session_token = secrets.token_urlsafe(32)
-            ip, via_proxy = client_ip(client, self.headers.get("X-Forwarded-For"))
+            ip, via_proxy = client_ip(client, self._forwarded_for_values())
             SESSIONS[session_token] = {
                 "id": secrets.token_hex(4),
                 "name": device_name(self.headers.get("User-Agent")),

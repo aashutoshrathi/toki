@@ -2430,13 +2430,15 @@ class RemoteControlHardeningTests(unittest.TestCase):
 
     def test_terminal_spawn_uses_base64_and_rejects_control_chars(self):
         with tempfile.TemporaryDirectory() as d:
+            canon_d = os.path.realpath(d)
             with mock.patch.object(toki_remote, "find_provider_binary", return_value="/usr/local/bin/claude"), \
                  mock.patch.object(toki_remote, "tmux_binary", return_value=None), \
                  mock.patch.object(toki_remote, "rex_binary", return_value=None), \
-                 mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: p == d or p == "/System/Applications/Utilities/Terminal.app"), \
+                 mock.patch.object(toki_remote.os.path, "isdir", side_effect=lambda p: p in (d, canon_d, "/System/Applications/Utilities/Terminal.app")), \
                  mock.patch.object(toki_remote.sys, "platform", "darwin"):
                 res, err, code = toki_remote.spawn_session("claude", d, prompt="hi\x03id", host="terminal")
                 self.assertIsNone(res)
+                self.assertEqual(err, "invalid prompt")
                 self.assertEqual(code, 400)
                 with toki_remote.SPAWN_RATE_LOCK:
                     self.assertEqual(len(toki_remote.SPAWN_TIMESTAMPS), 0)
@@ -2482,6 +2484,82 @@ class RemoteControlHardeningTests(unittest.TestCase):
              mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex --other\n"):
             handler._close()
         self.assertEqual(captured["code"], 410)
+
+        captured.clear()
+        handler._read_body = lambda: json.dumps({"pid": 9003, "closeToken": tok}).encode()
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[ro_proc]), \
+             mock.patch.object(toki_remote, "shell", return_value="/opt/homebrew/bin/codex\n"), \
+             mock.patch.object(toki_remote.os, "kill") as kill_mock:
+            handler._close()
+        self.assertEqual(captured["code"], 200)
+        self.assertEqual(captured["obj"], {"ok": True, "pid": 9003, "how": "sigterm"})
+        kill_mock.assert_called_once_with(9003, toki_remote.signal.SIGTERM)
+
+    def test_handler_gate_handles_repeated_empty_and_proxy_headers(self):
+        from email.message import Message
+
+        def make_handler(headers_list, peer="127.0.0.1"):
+            h = toki_remote.Handler.__new__(toki_remote.Handler)
+            msg = Message()
+            for k, v in headers_list:
+                msg[k] = v
+            h.headers = msg
+            h.client_address = (peer, 50000)
+            captured = {}
+            h._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+            return h, captured
+
+        with mock.patch.object(toki_remote, "ACCESS_POLICY", "tailnet"):
+            # Repeated X-Forwarded-For headers: rightmost public hop fails tailnet.
+            h1, c1 = make_handler([("Host", "mac.ts.net"), ("X-Forwarded-For", "100.64.0.1"), ("X-Forwarded-For", "203.0.113.5")])
+            self.assertFalse(h1._gate())
+            self.assertEqual(c1["code"], 403)
+
+            # Present but empty/whitespace X-Forwarded-For on wire fails closed.
+            for empty_val in ("", "   "):
+                h2, c2 = make_handler([("Host", "mac.ts.net"), ("X-Forwarded-For", empty_val)])
+                self.assertFalse(h2._gate())
+                self.assertEqual(c2["code"], 403)
+
+            # Proxy marker header without X-Forwarded-For fails closed.
+            h3, c3 = make_handler([("Host", "mac.ts.net"), ("X-Forwarded-Proto", "https")])
+            self.assertFalse(h3._gate())
+            self.assertEqual(c3["code"], 403)
+
+            # Direct localhost without proxy markers stays allowed.
+            h4, c4 = make_handler([("Host", "localhost:8765")])
+            self.assertTrue(h4._gate())
+
+    def test_handler_origin_scheme_matrix(self):
+        from email.message import Message
+
+        def post_status(headers_list, peer="127.0.0.1"):
+            h = toki_remote.Handler.__new__(toki_remote.Handler)
+            msg = Message()
+            for k, v in headers_list:
+                msg[k] = v
+            h.headers = msg
+            h.client_address = (peer, 50000)
+            h.path = "/api/open"
+            captured = {}
+            h._json = lambda obj, code=200: captured.update(obj=obj, code=code)
+            h._gate = lambda: True
+            h._authed = lambda q: True
+            h._open = lambda: captured.update(obj={"ok": True}, code=200)
+            h.do_POST()
+            return captured["code"]
+
+        # HTTPS Tailscale Serve sends X-Forwarded-Proto: https -> rejects http Origin, accepts https.
+        self.assertEqual(post_status([("Host", "mac.ts.net"), ("X-Forwarded-Proto", "https"), ("Origin", "http://mac.ts.net")]), 403)
+        self.assertEqual(post_status([("Host", "mac.ts.net"), ("X-Forwarded-Proto", "https"), ("Origin", "https://mac.ts.net")]), 200)
+        # Plain HTTP Tailscale Serve omits X-Forwarded-Proto -> allows http Origin on .ts.net.
+        self.assertEqual(post_status([("Host", "mac.ts.net:8765"), ("Origin", "http://mac.ts.net:8765")]), 200)
+        # Cloudflare Quick Tunnel is always HTTPS.
+        self.assertEqual(post_status([("Host", "abc.trycloudflare.com"), ("Origin", "http://abc.trycloudflare.com")]), 403)
+        self.assertEqual(post_status([("Host", "abc.trycloudflare.com"), ("Origin", "https://abc.trycloudflare.com")]), 200)
+        # Direct localhost is HTTP only.
+        self.assertEqual(post_status([("Host", "localhost:8765"), ("Origin", "https://localhost:8765")]), 403)
+        self.assertEqual(post_status([("Host", "localhost:8765"), ("Origin", "http://localhost:8765")]), 200)
 
 
 if __name__ == "__main__":
