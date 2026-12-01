@@ -41,6 +41,23 @@ final class ShellNoiseAndDiagnosticsTests: XCTestCase {
         // code had already passed on the branch.
         XCTAssertEqual(try SecretResolver.runShell("printf 'hi'", timeout: 120), "hi")
     }
+
+    func testRunShellHandlesRepeatedFastCommandsWithoutTimingOut() throws {
+        for index in 0..<25 {
+            XCTAssertEqual(
+                try SecretResolver.runShell("printf '%s' 'ok-\(index)'", timeout: 5, loadLoginProfile: false),
+                "ok-\(index)"
+            )
+        }
+    }
+
+    func testRunShellTimesOutHungCommand() {
+        XCTAssertThrowsError(
+            try SecretResolver.runShell("sleep 10", timeout: 0.2, loadLoginProfile: false)
+        ) { error in
+            XCTAssertEqual(error.localizedDescription, "API key command timed out")
+        }
+    }
     #endif
 
     // MARK: - Claude credential parsing

@@ -75,7 +75,7 @@ extension UsageStore {
                 let detail = isClaude ? claudeResetOutcomeDescription(outcome) : resetOutcomeDescription(outcome)
                 appendEvent(kind: .reset, title: title, detail: detail, deliveredNotification: false)
                 if !isClaude {
-                    applyCodexResetOutcome(outcome, accountID: accountID)
+                    applyCodexResetOutcome(redeemed, accountID: accountID)
                 }
             case .failure(let error):
                 DiagnosticLogger.shared.record(.error, component: "reset", code: "consume_failed", detail: diagnosticErrorDetail(error))
@@ -142,11 +142,14 @@ extension UsageStore {
                     at: Date()
                 )
             }
+            let spentID = redeemed.creditID ?? claim.creditID
             switch autoRedeemGuardUpdate(for: claim, redeemed: redeemed) {
             case .keep:
-                break
+                if claim.trigger == .expiry, let spentID {
+                    setAutoRedeemGuard(claim.guardDate, for: claim.trigger, accountID: snapshot.id, grantID: spentID)
+                }
             case .move(let spent):
-                setAutoRedeemGuard(spent, for: claim.trigger, accountID: snapshot.id, grantID: claim.creditID)
+                setAutoRedeemGuard(spent, for: claim.trigger, accountID: snapshot.id, grantID: spentID)
             case .release:
                 releaseAutoRedeem(claim, for: snapshot)
             }
@@ -243,6 +246,12 @@ extension UsageStore {
                 && canRedeemCodexReset($0)
         }
         let expiryChecks = eligible.flatMap { snapshot -> [Date] in
+            if snapshot.provider == .codex && !snapshot.resetCreditGrants.isEmpty {
+                return snapshot.resetCreditGrants.compactMap { grant in
+                    guard let expiry = grant.expiry else { return nil }
+                    return expiry.addingTimeInterval(-TimeInterval(minutes * 60))
+                }
+            }
             if !snapshot.resetCreditGroups.isEmpty {
                 return snapshot.resetCreditGroups.compactMap { group in
                     guard group.canRedeemNow, let expiry = group.expiry else { return nil }
@@ -292,13 +301,18 @@ extension UsageStore {
         refreshOnceIdle()
     }
 
-    private func applyCodexResetOutcome(_ outcome: String, accountID: String) {
+    private func applyCodexResetOutcome(_ redeemed: RedeemedReset, accountID: String) {
+        let outcome = redeemed.outcome
         guard outcome == "reset" || outcome == "alreadyRedeemed" || outcome == "noCredit" else {
             return
         }
         snapshots = snapshots.map { snapshot in
             guard snapshot.id == accountID else { return snapshot }
-            return codexSnapshotAfterReset(snapshot, resetsQuota: outcome != "noCredit")
+            return codexSnapshotAfterReset(
+                snapshot,
+                resetsQuota: outcome != "noCredit",
+                consumedID: redeemed.creditID
+            )
         }
         lastUpdated = Date()
         updateDerivedState(for: snapshots)
@@ -376,15 +390,29 @@ extension UsageStore {
     }
 }
 
-func codexSnapshotAfterReset(_ snapshot: AccountSnapshot, resetsQuota: Bool) -> AccountSnapshot {
+func codexSnapshotAfterReset(
+    _ snapshot: AccountSnapshot,
+    resetsQuota: Bool,
+    consumedID: String? = nil
+) -> AccountSnapshot {
     guard snapshot.provider == .codex else { return snapshot }
     var updated = snapshot
     updated.resetCreditsAvailable = max(0, snapshot.resetCreditsAvailable - 1)
-    // The consumed credit's expiry no longer applies. The next refresh will repopulate
-    // resetCreditExpiry from the backend's remaining credits, but we can't fabricate it
-    // locally, so clear it to avoid showing a stale deadline.
-    if updated.resetCreditsAvailable == 0 {
+    if resetsQuota,
+       let consumedID,
+       let consumedIndex = snapshot.resetCreditGrants.firstIndex(where: { $0.redemptionID == consumedID }) {
+        updated.resetCreditGrants.remove(at: consumedIndex)
+        updated.resetCreditExpiry = updated.resetCreditGrants.compactMap(\.expiry).first
+    } else {
+        updated.resetCreditGrants = []
         updated.resetCreditExpiry = nil
+    }
+    if updated.resetCreditsAvailable == 0 {
+        updated.resetCreditGrants = []
+        updated.resetCreditExpiry = nil
+    }
+    for index in updated.resetCreditGrants.indices {
+        updated.resetCreditGrants[index].isNext = index == 0
     }
 
     let windowLabels = Set([snapshot.primaryWindow?.label, snapshot.secondaryWindow?.label].compactMap { $0 })

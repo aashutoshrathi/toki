@@ -50,6 +50,7 @@ const end = app.indexOf("function renderUsage");
 assert.ok(start > 0 && end > start, "usage window helpers went missing");
 const sandbox = vm.createContext({
   esc: s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+  connectionState: "connected",
 });
 vm.runInContext([
   app.match(/function escAttr\([\s\S]*?\n\}\n/)[0],
@@ -106,5 +107,51 @@ assert.match(drawReset("3"), /Redeem reset \(3 available\)[\s\S]*<span aria-hidd
 
 // Several accounts with three bars each outgrow the screen; the panel scrolls instead of clipping.
 assert.match(css, /#usage\{[^}]*max-height:45dvh;overflow-y:auto/);
+
+// Top bar usage pill tracks the active agent's provider and surfaces its 5h / 7d windows.
+const pillSandbox = vm.createContext({});
+vm.runInContext([
+  app.match(/const USAGE_PROVIDER_MATCHES = \{[\s\S]*?\n\};\n/)[0],
+  app.match(/function usageAccountForAgent\([\s\S]*?\n\}\n/)[0],
+  app.match(/function usagePillWindows\([\s\S]*?\n\}\n/)[0],
+].join("\n"), pillSandbox);
+const pickAccount = (accts, agent) => vm.runInContext("usageAccountForAgent", pillSandbox)(accts, agent);
+const pickWindows = (acct, agent) => JSON.parse(JSON.stringify(vm.runInContext("usagePillWindows", pillSandbox)(acct, agent)));
+
+const sampleAccounts = [
+  { id: "c1", name: "Claude Code", provider: "claudeCode", remaining: 0.72,
+    windows: [{ label: "5h", left: 82 }, { label: "7d", left: 72 }, { label: "Opus 7d", left: 60 }] },
+  { id: "x1", name: "Codex", provider: "codex", remaining: 0.45,
+    windows: [{ label: "5h", left: 45 }, { label: "7d", left: 91 }] },
+  { id: "a1", name: "Antigravity", provider: "antigravity", remaining: 0.80,
+    windows: [
+      { label: "Gemini Models 5h", left: 80 }, { label: "Gemini Models 7d", left: 99 },
+      { label: "Claude and GPT models 5h", left: 100 }, { label: "Claude and GPT models 7d", left: 62 },
+    ] },
+];
+
+const claudeAcct = pickAccount(sampleAccounts, { provider: "claude", model: "opus-4-6" });
+assert.equal(claudeAcct.id, "c1");
+assert.deepStrictEqual(pickWindows(claudeAcct, { provider: "claude" }), [
+  { tag: "5h", left: 82 }, { tag: "7d", left: 72 },
+]);
+
+const agyGemini = pickAccount(sampleAccounts, { provider: "antigravity", model: "gemini-4-neon-high" });
+assert.equal(agyGemini.id, "a1");
+assert.deepStrictEqual(pickWindows(agyGemini, { provider: "antigravity", model: "gemini-4-neon-high" }), [
+  { tag: "5h", left: 80 }, { tag: "7d", left: 99 },
+]);
+assert.deepStrictEqual(pickWindows(agyGemini, { provider: "antigravity", model: "claude-opus-4-6" }), [
+  { tag: "5h", left: 100 }, { tag: "7d", left: 62 },
+]);
+
+const codexAcct = pickAccount(sampleAccounts, { provider: "codex", model: "gpt-6.2-sol" });
+assert.equal(codexAcct.id, "x1");
+assert.deepStrictEqual(pickWindows(codexAcct, { provider: "codex" }), [
+  { tag: "5h", left: 45 }, { tag: "7d", left: 91 },
+]);
+
+// Unmatched provider falls back to the tightest account overall.
+assert.equal(pickAccount(sampleAccounts, { provider: "zed" }).id, "x1");
 
 console.log("remote usage window tests passed");

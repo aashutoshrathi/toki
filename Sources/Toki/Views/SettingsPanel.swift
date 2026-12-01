@@ -138,6 +138,7 @@ struct SettingsPanel: View {
     @State private var showingConnect = false
     @State private var advancedExpanded = false
     @State private var showingTailscaleGuide = false
+    @State private var tailscaleHTTPSPortText = ""
 
     // A brew install is moved onto the other cask when the channel changes, which takes
     // long enough that the card has to say so rather than look inert.
@@ -416,8 +417,30 @@ struct SettingsPanel: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(updateChecker.isChecking)
+                    .disabled(updateChecker.isChecking || updateChecker.isInstalling || updateChecker.isSwitchingCask)
                     .pointerOnHover()
+                }
+                .padding(8)
+                .settingsCard()
+
+                HStack(spacing: 8) {
+                    cardLabel(
+                        icon: "arrow.down.circle",
+                        iconColor: .blue,
+                        title: "Automatically install updates",
+                        subtitle: "Install and restart without asking. Follows the \(updateChecker.channel.displayName) channel."
+                    )
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { updateChecker.automaticUpdatesEnabled },
+                        set: { updateChecker.setAutomaticUpdatesEnabled($0) }
+                    ))
+                    .accessibilityLabel("Automatically install updates")
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(updateChecker.isInstalling || updateChecker.isSwitchingCask)
+                    .accessibilityIdentifier("AutomaticallyInstallUpdatesToggle")
                 }
                 .padding(8)
                 .settingsCard()
@@ -442,15 +465,13 @@ struct SettingsPanel: View {
                     .labelsHidden()
                     .controlSize(.small)
                     .fixedSize()
-                    .disabled(updateChecker.isSwitchingCask)
+                    .disabled(updateChecker.isSwitchingCask || updateChecker.isInstalling)
                     .pointerOnHover()
                 }
                 .padding(8)
                 .settingsCard()
 
-                if let update = updateChecker.availableUpdate {
-                    UpdateAvailableBanner(update: update, updateChecker: updateChecker)
-                }
+                UpdateStatusBanners(updateChecker: updateChecker)
 
                 sectionHeader("Advanced")
 
@@ -488,6 +509,7 @@ struct SettingsPanel: View {
 
     // Status line shown as the App updates card's subtitle.
     private var appUpdatesStatus: String {
+        if updateChecker.isInstalling { return "Installing update…" }
         if updateChecker.isChecking { return "Checking GitHub…" }
         if let message = updateChecker.checkMessage { return message }
         if updateChecker.lastCheckedAt != nil { return "Checked." }
@@ -1229,7 +1251,7 @@ struct SettingsPanel: View {
                             .accessibilityLabel("Tailscale setup guide")
                             .pointerOnHover()
                             .popover(isPresented: $showingTailscaleGuide, arrowEdge: .bottom) {
-                                TailscaleSetupGuide(port: remoteServer.port)
+                                TailscaleSetupGuide(port: remoteServer.tailscaleHTTPSPort)
                             }
                         }
                         if remoteServer.hostMode == .custom {
@@ -1245,6 +1267,10 @@ struct SettingsPanel: View {
                                     : "The host your phone will use to reach this Mac")
                         }
                         Spacer(minLength: 0)
+                    }
+
+                    if remoteServer.hostMode == .tailscale || remoteServer.companionAppMode == .hosted {
+                        tailscaleHTTPSPortRow
                     }
 
                     if remoteServer.hostMode == .tailscale, remoteServer.tailscaleDNSName == nil {
@@ -1387,6 +1413,63 @@ struct SettingsPanel: View {
         .onDisappear { tailscalePolling.stop() }
         .onChange(of: isVisible) { _, _ in updateTailscalePolling() }
         .onChange(of: tailscaleStatusIsRelevant) { _, _ in updateTailscalePolling() }
+        .onChange(of: remoteServer.tailscaleHTTPSPort) { _, port in
+            if tailscaleHTTPSPortText != String(port) {
+                tailscaleHTTPSPortText = String(port)
+            }
+        }
+    }
+
+    private var tailscaleHTTPSPortRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("HTTPS port")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 72, alignment: .leading)
+                TextField(String(RemoteControlServer.defaultTailscaleHTTPSPort), text: Binding(
+                    get: { tailscaleHTTPSPortText },
+                    set: { tailscaleHTTPSPortText = $0.filter { $0.isNumber } }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .frame(width: 76)
+                .multilineTextAlignment(.trailing)
+                .disabled(remoteServer.isEnablingServe)
+                .accessibilityLabel("Tailscale HTTPS port")
+                .onAppear { tailscaleHTTPSPortText = String(remoteServer.tailscaleHTTPSPort) }
+                .onSubmit { commitTailscaleHTTPSPort() }
+                Button("Apply") { commitTailscaleHTTPSPort() }
+                    .controlSize(.small)
+                    .disabled(remoteServer.isEnablingServe || tailscaleHTTPSPortError != nil)
+                Spacer(minLength: 0)
+            }
+            Text("Toki keeps the local server on 8765. Existing HTTPS on 443 is left unchanged.")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 80)
+            if let tailscaleHTTPSPortError {
+                Text(tailscaleHTTPSPortError)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .padding(.leading, 80)
+            }
+        }
+        .padding(.leading, 56)
+    }
+
+    private var tailscaleHTTPSPortError: String? {
+        guard let port = Int(tailscaleHTTPSPortText) else {
+            return "Enter a port from 1 to 65535."
+        }
+        return RemoteControlServer.tailscaleHTTPSPortValidationMessage(port)
+    }
+
+    private func commitTailscaleHTTPSPort() {
+        guard tailscaleHTTPSPortError == nil,
+              let port = Int(tailscaleHTTPSPortText) else { return }
+        _ = remoteServer.setTailscaleHTTPSPort(port)
     }
 
     private func copyCommandButton(_ command: String, label: String) -> some View {
@@ -1418,9 +1501,9 @@ struct SettingsPanel: View {
                 return "Turning on HTTPS access with `tailscale serve`…"
             }
             if remoteServer.tailscaleServeConflict {
-                return "Tailscale already serves another app on HTTPS 443. Enabling here will replace it."
+                return "Tailscale already serves another app on HTTPS \(remoteServer.tailscaleHTTPSPort). Toki left it unchanged."
             }
-            return "`tailscale serve` isn't running on 443, so your phone can't reach this Mac yet."
+            return "`tailscale serve` isn't running on HTTPS \(remoteServer.tailscaleHTTPSPort), so your phone can't reach this Mac yet."
         case nil:
             return "Checking whether your phone can reach this Mac…"
         }
@@ -1442,7 +1525,12 @@ struct SettingsPanel: View {
             .fixedSize(horizontal: false, vertical: true)
 
             if ready == false || remoteServer.serveStatusProblem != nil {
-                if remoteServer.tailscaleCLIAvailable == false {
+                if remoteServer.tailscaleServeConflict {
+                    Text("Choose another HTTPS port, or leave the existing route in place.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if remoteServer.tailscaleCLIAvailable == false {
                     // Nothing to click: with no CLI Toki cannot run serve at all, so hand over the
                     // exact command instead of a button that would only fail.
                     HStack(spacing: 8) {
@@ -1463,7 +1551,7 @@ struct SettingsPanel: View {
                                     Text("Enabling…")
                                 }
                             } else {
-                                Text(remoteServer.tailscaleServeConflict ? "Replace and enable HTTPS" : "Enable HTTPS access")
+                                Text("Enable HTTPS access")
                             }
                         }
                         .controlSize(.small)
@@ -1734,14 +1822,16 @@ private extension View {
 private struct TailscaleSetupGuide: View {
     let port: Int
 
-    private var serveCommand: String { "tailscale serve --bg http://127.0.0.1:\(port)" }
+    private var serveCommand: String {
+        "tailscale serve --bg --https=\(port) http://127.0.0.1:8765"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Connect from anywhere with Tailscale")
                     .font(.system(size: 13, weight: .semibold))
-                Text("Tailscale gives this Mac a private HTTPS address your phone can reach from any network. It is a one-time setup.")
+                Text("Tailscale gives this Mac a private HTTPS address your phone can reach from any network. Toki uses port \(port); existing HTTPS on 443 is left unchanged.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -83,6 +83,7 @@ struct ResetCreditGroup: Identifiable, Hashable, Sendable {
 
 struct ResetGrantItem: Identifiable, Hashable, Sendable {
     var id: String
+    var redemptionID: String? = nil
     var label: String?
     var kind: ResetCreditGroup.Kind
     var count: Int
@@ -191,6 +192,7 @@ struct AccountSnapshot: Identifiable, Hashable {
             return resetCreditGroups.map { group in
                 ResetGrantItem(
                     id: group.grantID ?? group.id,
+                    redemptionID: group.grantID,
                     label: group.label,
                     kind: group.kind,
                     count: group.count,
@@ -199,6 +201,21 @@ struct AccountSnapshot: Identifiable, Hashable {
                     atLimit: group.atLimit,
                     clears: group.clears,
                     isNext: group.canRedeemNow
+                )
+            }
+        }
+        if provider == .codex, resetCreditsAvailable > 0 {
+            return (0..<resetCreditsAvailable).map { index in
+                ResetGrantItem(
+                    id: index == 0 ? "codex-reset" : "codex-reset-\(index + 1)",
+                    label: "Rate Limit Reset",
+                    kind: .standard,
+                    count: 1,
+                    expiry: index == 0 ? resetCreditExpiry : nil,
+                    requiresLimit: false,
+                    atLimit: false,
+                    clears: ["five_hour", "seven_day"],
+                    isNext: index == 0
                 )
             }
         }

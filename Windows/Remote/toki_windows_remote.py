@@ -52,10 +52,15 @@ class ReadOnlyHandler(remote.Handler):
         return self._json({"error": "Windows preview provides read-only access."}, 403)
 
     def do_GET(self):
-        if urlparse(self.path).path == "/api/screen":
+        path = urlparse(self.path).path
+        if path in ("/api/screen", "/api/spawn/options", "/api/files"):
             if not self._gate():
                 return
-            return self._json({"error": "Terminal control is not available in this preview."}, 403)
+            if not self._authed(parse_qs(urlparse(self.path).query)):
+                return self._json({"error": "bad token"}, 403)
+            # The shared UI treats 404 as unsupported and stops probing the launcher.
+            status = 404 if path == "/api/spawn/options" else 403
+            return self._json({"error": "Terminal control is not available in this preview."}, status)
         try:
             return super().do_GET()
         except (ValueError, TypeError, AttributeError, OSError):
@@ -64,7 +69,8 @@ class ReadOnlyHandler(remote.Handler):
     def _json(self, data, status=200):
         if urlparse(self.path).path == "/api/agents" and isinstance(data, list):
             for item in data:
-                item.update(writable=False, screen=False, uploads=False, attention=None, history=True)
+                item.update(writable=False, screen=False, uploads=False, attention=None, history=True,
+                            files=False, spawn=False, close=False, closeToken=None, keys=[], terminal="Windows history")
         return super()._json(data, status)
 
 
@@ -80,6 +86,7 @@ def main():
     remote.Handler = ReadOnlyHandler
     remote.discover_agents = discover_sessions
     remote.agent_is_writable = lambda agent: False
+    remote.agent_can_close = lambda agent: False
     remote.claude_attention = lambda path: None
     remote.codex_attention = lambda path: None
     remote.machine_name = lambda: socket.gethostname()

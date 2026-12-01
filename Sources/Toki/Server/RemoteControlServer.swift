@@ -9,6 +9,9 @@ import Foundation
 final class RemoteControlServer: ObservableObject {
     static let shared = RemoteControlServer()
     static let hostedRemoteControlOrigin = "https://rc.toki.aashutosh.dev"
+    nonisolated static let companionPort = 8765
+    nonisolated static let defaultTailscaleHTTPSPort = 8766
+    nonisolated static let tailscaleHTTPSPortRange = 1...65_535
 
     enum HostMode: String, CaseIterable, Identifiable {
         case tailscale
@@ -119,7 +122,7 @@ final class RemoteControlServer: ObservableObject {
         if case let .unreadable(reason) = serveState { return reason }
         return nil
     }
-    /// True when HTTPS :443 already serves a different app, so auto-serve is suppressed.
+    /// True when the selected HTTPS port already serves a different app, so auto-serve is suppressed.
     var tailscaleServeConflict: Bool { serveState == .conflict }
     @Published private(set) var tailscaleStatusDiagnostic: String?
     @Published private(set) var isEnablingServe = false
@@ -143,11 +146,14 @@ final class RemoteControlServer: ObservableObject {
     }
 
     typealias TailscaleStatusReader = @MainActor (Int) async -> TailscaleStatusSnapshot
+    typealias TailscaleServeRunner = @MainActor (Int) async -> ServeSetupFailure?
     typealias CompanionProcessFactory = @MainActor (URL, [String], [String: String]) throws -> Process
     typealias TunnelProcessFactory = @MainActor (URL, [String]) throws -> Process
     typealias ProcessExitWaiter = @MainActor (Process, @escaping @MainActor (Process) -> Void) -> Void
     typealias CallbackDispatcher = @Sendable (@escaping @Sendable @MainActor () -> Void) -> Void
     private let tailscaleStatusReader: TailscaleStatusReader
+    private let tailscaleServeRunner: TailscaleServeRunner
+    private let userDefaults: UserDefaults
     private let companionProcessFactory: CompanionProcessFactory?
     private let tunnelProcessFactory: TunnelProcessFactory?
     private let processExitWaiter: ProcessExitWaiter
@@ -156,6 +162,8 @@ final class RemoteControlServer: ObservableObject {
     private var tailscaleRefreshGeneration = 0
     private var tailscaleRefreshHasStarted = false
     private var tailscaleRecheckAfterCurrent = false
+    private var tailscaleConfigurationGeneration = 0
+    private var tailscaleServeEnableTask: Task<Void, Never>?
 
     @Published var hostMode: HostMode = .localhost {
         didSet {
@@ -179,14 +187,37 @@ final class RemoteControlServer: ObservableObject {
     // A Tailscale DNS name typed by hand when `tailscale status` can't be read (e.g. the CLI
     // isn't installed). Persisted per device so it survives relaunches; the name is stable per Mac.
     private static let manualHostKey = "toki.remoteControl.manualTailscaleHost"
-    @Published var manualTailscaleHost = UserDefaults.standard.string(forKey: manualHostKey) ?? "" {
-        didSet { UserDefaults.standard.set(manualTailscaleHost, forKey: Self.manualHostKey) }
+    @Published var manualTailscaleHost = "" {
+        didSet { userDefaults.set(manualTailscaleHost, forKey: Self.manualHostKey) }
     }
     @Published var companionAppMode: CompanionAppMode = .sameHost
     @Published var sessionLifetime: SessionLifetime = .twelveHours
+    @Published private(set) var tailscaleHTTPSPort: Int {
+        didSet {
+            guard tailscaleHTTPSPort != oldValue else { return }
+            tailscaleConfigurationGeneration &+= 1
+            tailscaleServeEnableTask?.cancel()
+            tailscaleServeEnableTask = nil
+            isEnablingServe = false
+            serveState = nil
+            serveSetupFailure = nil
+            autoServeSkipped = nil
+            didAttemptAutoServe = false
+            tailscaleRefreshGeneration &+= 1
+            tailscaleRefreshTask?.cancel()
+            tailscaleRefreshTask = nil
+            tailscaleRefreshHasStarted = false
+            tailscaleRecheckAfterCurrent = false
+            userDefaults.set(tailscaleHTTPSPort, forKey: Self.tailscaleHTTPSPortKey)
+            if isRunning, hostMode == .tailscale || companionAppMode == .hosted {
+                refreshTailscaleStatus()
+            }
+        }
+    }
 
-    let port = 8765
+    let port = companionPort
 
+    private static let tailscaleHTTPSPortKey = "toki.remoteControl.tailscaleHTTPSPort"
     private var process: Process?
     private var retiringProcess: Process?
     private var inputPipe: Pipe?
@@ -198,6 +229,7 @@ final class RemoteControlServer: ObservableObject {
     private var tunnelProcess: Process?
     var onResetRequest: ((String) -> Void)?
     var onOpenRequest: ((Int32) -> Void)?
+    var onRefreshAgentsRequest: (() -> Void)?
 
     private convenience init() {
         self.init(tailscaleStatusReader: { port in
@@ -221,9 +253,25 @@ final class RemoteControlServer: ObservableObject {
         companionProcessFactory: CompanionProcessFactory? = nil,
         tunnelProcessFactory: TunnelProcessFactory? = nil,
         processExitWaiter: ProcessExitWaiter? = nil,
-        callbackDispatcher: CallbackDispatcher? = nil
+        callbackDispatcher: CallbackDispatcher? = nil,
+        userDefaults: UserDefaults = .standard,
+        tailscaleServeRunner: TailscaleServeRunner? = nil
     ) {
+        self.userDefaults = userDefaults
+        let savedHTTPSPort = userDefaults.integer(forKey: Self.tailscaleHTTPSPortKey)
+        let selectedHTTPSPort = Self.validatedTailscaleHTTPSPort(savedHTTPSPort)
+        if userDefaults.object(forKey: Self.tailscaleHTTPSPortKey) != nil,
+           selectedHTTPSPort != savedHTTPSPort {
+            userDefaults.set(Self.defaultTailscaleHTTPSPort, forKey: Self.tailscaleHTTPSPortKey)
+        }
+        _tailscaleHTTPSPort = Published(initialValue: selectedHTTPSPort)
+        _manualTailscaleHost = Published(initialValue: userDefaults.string(forKey: Self.manualHostKey) ?? "")
         self.tailscaleStatusReader = tailscaleStatusReader
+        self.tailscaleServeRunner = tailscaleServeRunner ?? { port in
+            await Task.detached(priority: .userInitiated) {
+                Self.runTailscaleServe(port: port)
+            }.value
+        }
         self.companionProcessFactory = companionProcessFactory
         self.tunnelProcessFactory = tunnelProcessFactory
         self.processExitWaiter = processExitWaiter ?? { process, completion in
@@ -242,6 +290,31 @@ final class RemoteControlServer: ObservableObject {
         if refreshOnInit {
             refreshTailscaleStatus()
         }
+    }
+
+    nonisolated static func isValidTailscaleHTTPSPort(_ port: Int) -> Bool {
+        tailscaleHTTPSPortRange.contains(port) && port != companionPort
+    }
+
+    nonisolated static func validatedTailscaleHTTPSPort(_ port: Int) -> Int {
+        isValidTailscaleHTTPSPort(port) ? port : defaultTailscaleHTTPSPort
+    }
+
+    nonisolated static func tailscaleHTTPSPortValidationMessage(_ port: Int) -> String? {
+        if port == companionPort {
+            return "Use a different port from the local server (8765)."
+        }
+        guard tailscaleHTTPSPortRange.contains(port) else {
+            return "Use a port from 1 to 65535."
+        }
+        return nil
+    }
+
+    @discardableResult
+    func setTailscaleHTTPSPort(_ port: Int) -> Bool {
+        guard !isEnablingServe, Self.isValidTailscaleHTTPSPort(port) else { return false }
+        tailscaleHTTPSPort = port
+        return true
     }
 
     var host: String? {
@@ -300,7 +373,8 @@ final class RemoteControlServer: ObservableObject {
             localNetworkHost: Self.localNetworkIP(),
             tailscaleIP: Self.tailscaleIP(),
             token: token,
-            port: port
+            port: port,
+            tailscaleHTTPSPort: tailscaleHTTPSPort
         )
     }
 
@@ -311,16 +385,25 @@ final class RemoteControlServer: ObservableObject {
         localNetworkHost: String?,
         tailscaleIP: String? = nil,
         token: String,
-        port: Int
+        port: Int,
+        tailscaleHTTPSPort: Int = RemoteControlServer.defaultTailscaleHTTPSPort
     ) -> String? {
         switch companionAppMode {
         case .sameHost:
             if let host {
                 let isHTTPSHost = hostMode == .tailscale || hostMode == .tunnel
+                let connectPort: Int?
+                if hostMode == .tailscale {
+                    connectPort = tailscaleHTTPSPort
+                } else if isHTTPSHost {
+                    connectPort = nil
+                } else {
+                    connectPort = port
+                }
                 return directConnectURL(
                     host: host,
                     scheme: isHTTPSHost ? "https" : "http",
-                    port: isHTTPSHost ? nil : port,
+                    port: connectPort,
                     token: token
                 )
             }
@@ -337,7 +420,7 @@ final class RemoteControlServer: ObservableObject {
             if let host, isTailscaleDNSHost(host) {
                 var parameters = URLComponents()
                 parameters.queryItems = [
-                    URLQueryItem(name: "host", value: host),
+                    URLQueryItem(name: "host", value: "\(host):\(tailscaleHTTPSPort)"),
                     URLQueryItem(name: "token", value: token)
                 ]
 
@@ -537,6 +620,9 @@ final class RemoteControlServer: ObservableObject {
 
     func stop() {
         isStarting = false
+        tailscaleServeEnableTask?.cancel()
+        tailscaleServeEnableTask = nil
+        isEnablingServe = false
         stopTunnel()
         guard let task = process else { return }
         task.terminationHandler = nil
@@ -700,6 +786,7 @@ final class RemoteControlServer: ObservableObject {
                 "title": agent.title,
                 "tty": agent.terminalTTY.map { $0 as Any } ?? NSNull(),
                 "host": agent.hostApp.map { $0.bundleID as Any } ?? NSNull(),
+                "hostName": agent.hostApp.map { $0.displayName as Any } ?? NSNull(),
                 "session": agent.sessionPath.map { $0 as Any } ?? NSNull(),
                 // A thread-store row has no process for the companion server to find in `ps`, so
                 // it says so rather than being dropped as a PID that has gone away.
@@ -763,6 +850,10 @@ final class RemoteControlServer: ObservableObject {
         return id
     }
 
+    nonisolated static func parseRefreshAgentsLine(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines) == "refresh_agents=1"
+    }
+
     nonisolated static func parseDeviceLine(_ text: String) -> [PairedDevice]? {
         guard text.hasPrefix("devices=") else { return nil }
         let payload = Data(text.dropFirst("devices=".count).utf8)
@@ -796,6 +887,10 @@ final class RemoteControlServer: ObservableObject {
         }
         if let pid = Self.parseOpenLine(text) {
             onOpenRequest?(pid)
+            return
+        }
+        if Self.parseRefreshAgentsLine(text) {
+            onRefreshAgentsRequest?()
             return
         }
         if token == nil, let range = text.range(of: "token=") {
@@ -896,7 +991,8 @@ final class RemoteControlServer: ObservableObject {
 
         tailscaleRefreshGeneration &+= 1
         let generation = tailscaleRefreshGeneration
-        let checkPort = port
+        let checkPort = tailscaleHTTPSPort
+        let configurationGeneration = tailscaleConfigurationGeneration
         tailscaleRefreshHasStarted = false
         tailscaleRecheckAfterCurrent = false
         let task = Task {
@@ -912,7 +1008,10 @@ final class RemoteControlServer: ObservableObject {
                 tailscaleRecheckAfterCurrent = false
                 tailscaleRefreshHasStarted = true
                 let result = await tailscaleStatusReader(checkPort)
-                guard !Task.isCancelled, tailscaleRefreshGeneration == generation else { return }
+                guard !Task.isCancelled,
+                      tailscaleRefreshGeneration == generation,
+                      tailscaleConfigurationGeneration == configurationGeneration,
+                      tailscaleHTTPSPort == checkPort else { return }
                 if tailscaleRecheckAfterCurrent { continue }
                 if tailscaleStatusDiagnostic != result.diagnostic {
                     tailscaleStatusDiagnostic = result.diagnostic
@@ -937,7 +1036,7 @@ final class RemoteControlServer: ObservableObject {
     }
 
     // Tailscale (or hosted) needs `tailscale serve` fronting the port for HTTPS, so Toki runs it.
-    // An existing :443 handler is left alone; replacing it is a decision the UI asks for explicitly.
+    // An existing handler is left alone; Toki never replaces or removes another app's route.
     private func enableTailscaleServeIfNeeded() {
         guard isRunning, hostMode == .tailscale || companionAppMode == .hosted else { return }
         guard !didAttemptAutoServe else { return }
@@ -945,7 +1044,7 @@ final class RemoteControlServer: ObservableObject {
         guard tailscaleServeReady == false else { return }
         // Deliberate refusals, each explained in its own row.
         if tailscaleServeConflict {
-            let message = "Something else already serves HTTPS on 443, so Toki left it alone."
+            let message = "Something else already serves HTTPS on \(tailscaleHTTPSPort), so Toki left it alone."
             if autoServeSkipped != message { autoServeSkipped = message }
             return
         }
@@ -1115,7 +1214,7 @@ final class RemoteControlServer: ObservableObject {
         guard run.foundCLI else {
             return (.unreadable("Toki couldn't run the tailscale command to check HTTPS."), nil)
         }
-        return (serveState(from: run.data, port: port), servedTailscaleHost(from: run.data))
+        return (serveState(from: run.data, port: port), servedTailscaleHost(from: run.data, port: port))
     }
 
     // Why `tailscale serve` refused, in words, plus the one command that clears it where there is
@@ -1125,22 +1224,62 @@ final class RemoteControlServer: ObservableObject {
         let message: String
         /// A command to run in Terminal that clears this particular refusal, when one exists.
         let remedy: String?
-        /// True when the cause could not be identified, which is the only case where retrying
-        /// with an older command form is worth anything.
+        /// True when the cause could not be identified.
         let isUnrecognized: Bool
     }
 
-    // Run `tailscale serve` so the tailnet fronts our loopback port over HTTPS on 443.
+    // Run `tailscale serve` so the tailnet fronts our loopback port over HTTPS.
     func enableTailscaleServe() {
         guard !isEnablingServe else { return }
         isEnablingServe = true
         serveSetupFailure = nil
-        let checkPort = port
-        Task {
-            let failure = await Task.detached(priority: .userInitiated) {
-                Self.runTailscaleServe(port: checkPort)
-            }.value
-            isEnablingServe = false
+        let checkPort = tailscaleHTTPSPort
+        let configurationGeneration = tailscaleConfigurationGeneration
+        let task = Task { [weak self] in
+            guard let self else { return }
+            let status = await self.tailscaleStatusReader(checkPort)
+            guard !Task.isCancelled,
+                  self.tailscaleConfigurationGeneration == configurationGeneration,
+                  self.tailscaleHTTPSPort == checkPort else { return }
+
+            if case let .unreadable(reason) = status.serveState {
+                self.isEnablingServe = false
+                self.serveSetupFailure = ServeSetupFailure(
+                    message: reason,
+                    remedy: nil,
+                    isUnrecognized: false
+                )
+                return
+            }
+            if status.serveState == .conflict {
+                self.isEnablingServe = false
+                self.serveSetupFailure = ServeSetupFailure(
+                    message: "Something else already serves HTTPS on \(checkPort), so Toki left it unchanged.",
+                    remedy: nil,
+                    isUnrecognized: false
+                )
+                return
+            }
+            if status.serveState == .ready {
+                self.isEnablingServe = false
+                self.refreshTailscaleStatus()
+                return
+            }
+            guard status.cliAvailable else {
+                self.isEnablingServe = false
+                self.serveSetupFailure = Self.serveFailure(
+                    launched: false,
+                    exitCode: -1,
+                    stderr: ""
+                )
+                return
+            }
+
+            let failure = await self.tailscaleServeRunner(checkPort)
+            guard !Task.isCancelled,
+                  self.tailscaleConfigurationGeneration == configurationGeneration,
+                  self.tailscaleHTTPSPort == checkPort else { return }
+            self.isEnablingServe = false
             if let failure {
                 serveSetupFailure = failure
                 DiagnosticLogger.shared.record(.warning, component: "tailscale", code: "serve_failed",
@@ -1149,11 +1288,12 @@ final class RemoteControlServer: ObservableObject {
                 refreshTailscaleStatus(recheckAfterCurrent: true)
             }
         }
+        tailscaleServeEnableTask = task
     }
 
     /// The command Toki runs, offered for copying when it has to be run by hand.
     var tailscaleServeCommand: String {
-        "tailscale serve --bg http://127.0.0.1:\(port)"
+        "tailscale serve --bg --https=\(tailscaleHTTPSPort) http://127.0.0.1:\(port)"
     }
 
     // A cert can take a while to provision on first use, so this waits far longer than a status
@@ -1164,17 +1304,13 @@ final class RemoteControlServer: ObservableObject {
 
     // Returns nil on success, or the failure to surface.
     private nonisolated static func runTailscaleServe(port: Int) -> ServeSetupFailure? {
-        let target = "http://127.0.0.1:\(port)"
-        let run = runTailscale(["serve", "--bg", target], timeout: serveTimeout)
+        let run = runTailscale(tailscaleServeArguments(httpsPort: port), timeout: serveTimeout)
         if run.launched, run.exitCode == 0 { return nil }
+        return serveFailure(launched: run.foundCLI, exitCode: run.exitCode, stderr: run.stderr)
+    }
 
-        let failure = serveFailure(launched: run.foundCLI, exitCode: run.exitCode, stderr: run.stderr)
-        // Tailscale releases before 1.58 want the port spelled out. Only an unattributable failure
-        // is worth a second attempt: an operator or certificate refusal refuses either form.
-        guard failure.isUnrecognized else { return failure }
-        let retry = runTailscale(["serve", "--bg", "443", target], timeout: serveTimeout)
-        if retry.launched, retry.exitCode == 0 { return nil }
-        return serveFailure(launched: retry.foundCLI, exitCode: retry.exitCode, stderr: retry.stderr)
+    nonisolated static func tailscaleServeArguments(httpsPort: Int) -> [String] {
+        ["serve", "--bg", "--https=\(httpsPort)", "http://127.0.0.1:\(companionPort)"]
     }
 
     // Pure so the mapping from Tailscale's wording to a remedy can be tested without a tailnet.
@@ -1205,6 +1341,13 @@ final class RemoteControlServer: ObservableObject {
             return ServeSetupFailure(
                 message: "Tailscale isn't signed in on this Mac, so it can't serve anything. Sign in, then try again.",
                 remedy: "tailscale up",
+                isUnrecognized: false
+            )
+        }
+        if text.contains("unknown flag") || text.contains("unknown option") || text.contains("flag provided but not defined") {
+            return ServeSetupFailure(
+                message: "This Tailscale version does not support the selected HTTPS port syntax. Update Tailscale, then try again.",
+                remedy: nil,
                 isUnrecognized: false
             )
         }
@@ -1319,7 +1462,7 @@ final class RemoteControlServer: ObservableObject {
     }
 
     // `tailscale serve status --json` reports a Web handler map keyed by "<host>:<port>", each with
-    // a Proxy target. Ready means a :443 handler forwards to our loopback port.
+    // a Proxy target. Ready means the selected HTTPS port's root handler forwards to our loopback port.
     /// What `tailscale serve status` says about our port; unreadable is a separate answer from not-served.
     enum ServeState: Equatable, Sendable {
         case ready
@@ -1355,11 +1498,12 @@ final class RemoteControlServer: ObservableObject {
     }
 
     /// The `.ts.net` host `tailscale serve` reports, used when `tailscale status` can't supply the name.
-    nonisolated static func servedTailscaleHost(from data: Data?) -> String? {
+    nonisolated static func servedTailscaleHost(from data: Data?, port: Int = defaultTailscaleHTTPSPort) -> String? {
         guard let root = tailscaleJSONObject(from: data),
               let web = root["Web"] as? [String: Any] else { return nil }
         for key in web.keys.sorted() {
             guard let colon = key.lastIndex(of: ":") else { continue }
+            guard servedPort(fromWebKey: key) == port else { continue }
             let host = String(key[..<colon])
             if isTailscaleDNSHost(host) { return host }
         }
@@ -1373,26 +1517,42 @@ final class RemoteControlServer: ObservableObject {
         guard let root = tailscaleJSONObject(from: data) else {
             return .unreadable("Tailscale's serve status wasn't readable.")
         }
-        // Valid JSON with no Web map is a real "not serving", not a read failure.
-        guard let web = root["Web"] as? [String: Any] else { return .notServing }
+        let web = root["Web"] as? [String: Any] ?? [:]
 
         var sawConflict = false
+        var sawSelectedPort = false
         for (hostPort, value) in web {
-            guard servedPort(fromWebKey: hostPort) == 443,
-                  let entry = value as? [String: Any],
-                  let handlers = entry["Handlers"] as? [String: Any] else { continue }
-            for handler in handlers.values {
-                guard let handler = handler as? [String: Any],
-                      let proxy = handler["Proxy"] as? String else { continue }
-                if proxyTargetsLocalPort(proxy, port: port) { return .ready }
+            guard servedPort(fromWebKey: hostPort) == port else { continue }
+            sawSelectedPort = true
+            guard let entry = value as? [String: Any],
+                  let handlers = entry["Handlers"] as? [String: Any] else {
+                sawConflict = true
+                continue
             }
-            // Something else owns the root path here; serving over it would replace it silently.
-            if let rootHandler = handlers["/"] as? [String: Any] {
-                let proxy = rootHandler["Proxy"] as? String
-                if proxy == nil || !proxyTargetsLocalPort(proxy!, port: port) { sawConflict = true }
+            var rootIsOurProxy = false
+            for (path, value) in handlers {
+                guard let handler = value as? [String: Any] else {
+                    sawConflict = true
+                    continue
+                }
+                let proxy = handler["Proxy"] as? String
+                if path == "/", let proxy, proxyTargetsLocalPort(proxy, port: companionPort) {
+                    rootIsOurProxy = true
+                    continue
+                }
+                sawConflict = true
+            }
+            if !rootIsOurProxy {
+                sawConflict = true
             }
         }
-        return sawConflict ? .conflict : .notServing
+        if let tcp = root["TCP"] as? [String: Any], let listener = tcp[String(port)] {
+            let settings = listener as? [String: Any]
+            let isHTTPS = settings?["HTTPS"] as? Bool == true && settings?["TCPForward"] == nil
+            if !sawSelectedPort || !isHTTPS { sawConflict = true }
+        }
+        if sawConflict { return .conflict }
+        return sawSelectedPort ? .ready : .notServing
     }
 
     private static func isTailscaleAddress(_ ip: String) -> Bool {

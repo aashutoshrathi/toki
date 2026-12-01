@@ -113,6 +113,7 @@ enum UsageFetcher {
             blocked.subtitle = "Codex account configuration error: this login is also configured as \(otherNames)."
             blocked.resetCreditsAvailable = 0
             blocked.resetCreditExpiry = nil
+            blocked.resetCreditGrants = []
             return blocked
         }
     }

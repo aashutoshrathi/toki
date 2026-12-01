@@ -80,8 +80,11 @@ enum CodexBinaryResolver {
     // exit 0 with empty output when absent, since runShell throws on any non-zero exit - a throw here
     // means the shell itself failed (login-profile error, timeout) and must surface, not be
     // misclassified as "Codex not installed".
-    static func probeCodexOnPath(_ pathExpression: String) throws -> String? {
-        let output = try SecretResolver.runShell("PATH=\"\(pathExpression)\" whence -p codex 2>/dev/null || true")
+    static func probeCodexOnPath(_ pathExpression: String, loadLoginProfile: Bool = true) throws -> String? {
+        let output = try SecretResolver.runShell(
+            "PATH=\"\(pathExpression)\" whence -p codex 2>/dev/null || true",
+            loadLoginProfile: loadLoginProfile
+        )
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }

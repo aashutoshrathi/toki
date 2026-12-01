@@ -1,5 +1,41 @@
 # Changelog
 
+## 3.4.7 - 2026-12-01
+
+One Line: Start and close agent sessions from your phone, with a redesigned Remote Control app and optional automatic updates.
+
+### Highlights
+- **Remote Control can now start work, not only answer it.** Open a new Claude, Codex, OpenCode, Antigravity, Sarvam or fx session in any project from your phone, watch it come up, and close it when you are done. The companion app is rebuilt around a slide-over session drawer and a floating composer that sits under your thumb.
+
+### Added
+- **Automatic updates, when you choose.** Enable **Automatically install updates** in Settings > Updates to install releases from your selected Stable or Beta channel and restart without a confirmation prompt. It is off by default. Homebrew installs update through their cask; direct installs use the verified DMG updater. After the new version starts, Toki shows a dismissible success notice and sends a macOS notification when allowed. A failed attempt stops automatic retries for that version and offers manual retry, snooze, or skip.
+- **Start a session from your phone.** **New session** in the drawer lists the agent CLIs installed on this Mac, recent projects with their git branch, a folder browser, and the terminals you can launch into: tmux, Rex, Ghostty, iTerm2, or Terminal. Pick a model and an optional first prompt, and the new agent appears in the list. The prompt and model reach the CLI as separate arguments and are never pasted into a shell command, model names are checked, and launches are limited to five a minute.
+- **Close a session from your phone.** The **✕** on a session closes its tmux pane, Rex block, or Ghostty terminal. For an agent with no closable terminal, Toki ends the process only after it confirms the running command is still the one you saw. Sessions owned by an app, such as the Codex and ChatGPT desktop apps or Zed, have no close button.
+- **A native model picker.** **Model** opens a searchable list of the agent's models on the phone, with the live terminal picker as a fallback when the list is not known.
+- **`@` file suggestions in the composer.** Typing `@` offers files from the session's project, read from `git ls-files` with a bounded folder walk for projects outside git.
+- **Inline diffs for edits.** Edit and Write approvals show the change as a short red and green diff, and tapping a tool group or tool card opens its parameters and diff.
+
+### Changed
+- **A redesigned Remote Control app.** Sessions move into a left slide-over drawer with terminal badges, **Approve** chips and **Disconnect device** at the bottom. The header shows the session's terminal and the active agent's 5-hour and 7-day quota, with pace and reset times visible without hover. Approval and question cards sit just above a floating composer. Code blocks have a **Copy** button, the keypad adds **Mode** (Shift+Tab) and **^C**, and pairing uses a six-box code entry.
+- **New sessions start clean.** A session started from the phone shows a loading state until its own transcript appears, instead of picking up an older transcript from the same folder.
+- **The new app still works with an older Toki.** A phone that opens the redesigned app against a Mac running an earlier version hides the features that server does not support.
+
+### Fixed
+- **Session launches keep the right history.** Slow terminal lookups no longer hide a new session's own transcript, and launches without an immediate PID or TTY protect newly discovered sessions from older conversations in the same folder.
+- **Remote Control handles more edge cases.** Malformed Claude and Codex project history is skipped, file suggestions retain Unicode filenames, expired authentication dismisses sheets and confirmations and stops screen polling, and quota panels retain focus without leaving reset controls disabled.
+- **Remote Control keeps commands and drafts with their intended session.** Switching sessions dismisses stale suggestions, older session-list responses cannot undo a new selection, and a missing session keeps its draft until it returns or you choose another. New session discovery retries after temporary connection failures.
+- **Codex reset credits show their own expiration dates.** The confirmation sheet lists each credit separately instead of grouping the queue under the first credit’s deadline. Missing expiration details are shown as not provided, and redeeming a credit updates the remaining dates.
+- **Remote Control shares Tailscale with other apps.** A configurable HTTPS port defaults to 8766, and connection links retain that port. Setup refuses occupied ports and leaves existing Serve routes intact.
+- **Remote Control detects lost server connections.** Timed health checks show a reconnecting state, preserve drafts, and block commands while disconnected. Lost responses are never retried automatically.
+- **Delayed session launches preserve your draft.** If a new session takes time to appear, text and images in the current composer stay in place. The launch prompt stays attached to the intended session, with recovery controls and saved prompts if that session exits.
+- **Malformed Antigravity metadata no longer blocks new sessions.** Invalid database values or transcript records are skipped so the session launcher can still list providers and models.
+- **Codex backend protection follows command arguments.** Standalone sessions can close when their prompt mentions `app-server`, while shared backends stay protected. If exact arguments are unavailable, ambiguous option values keep the process protected.
+- **Two Antigravity sessions in the same folder no longer share a transcript.** Toki matches each `agy` process to its own conversation, and Antigravity tool calls show their summaries, parameters and file diffs.
+
+### Thanks
+
+[@thepushkarp](https://github.com/thepushkarp) designed and built the Remote Control redesign, session launching and closing, the model picker, and the Antigravity session fixes, and reviewed automatic-update recovery and lifecycle behavior.
+
 ## 3.4.6 - 2026-11-28
 
 One Line: The surprise release: Rex terminal support, more reliable Remote Control, Sarvam usage fixes, and smaller Mac downloads.

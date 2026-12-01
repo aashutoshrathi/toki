@@ -527,9 +527,10 @@ final class ClaudeResetGrantTests: XCTestCase {
             resetCreditsAvailable: 2,
             metrics: []
         )
-        XCTAssertEqual(codexSnapshot.allResetGrants.count, 1)
-        XCTAssertEqual(codexSnapshot.allResetGrants[0].id, "codex-reset")
-        XCTAssertEqual(codexSnapshot.allResetGrants[0].count, 2)
+        XCTAssertEqual(codexSnapshot.allResetGrants.count, 2)
+        XCTAssertEqual(codexSnapshot.allResetGrants.map(\.count), [1, 1])
+        XCTAssertEqual(codexSnapshot.allResetGrants.map(\.id), ["codex-reset", "codex-reset-2"])
+        XCTAssertTrue(codexSnapshot.allResetGrants.allSatisfy { $0.redemptionID == nil })
     }
 
     func testStableQueueOrderingPreservesRelativeOrder() throws {

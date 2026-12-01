@@ -114,6 +114,7 @@ final class CodexAuthenticationTests: XCTestCase {
 
         XCTAssertEqual(blocked.map(\.isError), [true, true])
         XCTAssertTrue(blocked.allSatisfy { $0.resetCreditsAvailable == 0 })
+        XCTAssertTrue(blocked.allSatisfy { $0.resetCreditGrants.isEmpty })
         XCTAssertTrue(blocked.allSatisfy { $0.subtitle.contains("configuration error") })
         XCTAssertEqual(blocked.map(\.remainingRatio), [0.1, 0.9])
 
@@ -191,6 +192,168 @@ final class CodexAuthenticationTests: XCTestCase {
         let secondKey = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(consumes[1].params.utf8)) as? [String: Any]) ["idempotencyKey"] as? String
         XCTAssertEqual(firstKey, secondKey)
         XCTAssertTrue(session.closed)
+    }
+
+    func testResetReturnsAndSubmitsTheSelectedLiveCredit() async throws {
+        let firstExpiry = 2_000_000_100.0
+        let secondExpiry = 2_000_000_200.0
+        let session = FakeSession { request in
+            switch request.method {
+            case "account/read":
+                return CodexRPCResponse(result: ["account": ["type": "chatgpt", "email": "person@example.com"]], error: nil)
+            case "account/rateLimits/read":
+                return CodexRPCResponse(result: [
+                    "rateLimitResetCredits": [
+                        "availableCount": 2,
+                        "credits": [
+                            ["id": "credit-a", "status": "available", "expiresAt": firstExpiry],
+                            ["id": "credit-b", "status": "available", "expiresAt": secondExpiry]
+                        ]
+                    ],
+                    "rateLimits": ["primary": ["usedPercent": 90.0]]
+                ], error: nil)
+            case "account/rateLimitResetCredit/consume":
+                return CodexRPCResponse(result: ["outcome": "reset"], error: nil)
+            default:
+                return CodexRPCResponse(result: nil, error: ["message": "unexpected request"])
+            }
+        }
+
+        let redeemed = try await CodexAppServerClient.consumeRateLimitResetCredit(
+            account: AccountConfig(id: "work", name: "Work", provider: .codex),
+            expectedIdentity: "person@example.com",
+            creditID: "credit-b",
+            condition: nil,
+            sessionFactory: { _, _ in session },
+            binaryOverride: .pathInstall("/fixture/codex")
+        )
+
+        let consume = try XCTUnwrap(session.requests.last(where: { $0.method == "account/rateLimitResetCredit/consume" }))
+        let params = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(consume.params.utf8)) as? [String: Any])
+        XCTAssertEqual(params["creditId"] as? String, "credit-b")
+        XCTAssertEqual(redeemed.creditID, "credit-b")
+        XCTAssertEqual(redeemed.creditExpiry?.timeIntervalSince1970, secondExpiry)
+    }
+
+    func testSelectedCreditExpiryMustSatisfyTheLiveExpiryTrigger() async {
+        let now = Date()
+        let deadline = now.addingTimeInterval(5 * 60)
+        let makeSession: (Any) -> FakeSession = { selectedExpiry in
+            FakeSession { request in
+                switch request.method {
+                case "account/read":
+                    return CodexRPCResponse(result: ["account": ["type": "chatgpt", "email": "person@example.com"]], error: nil)
+                case "account/rateLimits/read":
+                    return CodexRPCResponse(result: [
+                        "rateLimitResetCredits": [
+                            "availableCount": 2,
+                            "credits": [
+                                ["id": "credit-a", "status": "available", "expiresAt": now.addingTimeInterval(60).timeIntervalSince1970],
+                                ["id": "credit-b", "status": "available", "expiresAt": selectedExpiry]
+                            ]
+                        ],
+                        "rateLimits": ["primary": ["usedPercent": 90.0]]
+                    ], error: nil)
+                default:
+                    return CodexRPCResponse(result: nil, error: ["message": "consume must not be attempted"])
+                }
+            }
+        }
+
+        let selectedExpiries: [Any] = [now.addingTimeInterval(2 * 3600).timeIntervalSince1970, NSNull()]
+        for selectedExpiry in selectedExpiries {
+            let session = makeSession(selectedExpiry)
+            do {
+                _ = try await CodexAppServerClient.consumeRateLimitResetCredit(
+                    account: AccountConfig(id: "work", name: "Work", provider: .codex),
+                    expectedIdentity: "person@example.com",
+                    creditID: "credit-b",
+                    condition: .expiringBy(deadline),
+                    sessionFactory: { _, _ in session },
+                    binaryOverride: .pathInstall("/fixture/codex")
+                )
+                XCTFail("expected selected credit expiry to fail the trigger")
+            } catch is ResetNotAttempted {
+                XCTAssertFalse(session.requests.contains { $0.method == "account/rateLimitResetCredit/consume" })
+            } catch {
+                XCTFail("unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testImplicitResetSelectsSoonestLiveCreditAndReturnsItsIdentity() async throws {
+        let soon = 2_000_000_100.0
+        let later = 2_000_000_200.0
+        let session = FakeSession { request in
+            switch request.method {
+            case "account/read":
+                return CodexRPCResponse(result: ["account": ["type": "chatgpt", "email": "person@example.com"]], error: nil)
+            case "account/rateLimits/read":
+                return CodexRPCResponse(result: [
+                    "rateLimitResetCredits": [
+                        "availableCount": 2,
+                        "credits": [
+                            ["id": "later", "status": "available", "expiresAt": later],
+                            ["id": "soon", "status": "available", "expiresAt": soon]
+                        ]
+                    ],
+                    "rateLimits": ["primary": ["usedPercent": 90.0]]
+                ], error: nil)
+            case "account/rateLimitResetCredit/consume":
+                return CodexRPCResponse(result: ["outcome": "reset"], error: nil)
+            default:
+                return CodexRPCResponse(result: nil, error: ["message": "unexpected request"])
+            }
+        }
+
+        let redeemed = try await CodexAppServerClient.consumeRateLimitResetCredit(
+            account: AccountConfig(id: "work", name: "Work", provider: .codex),
+            expectedIdentity: "person@example.com",
+            creditID: nil,
+            condition: nil,
+            sessionFactory: { _, _ in session },
+            binaryOverride: .pathInstall("/fixture/codex")
+        )
+
+        let consume = try XCTUnwrap(session.requests.last(where: { $0.method == "account/rateLimitResetCredit/consume" }))
+        let params = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(consume.params.utf8)) as? [String: Any])
+        XCTAssertEqual(params["creditId"] as? String, "soon")
+        XCTAssertEqual(redeemed.creditID, "soon")
+        XCTAssertEqual(redeemed.creditExpiry?.timeIntervalSince1970, soon)
+    }
+
+    func testExplicitUnavailableResetIsRejectedBeforeConsume() async {
+        let session = FakeSession { request in
+            switch request.method {
+            case "account/read":
+                return CodexRPCResponse(result: ["account": ["type": "chatgpt", "email": "person@example.com"]], error: nil)
+            case "account/rateLimits/read":
+                return CodexRPCResponse(result: [
+                    "rateLimitResetCredits": [
+                        "availableCount": 1,
+                        "credits": [["id": "live", "status": "available", "expiresAt": 2_000_000_100.0]]
+                    ]
+                ], error: nil)
+            default:
+                return CodexRPCResponse(result: nil, error: ["message": "unexpected request"])
+            }
+        }
+
+        do {
+            _ = try await CodexAppServerClient.consumeRateLimitResetCredit(
+                account: AccountConfig(id: "work", name: "Work", provider: .codex),
+                expectedIdentity: "person@example.com",
+                creditID: "gone",
+                condition: nil,
+                sessionFactory: { _, _ in session },
+                binaryOverride: .pathInstall("/fixture/codex")
+            )
+            XCTFail("expected unavailable credit")
+        } catch is ResetNotAttempted {
+            XCTAssertFalse(session.requests.contains { $0.method == "account/rateLimitResetCredit/consume" })
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
     }
 
     func testIdentityChangeAfterAmbiguousConsumeIsNotResetNotAttempted() async {
@@ -356,6 +519,17 @@ final class CodexAuthenticationTests: XCTestCase {
             subtitle: "Codex",
             remainingRatio: remaining,
             resetCreditsAvailable: 1,
+            resetCreditGrants: [
+                ResetGrantItem(
+                    id: "credit",
+                    redemptionID: "credit",
+                    label: "Credit",
+                    kind: .standard,
+                    count: 1,
+                    expiry: Date(timeIntervalSince1970: 2_000_000_100),
+                    isNext: true
+                )
+            ],
             metrics: []
         )
     }

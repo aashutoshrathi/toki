@@ -169,8 +169,8 @@
   function renderMarkdown(source) {
     let text = escapeHTML(source);
     const fences = [];
-    text = text.replace(/```[a-zA-Z0-9_-]*\n([\s\S]*?)```/g, function(_, code) {
-      fences.push(code);
+    text = text.replace(/```([a-zA-Z0-9_.-]*)\n([\s\S]*?)```/g, function(_, lang, code) {
+      fences.push({ lang: lang || "", code: code });
       return "\u0000F" + (fences.length - 1) + "\u0000";
     });
 
@@ -179,7 +179,13 @@
     for (let index = 0; index < lines.length;) {
       const fence = lines[index].match(/^\u0000F(\d+)\u0000$/);
       if (fence) {
-        output.push("<pre><code>" + fences[Number(fence[1])] + "</code></pre>");
+        const block = fences[Number(fence[1])];
+        const lang = block.lang ? '<span class="code-lang">' + block.lang + "</span>" : '<span class="code-lang">code</span>';
+        output.push(
+          '<div class="code-block"><div class="code-head">' + lang +
+          '<button type="button" class="code-copy" aria-label="Copy code">Copy</button></div>' +
+          "<pre><code>" + block.code + "</code></pre></div>"
+        );
         index++;
         continue;
       }
@@ -193,11 +199,11 @@
 
       const line = lines[index];
       if (/^#{1,4}\s/.test(line)) {
-        output.push("<p><b>" + inlineMarkdown(line.replace(/^#{1,4}\s+/, "")) + "</b></p>");
+        output.push('<p class="md-h"><b>' + inlineMarkdown(line.replace(/^#{1,4}\s+/, "")) + "</b></p>");
       } else if (/^\s*[-*]\s+/.test(line)) {
-        output.push("<p>&bull; " + inlineMarkdown(line.replace(/^\s*[-*]\s+/, "")) + "</p>");
+        output.push('<p class="md-li">&bull; ' + inlineMarkdown(line.replace(/^\s*[-*]\s+/, "")) + "</p>");
       } else if (/^\s*\d+\.\s+/.test(line)) {
-        output.push("<p>" + inlineMarkdown(line) + "</p>");
+        output.push('<p class="md-li">' + inlineMarkdown(line) + "</p>");
       } else if (line.length) {
         output.push("<p>" + inlineMarkdown(line) + "</p>");
       }

@@ -40,14 +40,39 @@ if (connSaved && (location.hash || location.search)) {
   } catch (e) {}
 }
 
+function parseTailscaleAuthority(value) {
+  if (typeof value != "string" || !value || /[\s/@?#]/.test(value)) return null;
+  const parts = value.split(":");
+  if (parts.length > 2) return null;
+  const host = parts[0].toLowerCase();
+  if (host.length > 253) return null;
+  const labels = host.split(".");
+  if (labels.length < 3 || labels[labels.length - 2] != "ts" || labels[labels.length - 1] != "net") return null;
+  if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return null;
+  let port = "";
+  if (parts.length == 2) {
+    port = parts[1];
+    if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) return null;
+    port = String(Number(port));
+  }
+  return { host, port, authority: host + (port ? ":" + port : "") };
+}
+
 function isTailscaleHost(host) {
-  return /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.ts\.net$/i.test(host);
+  if (typeof host != "string" || !host || /[\s/@?#]/.test(host)) return false;
+  const parts = host.split(":");
+  if (parts.length > 2) return false;
+  if (parts[0].length > 253) return false;
+  const labels = parts[0].toLowerCase().split(".");
+  if (labels.length < 3 || labels[labels.length - 2] != "ts" || labels[labels.length - 1] != "net") return false;
+  if (labels.some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return false;
+  return parts.length == 1 || /^\d+$/.test(parts[1]) && Number(parts[1]) >= 1 && Number(parts[1]) <= 65535;
 }
 
 function remoteAPIBase(host) {
-  if (!isTailscaleHost(host))
-    throw new Error("Invalid Tailscale host");
-  return "https://" + host;
+  const parsed = parseTailscaleAuthority(host);
+  if (!parsed) throw new Error("Invalid Tailscale host");
+  return "https://" + parsed.authority;
 }
 
 const $ = s => document.querySelector(s);
@@ -144,31 +169,78 @@ function dispLinked(t) {
 // Headers keep session tokens out of history and proxy logs. Hosted UI and Mac versions can drift,
 // so servers before 2.6.0 still get their query-token fallback after a safe GET probe.
 let tokenTransport = null;
+let transportProbe = null;
+let transportProbeGeneration = null;
+let authGeneration = 0;
+let connectionState = "reconnecting";
+const HEARTBEAT_TIMEOUT_MS = 3000;
+const GET_TIMEOUT_MS = 8000;
+const MUTATION_TIMEOUT_MS = 15000;
+const activeRequestScopes = new Set();
 
-function tokenedRequest(p, o, inQuery) {
+function requestScope(timeout) {
+  const controller = new AbortController();
+  const deadline = Date.now() + timeout;
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const scope = {
+    signal: controller.signal,
+    remaining() { return Math.max(0, deadline - Date.now()); },
+    close() {
+      clearTimeout(timer);
+      activeRequestScopes.delete(scope);
+    },
+    cancel() { controller.abort(); },
+  };
+  activeRequestScopes.add(scope);
+  return scope;
+}
+
+function cancelActiveRequests() {
+  for (const scope of activeRequestScopes) scope.cancel();
+}
+
+function requestDeadline(task, scope, message = "Request timed out") {
+  if (scope.signal.aborted || scope.remaining() <= 0) return Promise.reject(new Error(message));
+  let onAbort;
+  const interrupted = new Promise((resolve, reject) => {
+    onAbort = () => reject(new Error(message));
+    scope.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const work = Promise.resolve().then(() => {
+    if (scope.signal.aborted) throw new Error(message);
+    return task();
+  });
+  return Promise.race([work, interrupted]).finally(() => scope.signal.removeEventListener("abort", onAbort));
+}
+
+function tokenedRequest(p, o, inQuery, scope) {
   const url = API_BASE + p +
     (inQuery ? (p.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(TOKEN) : "");
-  const opts = Object.assign({}, o);
+  const opts = Object.assign({}, o || {});
+  delete opts.__heartbeat;
+  delete opts.__timeout;
+  delete opts.__authGeneration;
   if (!inQuery) {
     opts.headers = Object.assign({}, o && o.headers, { Authorization: "Bearer " + TOKEN });
   }
-  return fetch(url, opts);
+  opts.signal = scope.signal;
+  return requestDeadline(() => fetch(url, opts), scope);
 }
 
 // Probe with GET: old servers either return 403 same-origin or fail the header preflight cross-origin.
-async function resolveTokenTransport() {
+async function resolveTokenTransport(generation, scope) {
   if (tokenTransport) return tokenTransport;
   try {
-    const probe = await tokenedRequest("/api/agents", undefined, false);
+    const probe = await tokenedRequest("/api/agents", undefined, false, scope);
     if (probe.status != 403) {
-      tokenTransport = "header";
+      if (generation == authGeneration) tokenTransport = "header";
       return tokenTransport;
     }
   } catch (blocked) {}
   try {
-    const probe = await tokenedRequest("/api/agents", undefined, true);
+    const probe = await tokenedRequest("/api/agents", undefined, true, scope);
     if (probe.ok) {
-      tokenTransport = "query";
+      if (generation == authGeneration) tokenTransport = "query";
       return tokenTransport;
     }
   } catch (unreachable) {}
@@ -176,43 +248,80 @@ async function resolveTokenTransport() {
   return "header";
 }
 
-// Concurrent startup polls share one compatibility probe.
-let transportProbe = null;
-
-function tokenTransportOnce() {
+function tokenTransportOnce(generation, scope) {
   if (tokenTransport) return Promise.resolve(tokenTransport);
-  if (!transportProbe) {
-    transportProbe = resolveTokenTransport().finally(() => {
-      transportProbe = null;
+  if (!transportProbe || transportProbeGeneration != generation) {
+    const probe = resolveTokenTransport(generation, scope);
+    const wrapped = probe.finally(() => {
+      if (transportProbe == wrapped) {
+        transportProbe = null;
+        transportProbeGeneration = null;
+      }
     });
+    transportProbe = wrapped;
+    transportProbeGeneration = generation;
   }
   return transportProbe;
 }
 
 async function api(p, o) {
-  // Never retry terminal mutations: a lost response may arrive after the keystroke was delivered.
-  const transport = await tokenTransportOnce();
-  const r = await tokenedRequest(p, o, transport === "query");
-  if (!r.ok) {
-    const detail = await r.text();
-    // A generic 403 may be a transient network-policy mismatch; only bad-token ends the session.
-    if (r.status == 403 && detail.includes("bad token")) lockApp();
-    throw new Error(detail);
+  const method = String((o && o.method) || "GET").toUpperCase();
+  const heartbeat = !!(o && o.__heartbeat);
+  if (!heartbeat && method != "GET" && started && connectionState != "connected") {
+    throw new Error(connectionState == "offline" ? "Offline" : "Not connected");
   }
-  return r.json();
+  const generation = authGeneration;
+  const timeout = (o && o.__timeout) || (heartbeat ? HEARTBEAT_TIMEOUT_MS : method == "GET" ? GET_TIMEOUT_MS : MUTATION_TIMEOUT_MS);
+  const scope = requestScope(timeout);
+  try {
+    // Never retry terminal mutations: a lost response may arrive after the keystroke was delivered.
+    const transport = await requestDeadline(() => tokenTransportOnce(generation, scope), scope);
+    if (generation != authGeneration) throw new Error("Stale session");
+    const requestToken = TOKEN;
+    const r = await tokenedRequest(p, o, transport === "query", scope);
+    if (!r.ok) {
+      let detail = "Request failed (" + r.status + ")";
+      try {
+        detail = await requestDeadline(() => r.text(), scope, "Request timed out");
+      } catch (error) {
+        if (error.message == "Request timed out") detail = error.message;
+      }
+      // A generic 403 may be a transient network-policy mismatch; only bad-token ends the session.
+      if (r.status == 403 && detail.includes("bad token") && generation == authGeneration && TOKEN == requestToken) lockApp();
+      const error = new Error(detail);
+      error.status = r.status;
+      throw error;
+    }
+    const body = await requestDeadline(() => r.json(), scope, "Request timed out");
+    if (generation != authGeneration) throw new Error("Stale session");
+    return body;
+  } finally {
+    scope.close();
+  }
 }
 
 function lockApp() {
+  authGeneration++;
+  cancelActiveRequests();
+  tokenTransport = null;
+  transportProbe = null;
+  transportProbeGeneration = null;
+  connectionState = "authRequired";
   TOKEN = "";
   clearSession();
   setDocTitle(null);
   document.body.classList.add("locked");
   $("#paircontrols").hidden = false;
   $("#connectmethods").hidden = true;
-  $("#pairtitle").textContent = "Verify this device";
-  $("#pairinstructions").textContent = "Enter the six-digit code shown by Toki on your Mac.";
+  $("#pairtitle").textContent = "Session expired";
+  $("#pairinstructions").textContent = "Enter the six-digit code shown by Toki on your Mac to reconnect.";
   setPairStatus("");
   setAgentListOpen(false);
+  closeModelPicker();
+  closeNewSession();
+  closeModelMirror();
+  pendingConfirmAction = null;
+  $("#confirm").hidden = true;
   $("#paircode").focus();
 }
 
@@ -232,16 +341,31 @@ function invalidLink(message) {
 }
 
 let started = false;
-let failCount = 0;
+let heartbeatInflight = null;
+let connectionEpoch = 0;
 
 function setConnected(ok) {
   if (ok) {
-    failCount = 0;
+    connectionState = "connected";
     $("#conn").hidden = true;
-    return;
+  } else if (!document.body.classList.contains("locked")) {
+    connectionState = "reconnecting";
+    $("#conn").hidden = false;
   }
+  updateComposer(agents.find(a => a.pid == current) || null);
+}
+
+function setOffline() {
   if (document.body.classList.contains("locked")) return;
-  if (++failCount >= 2) $("#conn").hidden = false;
+  connectionEpoch++;
+  cancelActiveRequests();
+  connectionState = "offline";
+  $("#conn").hidden = false;
+  updateComposer(agents.find(a => a.pid == current) || null);
+}
+
+function canPoll() {
+  return !!TOKEN && connectionState == "connected";
 }
 
 let usageOpen = false;
@@ -253,6 +377,97 @@ function usageClass(remaining) {
   if (remaining <= 0.2) return "low";
   if (remaining <= 0.35) return "warn";
   return "";
+}
+
+const USAGE_PROVIDER_MATCHES = {
+  claude: ["claudeCode", "claude", "anthropic"],
+  codex: ["codex", "chatgpt", "openai"],
+  opencode: ["openCode", "opencode"],
+  antigravity: ["antigravity"],
+  sarvam: ["sarvamCode", "sarvam"],
+  fx: ["fx"],
+  zed: ["zed"],
+};
+
+function usageAccountForAgent(accounts, agent) {
+  if (!Array.isArray(accounts) || !accounts.length) return null;
+  const pickLowest = list => {
+    const withRatio = list.filter(a => typeof a.remaining == "number");
+    return withRatio.length
+      ? withRatio.reduce((a, b) => (a.remaining <= b.remaining ? a : b))
+      : list[0];
+  };
+  const prefs = agent && agent.provider ? USAGE_PROVIDER_MATCHES[agent.provider] : null;
+  if (prefs) {
+    for (const p of prefs) {
+      const matches = accounts.filter(a => a && a.provider == p && !a.error);
+      if (matches.length) return pickLowest(matches);
+    }
+    for (const p of prefs) {
+      const matches = accounts.filter(a => a && a.provider == p);
+      if (matches.length) return pickLowest(matches);
+    }
+  }
+  return pickLowest(accounts);
+}
+
+function usagePillWindows(account, agent) {
+  const windows = account && Array.isArray(account.windows) ? account.windows : [];
+  const valid = windows.filter(w => w && typeof w.left == "number" && w.label);
+  if (!valid.length) return [];
+
+  const clamp = v => Math.max(0, Math.min(100, Math.round(v)));
+  const direct5 = valid.find(w => /^5h$/i.test(String(w.label).trim()));
+  const direct7 = valid.find(w => /^7d$/i.test(String(w.label).trim()));
+  if (direct5 || direct7) {
+    const out = [];
+    if (direct5) out.push({ tag: "5h", left: clamp(direct5.left) });
+    if (direct7) out.push({ tag: "7d", left: clamp(direct7.left) });
+    return out;
+  }
+
+  // Model-grouped windows (e.g. Antigravity: "Gemini Models 5h", "Gemini Models 7d").
+  const groups = new Map();
+  for (const w of valid) {
+    const m = String(w.label).trim().match(/^(.*?)\s+(5h|7d)$/i);
+    if (!m) continue;
+    const gname = m[1].trim();
+    const slot = m[2].toLowerCase();
+    if (!groups.has(gname)) groups.set(gname, { name: gname, w5: null, w7: null });
+    const g = groups.get(gname);
+    if (slot == "5h" && g.w5 == null) g.w5 = clamp(w.left);
+    if (slot == "7d" && g.w7 == null) g.w7 = clamp(w.left);
+  }
+  if (groups.size) {
+    const list = [...groups.values()];
+    const modelStr = agent && agent.model ? String(agent.model).toLowerCase() : "";
+    const tokens = modelStr.split(/[^a-z0-9]+/).filter(t => t.length >= 3 && /[a-z]/.test(t));
+    let chosen = null;
+    if (tokens.length) {
+      let bestScore = 0;
+      for (const g of list) {
+        const lower = g.name.toLowerCase();
+        const score = tokens.reduce((s, t) => s + (lower.includes(t) ? 1 : 0), 0);
+        if (score > bestScore) {
+          bestScore = score;
+          chosen = g;
+        }
+      }
+    }
+    if (!chosen) {
+      const bottleneck = g => Math.min(
+        g.w5 != null ? g.w5 : 100,
+        g.w7 != null ? g.w7 : 100
+      );
+      chosen = list.reduce((a, b) => (bottleneck(b) > bottleneck(a) ? b : a));
+    }
+    const out = [];
+    if (chosen.w5 != null) out.push({ tag: "5h", left: chosen.w5 });
+    if (chosen.w7 != null) out.push({ tag: "7d", left: chosen.w7 });
+    if (out.length) return out;
+  }
+
+  return [];
 }
 
 function resetExpiryLabel(iso) {
@@ -269,7 +484,8 @@ function resetRow(a) {
   if (count < 1) return "";
   const label = "Redeem reset (" + count + " available)" + resetExpiryLabel(a.resetExpiry);
   return '<button type="button" class="u-redeem" data-account="' +
-    escAttr(a.id) + '" aria-label="' + escAttr(label) + '" title="' + escAttr(label) + '">' +
+    escAttr(a.id) + '"' + (connectionState != "connected" ? " disabled" : "") +
+    ' aria-label="' + escAttr(label) + '" title="' + escAttr(label) + '">' +
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
     'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10a9 9 0 1 1 2.6 8.4M3 4v6h6"/></svg>' +
     '<span aria-hidden="true">' + count + '</span></button>';
@@ -285,7 +501,10 @@ async function redeemReset(accountID, button) {
   try {
     await api("/api/reset", { method: "POST", body: JSON.stringify({ id: accountID }) });
     setStatus("Reset sent to your Mac ✓", "success");
-    setTimeout(refreshUsage, 2500);
+    setTimeout(() => {
+      $("#usage")._usageMarkup = null;
+      refreshUsage();
+    }, 2500);
   } catch (e) {
     button.disabled = false;
     setStatus("Couldn’t redeem: " + e.message, "error");
@@ -337,10 +556,14 @@ function usageWindow(w) {
   }
   const pace = typeof w.deviation == "number" ? usagePaceText(w.deviation) : "";
   const detail = [w.label, left + "% left", pace, w.reset].filter(Boolean).join(" · ");
+  const meta = (pace || w.reset)
+    ? '<div class="u-w-meta"><span class="u-w-pace-txt' + (w.deviation > 0 ? " over" : "") + '">' +
+      esc(pace) + '</span><span class="u-w-reset">' + esc(w.reset || "") + "</span></div>"
+    : "";
   return '<div class="u-w" title="' + escAttr(detail) + '" aria-label="' + escAttr(detail) + '">' +
     '<div class="u-w-track"><span class="u-w-fill ' + usageWindowTint(used) + '" style="width:' + (100 - left) + '%"></span>' +
     markers + '</div><span class="u-w-label">' + esc(w.label) + '</span><span class="u-w-value">' +
-    left + '% left</span></div>';
+    left + '% left</span>' + meta + "</div>";
 }
 
 function renderUsage(data) {
@@ -354,69 +577,139 @@ function renderUsage(data) {
     return;
   }
   toggle.hidden = false;
+  const cur = (typeof agents != "undefined" && Array.isArray(agents))
+    ? agents.find(a => a.pid == current)
+    : null;
   const withRatio = accounts.filter(a => typeof a.remaining == "number");
   const lowest = withRatio.length
     ? withRatio.reduce((a, b) => (a.remaining <= b.remaining ? a : b))
     : accounts[0];
-  const lowestValue = typeof lowest.remaining == "number"
-    ? Math.round(lowest.remaining * 100) + "% left"
-    : (lowest.value || lowest.primary || "");
+  const focus = (typeof usageAccountForAgent == "function" && usageAccountForAgent(accounts, cur)) || lowest;
+  const pillWins = typeof usagePillWindows == "function" ? usagePillWindows(focus, cur) : [];
+  const focusValue = pillWins.length
+    ? pillWins.map(w => w.tag + " " + w.left + "%").join(" · ")
+    : (typeof focus.remaining == "number"
+      ? Math.round(focus.remaining * 100) + "% left"
+      : (focus.value || focus.primary || ""));
   const summary = accounts.length > 1
-    ? plainTitle(lowest.name) + " " + lowestValue + " · " + accounts.length + " accounts"
-    : plainTitle(lowest.name) + " " + lowestValue;
+    ? plainTitle(focus.name) + " " + focusValue + " · " + accounts.length + " accounts"
+    : plainTitle(focus.name) + " " + focusValue;
   const stale = !!(data && data.stale);
   $("#usagesummary").textContent = "Account quota · " + summary + (stale ? " · may be out of date" : "");
+  toggle.title = plainTitle(focus.name) + (focusValue ? " · " + focusValue : "");
+  const pill = $("#usagepill");
+  if (pill) {
+    if (pillWins.length) {
+      pill.classList.toggle("stacked", pillWins.length > 1);
+      pill.innerHTML = pillWins.map(w => {
+        const cls = usageClass(w.left / 100);
+        return '<span class="u-p-row' + (cls ? " " + cls : "") + '">' +
+          '<span class="u-p-k">' + esc(w.tag) + '</span>' +
+          '<span class="u-p-v">' + w.left + "%</span></span>";
+      }).join("");
+    } else {
+      pill.classList.remove("stacked");
+      pill.textContent = typeof focus.remaining == "number"
+        ? Math.round(focus.remaining * 100) + "%"
+        : (focus.value || "Quota");
+    }
+  }
+  const effectiveRatio = pillWins.length
+    ? Math.min(...pillWins.map(w => w.left / 100))
+    : (typeof focus.remaining == "number" ? focus.remaining : null);
+  const band = effectiveRatio != null ? usageClass(effectiveRatio) : "";
+  toggle.classList.toggle("warn", band == "warn");
+  toggle.classList.toggle("low", band == "low");
   toggle.classList.toggle("stale", stale);
   toggle.setAttribute("aria-expanded", usageOpen ? "true" : "false");
   panel.hidden = !usageOpen;
   if (!usageOpen) return;
 
-  panel.innerHTML = '<p class="u-scope">Provider account usage, shared across sessions.</p>' + accounts.map(a => {
+  const ordered = focus && accounts.length > 1
+    ? [focus, ...accounts.filter(a => a !== focus)]
+    : accounts;
+  const markup = '<p class="u-scope">Provider account usage, shared across sessions.</p>' + ordered.map(a => {
+    const activeCls = (focus && a === focus && cur && accounts.length > 1) ? " active" : "";
     if (Array.isArray(a.windows) && a.windows.length) {
-      return '<div class="u-windows' + (a.error ? " err" : "") + '" data-testid="UsageWindows"><div class="u-w-name">' +
+      return '<div class="u-windows' + (a.error ? " err" : "") + activeCls + '" data-testid="UsageWindows"><div class="u-w-name">' +
         '<span class="u-provider-title">' + dispTitle(a.name) + "</span>" + resetRow(a) + "</div>" +
         a.windows.map(usageWindow).join("") + "</div>";
     }
     const name = '<span class="u-name">' + dispTitle(a.name) + "</span>";
     if (typeof a.remaining != "number") {
-      return '<div class="u-row' + (a.error ? " err" : "") + '">' + name + resetRow(a) +
+      return '<div class="u-row' + (a.error ? " err" : "") + activeCls + '">' + name + resetRow(a) +
         '<span class="u-track"></span><span class="u-value">' +
         esc(a.value || a.primary || "") + "</span></div>";
     }
     const pct = Math.max(0, Math.min(100, Math.round(a.remaining * 100)));
-    return '<div class="u-row' + (a.error ? " err" : "") + '">' + name + resetRow(a) +
+    return '<div class="u-row' + (a.error ? " err" : "") + activeCls + '">' + name + resetRow(a) +
       '<span class="u-track"><span class="u-fill ' + usageClass(a.remaining) +
       '" style="width:' + pct + '%"></span></span>' +
       '<span class="u-value">' + pct + "% left</span></div>";
   }).join("") + (data.stale
     ? '<div class="u-stale">Toki stopped sending updates, so this may be out of date.</div>'
     : "");
+  if (panel._usageMarkup != markup) {
+    panel.innerHTML = markup;
+    panel._usageMarkup = markup;
+  }
 }
 
 async function refreshUsage() {
-  renderUsage(await api("/api/usage"));
+  const generation = authGeneration;
+  const data = await api("/api/usage");
+  if (generation != authGeneration || !TOKEN) return;
+  renderUsage(data);
 }
 
 function pollUsage() {
-  if (TOKEN) refreshUsage().then(() => setConnected(true), () => {});
+  if (canPoll()) refreshUsage().catch(() => {});
 }
 
 function pollAgents() {
-  if (TOKEN) refreshAgents().then(() => setConnected(true), () => setConnected(false));
+  heartbeat();
 }
 
 function pollLog() {
-  if (TOKEN) refreshLog().then(() => setConnected(true), () => setConnected(false));
+  if (canPoll()) refreshLog().catch(() => {});
+}
+
+function heartbeat() {
+  if (!TOKEN || connectionState == "authRequired") {
+    return Promise.resolve(false);
+  }
+  if (heartbeatInflight) return heartbeatInflight;
+  const generation = authGeneration;
+  const epoch = connectionEpoch;
+  const wasConnected = connectionState == "connected";
+  heartbeatInflight = (async () => {
+    try {
+      const valid = await refreshAgents({ heartbeat: true, generation });
+      if (!valid || generation != authGeneration || epoch != connectionEpoch || !TOKEN) return false;
+      setConnected(true);
+      refreshLog().catch(() => {});
+      if (!wasConnected) refreshUsage().catch(() => {});
+      return true;
+    } catch (error) {
+      if (generation == authGeneration && epoch == connectionEpoch && TOKEN) setConnected(false);
+      return false;
+    } finally {
+      heartbeatInflight = null;
+    }
+  })();
+  return heartbeatInflight;
 }
 
 function startApp() {
   document.body.classList.remove("locked");
   updateAlertsButton();
-  if (started) return;
+  if (started) {
+    heartbeat();
+    return;
+  }
   started = true;
-  pollAgents();
-  pollLog();
-  pollUsage();
+  connectionState = navigator.onLine === false ? "offline" : "reconnecting";
+  heartbeat();
   setInterval(pollAgents, 4000);
   setInterval(pollLog, 2500);
   setInterval(pollUsage, 20000);
@@ -439,40 +732,91 @@ $("#usage").addEventListener("click", e => {
 // Backgrounded tabs throttle timers; refresh immediately on return.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState != "visible" || !started || !TOKEN) return;
-  pollAgents();
-  pollLog();
-  pollUsage();
+  heartbeat();
 });
+
+window.addEventListener("offline", () => {
+  if (started && TOKEN) setOffline();
+});
+
+window.addEventListener("online", () => {
+  if (!started || !TOKEN) return;
+  connectionEpoch++;
+  connectionState = "reconnecting";
+  heartbeat();
+});
+
+function syncOtpCells() {
+  const wrap = $("#otpwrap");
+  const input = $("#paircode");
+  if (!wrap || !input) return;
+  const digits = input.value.replace(/\D/g, "").slice(0, 6);
+  const formatted = digits.length > 3 ? digits.slice(0, 3) + " " + digits.slice(3) : digits;
+  if (input.value !== formatted) input.value = formatted;
+  const focused = document.activeElement === input;
+  const activeIdx = focused ? Math.min(digits.length, 5) : -1;
+  wrap.querySelectorAll(".otp-cell").forEach((cell, i) => {
+    cell.textContent = digits[i] || "";
+    cell.classList.toggle("filled", i < digits.length);
+    cell.classList.toggle("active", i === activeIdx);
+  });
+}
 
 function setPairStatus(message, invalidField = null) {
   $("#pairstatus").textContent = message;
   for (const id of ["paircode", "manualhost", "manualtoken"]) {
     $("#" + id).setAttribute("aria-invalid", String(id == invalidField));
   }
+  const wrap = $("#otpwrap");
+  if (wrap) wrap.classList.toggle("invalid", invalidField == "paircode");
   if (invalidField) $("#" + invalidField).focus();
 }
 
+let otpAutoTimer = null;
+let pairingInflight = false;
 for (const id of ["paircode", "manualhost", "manualtoken"]) {
   $("#" + id).addEventListener("input", () => {
     if ($("#" + id).getAttribute("aria-invalid") == "true") setPairStatus("");
+    if (id == "paircode") {
+      syncOtpCells();
+      clearTimeout(otpAutoTimer);
+      const digits = $("#paircode").value.replace(/\D/g, "");
+      if (digits.length === 6 && !pairingInflight) {
+        otpAutoTimer = setTimeout(() => {
+          otpAutoTimer = null;
+          if (!pairingInflight && $("#paircode").value.replace(/\D/g, "").length === 6) {
+            $("#pairform").requestSubmit ? $("#pairform").requestSubmit() : $("#pairform").dispatchEvent(new Event("submit", { cancelable: true }));
+          }
+        }, 120);
+      }
+    }
   });
 }
+$("#paircode").addEventListener("focus", syncOtpCells);
+$("#paircode").addEventListener("blur", syncOtpCells);
+syncOtpCells();
 
 $("#pairform").addEventListener("submit", async e => {
   e.preventDefault();
+  clearTimeout(otpAutoTimer);
+  otpAutoTimer = null;
+  if (pairingInflight) return;
   const code = $("#paircode").value.replace(/\s/g, "");
   if (!/^\d{6}$/.test(code)) {
     setPairStatus("Enter all six digits.", "paircode");
     return;
   }
+  pairingInflight = true;
   setPairStatus("Verifying\u2026");
+  const scope = requestScope(MUTATION_TIMEOUT_MS);
   try {
-    const r = await fetch(API_BASE + "/api/pair?token=" + encodeURIComponent(LINK_TOKEN), {
+    const r = await requestDeadline(() => fetch(API_BASE + "/api/pair?token=" + encodeURIComponent(LINK_TOKEN), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code }),
-    });
-    const body = await r.json();
+      signal: scope.signal,
+    }), scope);
+    const body = await requestDeadline(() => r.json(), scope);
     if (!r.ok) {
       if (body.error == "bad link token") {
         invalidLink("This Remote Control link is invalid or expired. Open Connect in Toki and use its latest link.");
@@ -486,12 +830,21 @@ $("#pairform").addEventListener("submit", async e => {
       throw new Error(body.error || "verification failed");
     }
     TOKEN = body.token;
+    authGeneration++;
+    cancelActiveRequests();
+    tokenTransport = null;
+    transportProbe = null;
+    transportProbeGeneration = null;
+    connectionState = "reconnecting";
     saveSession(TOKEN, body.expiresIn);
     setPairStatus("");
     startApp();
   } catch (err) {
     feedback("error");
     setPairStatus(err.message);
+  } finally {
+    scope.close();
+    pairingInflight = false;
   }
 });
 
@@ -519,11 +872,16 @@ const LOGOS = {
   zed: '<svg class="plogo" viewBox="0 0 90 90" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M8.4375 5.625C6.8842 5.625 5.625 6.8842 5.625 8.4375V70.3125H0V8.4375C0 3.7776 3.7776 0 8.4375 0H83.7925C87.551 0 89.4333 4.5442 86.7756 7.20186L40.3642 53.6133H53.4375V47.8125H59.0625V55.0195C59.0625 57.3495 57.1737 59.2383 54.8438 59.2383H34.7392L25.0712 68.9062H68.9062V33.75H74.5312V68.9062C74.5312 72.0128 72.0128 74.5312 68.9062 74.5312H19.4462L9.60248 84.375H81.5625C83.1158 84.375 84.375 83.1158 84.375 81.5625V19.6875H90V81.5625C90 86.2224 86.2224 90 81.5625 90H6.20749C2.44898 90 0.566723 85.4558 3.22438 82.7981L49.46 36.5625H36.5625V42.1875H30.9375V35.1562C30.9375 32.8263 32.8263 30.9375 35.1562 30.9375H55.085L64.9288 21.0938H21.0938V56.25H15.4688V21.0938C15.4688 17.9871 17.9871 15.4688 21.0938 15.4688H70.5538L80.3975 5.625H8.4375Z"/></svg>',
 };
 
+let logoUid = 0;
+
 function providerLogo(p) {
   if (p == "claude" || p == "claudeCode" || p == "anthropic") return LOGOS.claude;
   if (p == "codex" || p == "openai" || p == "chatgpt") return LOGOS.codex;
   if (p == "opencode" || p == "openCode") return LOGOS.opencode;
-  if (p == "antigravity") return LOGOS.antigravity;
+  if (p == "antigravity") {
+    const id = ++logoUid;
+    return LOGOS.antigravity.replace(/\b(agshape|agleft|agright|agblend|agmask)\b/g, "$1_" + id);
+  }
   if (p == "fx") return LOGOS.fx;
   if (p == "sarvam" || p == "sarvamCode") return LOGOS.sarvam;
   if (p == "zed") return LOGOS.zed;
@@ -547,7 +905,15 @@ function shortModel(m) {
   return String(m).split("/").pop().replace(/^claude-/, "");
 }
 
-function agentRow(a) {
+function agentStatusKind(a) {
+  if (!a) return "readonly";
+  if (a.attention) return "attention";
+  if (!a.writable) return "readonly";
+  if (a.pid == current && (awaitingReply || Object.keys(toolNodes).length > 0)) return "working";
+  return "ready";
+}
+
+function agentRow(a, opts = {}) {
   let path = dispPath(a.path);
   if (a.worktree && a.branch) {
     if (a.worktree !== a.path) {
@@ -559,17 +925,29 @@ function agentRow(a) {
     path += " (" + esc(a.branch) + ")";
   }
   const model = a.model ? '<span class="tm">' + esc(shortModel(a.model)) + "</span>" : "";
-  const dot = a.attention ? '<span class="dot">\u25cf</span>' : "";
-  return providerLogo(a.provider) +
+  const statusKind = agentStatusKind(a);
+  const statusDot = '<span class="astatus ' + statusKind + '" aria-hidden="true"></span>';
+  const attChip = opts.inList && a.attention
+    ? '<span class="att-chip' + (a.attention.kind == "question" ? " q" : "") + '">' +
+      (a.attention.kind == "question" ? "Asking" : "Approve") + "</span>"
+    : "";
+  const term = a.terminal ? '<span class="tterm">' + esc(a.terminal) + "</span>" : "";
+  const topBadges = opts.inList ? model : term;
+  const subRow = opts.inList
+    ? ((term || path) ? '<span class="tp-row">' + term + (path ? '<span class="tp">' + path + "</span>" : "") + "</span>" : "")
+    : (path ? '<span class="tp">' + path + "</span>" : "");
+  return statusDot + providerLogo(a.provider) +
     '<span class="t">' +
-    '<span class="tl">' + dot + '<span class="ttl">' + dispTitle(a.title) + "</span>" + model + "</span>" +
-    (path ? '<span class="tp">' + path + "</span>" : "") +
-    "</span>";
+    '<span class="tl"><span class="ttl">' + dispTitle(a.title) + "</span>" + topBadges + "</span>" +
+    subRow +
+    "</span>" + attChip;
 }
 
 const DEFAULT_TITLE = "Toki Remote Control";
 
 function setDocTitle(agent) {
+  const pill = $("#machinepill");
+  if (pill) pill.textContent = agent && agent.machine ? agent.machine : "";
   if (!agent) {
     document.title = DEFAULT_TITLE;
     return;
@@ -594,10 +972,12 @@ function sizeAgentList() {
 }
 
 function setAgentListOpen(open, focusSelection = false) {
-  open = open && agents.length > 0;
+  open = !!open;
   const dd = $("#dd");
   dd.classList.toggle("open", open);
   $("#ddbtn").setAttribute("aria-expanded", String(open));
+  const bd = $("#ddbackdrop");
+  if (bd) bd.hidden = !open;
   if (!open) return;
   sizeAgentList();
   // With many agents the current one can start out below the fold.
@@ -605,6 +985,12 @@ function setAgentListOpen(open, focusSelection = false) {
   if (sel) {
     if (focusSelection) sel.focus({ preventScroll: true });
     sel.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  if (focusSelection) {
+    const newWrap = $("#drawernew");
+    const fallback = (newWrap && !newWrap.hidden && $("#drawernewbtn")) || $("#home") || $("#ddclosebtn");
+    if (fallback && fallback.focus) fallback.focus({ preventScroll: true });
   }
 }
 
@@ -618,7 +1004,38 @@ function handleAgentPickerKeydown(e) {
     return;
   }
   if (e.key == "Tab" && open) {
-    // Focus the trigger before hiding its options so Safari keeps a valid tab-order origin.
+    // Allow Tab / Shift-Tab to traverse every control inside the drawer (Close, New session,
+    // session rows, per-row Close buttons, and Disconnect) before returning focus to #ddbtn.
+    const drawer = $("#dddrawer");
+    if (drawer && drawer.querySelectorAll) {
+      const focusables = Array.from(drawer.querySelectorAll("button")).filter(el => {
+        if (el.hidden || el.disabled) return false;
+        if (el.id == "drawernewbtn" && $("#drawernew") && $("#drawernew").hidden) return false;
+        return true;
+      });
+      if (focusables.length) {
+        const idx = focusables.indexOf(document.activeElement);
+        if (!e.shiftKey) {
+          if (idx == -1) {
+            e.preventDefault();
+            focusables[0].focus();
+            return;
+          }
+          if (idx < focusables.length - 1) {
+            e.preventDefault();
+            focusables[idx + 1].focus();
+            return;
+          }
+        } else {
+          if (idx > 0) {
+            e.preventDefault();
+            focusables[idx - 1].focus();
+            return;
+          }
+        }
+      }
+    }
+    // Leaving the drawer: focus the trigger before hiding so Safari keeps a valid tab-order origin.
     setAgentListOpen(false);
     $("#ddbtn").focus();
     if (e.shiftKey) e.preventDefault();
@@ -640,30 +1057,72 @@ function handleAgentPickerKeydown(e) {
 }
 
 function renderAgents() {
+  const ham = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>';
   const btn = $("#ddbtn");
+  const head = $("#sessionhead");
   const list = $("#ddlist");
-  const focusedPID = list.contains(document.activeElement) ? document.activeElement.dataset.pid : null;
+  const jump = $("#attentionjump");
+  const newWrap = $("#drawernew");
+  const activeEl = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusedClosePID = activeEl && activeEl.dataset ? (activeEl.dataset.closePid || null) : null;
+  const focusedPID = activeEl && activeEl.dataset ? (activeEl.dataset.pid || focusedClosePID) : null;
+  const canSpawn = typeof spawnSupported != "undefined" && spawnSupported;
+  if (newWrap) newWrap.hidden = !canSpawn;
   if (!agents.length) {
-    btn.innerHTML = '<span class="t">no agents found</span>';
-    btn.setAttribute("aria-label", "No active agents");
+    btn.innerHTML = ham;
+    btn.setAttribute("aria-label", "Open sessions menu");
+    if (head) head.innerHTML = '<span class="t"><span class="ttl">No active agents</span></span>';
     list.innerHTML = "";
-    setAgentListOpen(false);
-    if (focusedPID) btn.focus();
+    // Keep the drawer openable (and open if opened) so Disconnect remains reachable even with 0 agents.
+    if (focusedPID) {
+      const fallback = ($("#dd").classList.contains("open") && $("#home")) || btn;
+      fallback.focus();
+    }
+    if (jump) jump.hidden = true;
     updateComposer(null);
     setDocTitle(null);
+    if (typeof renderEmptyState == "function") renderEmptyState();
     return;
   }
-  const cur = agents.find(a => a.pid == current) || agents[0];
-  btn.innerHTML = agentRow(cur) + '<span class="caret">\u25be</span>';
-  btn.setAttribute("aria-label", "Choose agent: " + plainTitle(cur.title));
+  const cur = agents.find(a => a.pid == current) || (current == null ? agents[0] : null);
+  const otherWaiting = agents.filter(a => a.pid != current && a.attention);
+  const attBadge = otherWaiting.length
+    ? '<span class="att-badge" aria-label="' + otherWaiting.length + ' waiting">' + otherWaiting.length + "</span>"
+    : "";
+  btn.innerHTML = ham + attBadge;
+  btn.setAttribute("aria-label", otherWaiting.length ? "Open sessions (" + otherWaiting.length + " waiting)" : "Open sessions");
+  if (head) head.innerHTML = cur ? agentRow(cur)
+    : '<span class="t"><span class="ttl">Selected session unavailable</span></span>';
+  if (jump) {
+    if (otherWaiting.length) {
+      const next = otherWaiting[0];
+      const why = next.attention.kind == "question" ? "is asking a question" : "needs approval";
+      const more = otherWaiting.length > 1 ? " (+" + (otherWaiting.length - 1) + " more)" : "";
+      jump.hidden = false;
+      jump.dataset.pid = String(next.pid);
+      jump.innerHTML = '<span>' + dispTitle(next.title) + " " + why + more + '</span><span class="aj-cta">Jump</span>';
+    } else {
+      jump.hidden = true;
+    }
+  }
   updateComposer(cur);
   setDocTitle(cur);
+  if (typeof renderUsage == "function" && typeof lastUsage != "undefined" && lastUsage) renderUsage(lastUsage);
   // The server sorts writable agents first, making read-only agents one contiguous group.
   list.innerHTML = agents.map((a, i) => {
     const startsReadOnly = !a.writable && (i == 0 || agents[i - 1].writable);
+    const needs = a.attention ? " needs" : "";
+    const sel = a.pid == current ? " sel" : "";
+    const closeBtn = a.close
+      ? '<button type="button" class="ddclose" data-close-pid="' + escAttr(a.pid) +
+        '"' + (connectionState != "connected" ? " disabled" : "") +
+        ' aria-label="Close session: ' + escAttr(plainTitle(a.title)) + '" title="Close session">&#10005;</button>'
+      : "";
     return (startsReadOnly ? '<div class="ddgroup">Read-only</div>' : "") +
+      '<div class="ddrow' + sel + needs + '">' +
       '<button type="button" role="option" tabindex="-1" aria-selected="' + (a.pid == current) +
-      '" class="dditem' + (a.pid == current ? " sel" : "") + '" data-pid="' + escAttr(a.pid) + '">' + agentRow(a) + "</button>";
+      '" class="dditem' + sel + '" data-pid="' + escAttr(a.pid) + '">' +
+      agentRow(a, { inList: true }) + "</button>" + closeBtn + "</div>";
   }).join("");
   list.querySelectorAll(".dditem").forEach(el => el.onclick = ev => {
     ev.stopPropagation();
@@ -673,17 +1132,24 @@ function renderAgents() {
       return;
     }
     current = +el.dataset.pid;
+    if (typeof loadingLog != "undefined") loadingLog = true;
     resetTranscript();
     clearPendingImage();  // Attachments are agent-scoped.
+    if (typeof restoreHeldPromptFor == "function") restoreHeldPromptFor(current);
     setAgentListOpen(false);
     renderAgents();
+    if (typeof renderAttention == "function") renderAttention(agents.find(x => x.pid == current));
     btn.focus();
     refreshLog();
   });
-  // Polls replace option nodes. Keep keyboard focus on the same session, or on the selected one
-  // if that session has ended, without stealing focus from the composer or another control.
+  // Polls replace option nodes. Keep keyboard focus on the same session row (or its close button),
+  // or on the selected one if that session has ended, without stealing focus from other controls.
   if (focusedPID && $("#dd").classList.contains("open")) {
-    const item = Array.from(list.querySelectorAll(".dditem")).find(el => el.dataset.pid == focusedPID)
+    const closeEl = focusedClosePID
+      ? Array.from(list.querySelectorAll(".ddclose")).find(el => el.dataset && el.dataset.closePid == focusedClosePID)
+      : null;
+    const item = closeEl
+      || Array.from(list.querySelectorAll(".dditem")).find(el => el.dataset.pid == focusedPID)
       || list.querySelector(".dditem.sel");
     if (item) item.focus({ preventScroll: true });
   }
@@ -747,7 +1213,8 @@ function renderT3Open(agent) {
 
 function updateComposer(agent) {
   const writable = !!(agent && agent.writable);
-  const enabled = writable && !sending && !uploading;
+  const enabled = writable && !sending && !uploading &&
+    connectionState == "connected";
   $("#readonly").style.display = agent && !writable ? "block" : "none";
   renderT3Open(agent);
   // Hosted UI versions can be newer than the server; gate uploads on its capability flag.
@@ -757,12 +1224,31 @@ function updateComposer(agent) {
   const canMirror = writable && agent && agent.screen;
   $("#model").hidden = !(canMirror && MODEL_COMMANDS[agent.provider]);
   $("#screen").hidden = !canMirror;
+  const modelLabel = $("#modellabel");
+  if (modelLabel) {
+    modelLabel.textContent = agent && agent.model ? shortModel(agent.model) : "Model";
+  }
+  const supportedKeys = Array.isArray(agent && agent.keys) ? agent.keys : [];
+  const ctrlc = $("#keyctrlc");
+  if (ctrlc) ctrlc.hidden = !supportedKeys.includes("ctrl_c");
+  const shifttab = $("#keyshifttab");
+  if (shifttab) shifttab.hidden = !supportedKeys.includes("shift_tab");
   if (!writable || (modelMirror && (!agent || modelMirror.pid != agent.pid))) closeModelMirror();
   document.querySelectorAll("footer button,footer input,footer textarea").forEach(el => {
-    // Layout and mirror dismissal do not deliver terminal input and remain available during a send.
-    if (["terminaltoggle", "expand", "modelclose"].includes(el.id)) el.disabled = false;
+    // Layout and mirror toggling do not deliver terminal input and remain available during a send.
+    if (["terminaltoggle", "expand", "modelrefresh", "helduse", "helddismiss"].includes(el.id)) el.disabled = false;
+    else if (el.id == "screen") el.disabled = !(canMirror || modelMirror);
     else el.disabled = !enabled;
   });
+  const networkEnabled = connectionState == "connected";
+  for (const id of ["drawernewbtn", "nsstart"]) {
+    const el = $("#" + id);
+    if (el) el.disabled = !networkEnabled;
+  }
+  document.querySelectorAll(".ddclose,.u-redeem").forEach(el => {
+    el.disabled = !networkEnabled;
+  });
+  renderHeldPromptBar(agent ? agent.pid : null);
   // The avatar names who the reply is going to, which the placeholder alone never did once
   // more than one agent was running.
   $("#composeravatar").innerHTML = agent ? providerLogo(agent.provider) : "";
@@ -792,15 +1278,16 @@ function setClearArmed(on) {
   const b = $("#clear");
   b.classList.toggle("armed", on);
   b.setAttribute("aria-label", on ? "Tap again to clear the agent\u2019s context" : "Clear the agent\u2019s context");
-  b.title = on ? "Tap again to clear" : "Clear the agent\u2019s context (/clear)";
+  b.title = on ? "Tap again to clear" : "Clear context (/clear)";
   clearTimeout(clearTimer);
   if (on) clearTimer = setTimeout(() => setClearArmed(false), 5000);
+  else if ($("#status") && $("#status").classList.contains("dismissible")) setStatus("", "");
 }
 
 function clearContext() {
   if (!clearArmed) {
     setClearArmed(true);
-    setStatus("Tap again to clear this agent\u2019s context.", "");
+    setStatus("Tap again to clear this agent\u2019s context.", "", () => setClearArmed(false), "Cancel clear context");
     statusTimer = setTimeout(() => setStatus("", ""), 5000);
     return;
   }
@@ -914,29 +1401,35 @@ async function refreshModelMirror() {
   }
 }
 
-function openMirror(agent, label, opening, delay) {
+function openMirror(agent, label, opening, delay, showKeys = true) {
   if (!agent) return;
   closeModelMirror();
-  modelMirror = { pid: agent.pid, inflight: false };
+  const openedKeys = !!(showKeys && $("#terminalkeys").hidden);
+  modelMirror = { pid: agent.pid, inflight: false, openedKeys };
   $("#mmlabel").textContent = label;
   $("#modelmirror").hidden = false;
   $("#modelscreen").textContent = opening;
-  setTerminalControlsOpen(true);
+  const screen = $("#screen");
+  if (screen) screen.setAttribute("aria-pressed", "true");
+  const msg = $("#msg");
+  if (msg && msg.blur) msg.blur();
+  if (showKeys) setTerminalControlsOpen(true);
   modelMirror.timer = setTimeout(refreshModelMirror, delay);
 }
 
-// Mirror whatever the agent's terminal is already showing, for any app -- no command sent, so the
-// phone can watch and drive an arbitrary picker or prompt with the key footer.
+// Mirror whatever the agent's terminal is already showing, without forcing the terminal keypad
+// open (users can tap the keypad icon in the toolbar whenever they want to send navigation keys).
 function openScreenMirror(agent) {
-  openMirror(agent, "Live terminal: drive it with the keys below", "Reading the screen…", 250);
+  openMirror(agent, "Live terminal", "Reading the screen…", 250, false);
 }
 
 function openCommandMirror(agent, cmd, label) {
   if (!agent || !cmd) return;
   // Fire the command in the CLI's own TUI, then mirror whatever it draws -- a picker, /usage
   // output, /help -- and let the key footer drive it, rather than sending it as a reply.
-  send({ text: cmd });
-  openMirror(agent, label, "Opening " + cmd + "…", 450);
+  const result = send({ text: cmd }, agent.pid);
+  openMirror(agent, label, "Opening " + cmd + "…", 450, true);
+  return result;
 }
 
 function openModelMirror(agent) {
@@ -947,9 +1440,13 @@ function openModelMirror(agent) {
 
 function closeModelMirror() {
   if (!modelMirror) return;
+  const shouldCloseKeys = modelMirror.openedKeys;
   clearTimeout(modelMirror.timer);
   modelMirror = null;
   $("#modelmirror").hidden = true;
+  const screen = $("#screen");
+  if (screen) screen.setAttribute("aria-pressed", "false");
+  if (shouldCloseKeys) setTerminalControlsOpen(false);
 }
 
 function setTerminalControlsOpen(open) {
@@ -1011,21 +1508,296 @@ function updateAlertsButton() {
   $("#enablealerts").hidden = !("Notification" in window) || Notification.permission != "default" || !TOKEN;
 }
 
-async function refreshAgents() {
-  agents = await api("/api/agents");
-  const prev = current;
-  notifyAttention(agents);
-  if (agents.length && !agents.some(a => a.pid == prev)) {
-    current = agents[0].pid;
-    resetTranscript();
-    clearPendingImage();  // Attachments are agent-scoped.
+const PREFS_KEY = "toki-rc-prefs";
+function loadPrefs() {
+  try {
+    return JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") || {};
+  } catch (e) {
+    return {};
   }
-  renderAgents();
-  renderAttention(agents.find(x => x.pid == current));
+}
+function savePrefs(patch) {
+  const next = Object.assign(loadPrefs(), patch);
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+  } catch (e) {}
+  return next;
 }
 
-// Persist picker selections across polls until the pending question changes.
+let spawnSupported = false;
+let spawnProbe = null;
+let agentsRequestSequence = 0;
+let spawnOptionsCache = null;
+let pendingSpawnLaunch = null;
+let savedSpawnPrompt = "";
+let savedSpawnPrompts = [];
+let heldSessionPrompts = new Map();
+let heldBarSig = null;
+
+function hasComposerText() {
+  const msg = $("#msg");
+  return !!(msg && msg.value && msg.value.trim());
+}
+
+function hasComposerDraft() {
+  return hasComposerText() || !!(typeof pendingImage != "undefined" && pendingImage);
+}
+
+function queueSavedSpawnPrompt(prompt, notify = false) {
+  const clean = (prompt || "").trim();
+  if (!clean) return;
+  if (!savedSpawnPrompts.includes(clean)) savedSpawnPrompts.push(clean);
+  savedSpawnPrompt = savedSpawnPrompts[0] || "";
+  if (notify) {
+    setStatus("Session closed before its launch prompt was used \u2014 saved in + New session.", "", () => {});
+    statusTimer = setTimeout(() => setStatus("", ""), 10000);
+  }
+}
+
+function consumeSavedSpawnPrompt() {
+  if (savedSpawnPrompts.length) savedSpawnPrompts.shift();
+  savedSpawnPrompt = savedSpawnPrompts[0] || "";
+}
+
+function renderHeldPromptBar(pid = current) {
+  const bar = $("#heldprompt");
+  if (!bar) return;
+  const held = pid != null ? heldSessionPrompts.get(pid) : null;
+  if (!held || !held.prompt) {
+    if (heldBarSig !== null) {
+      heldBarSig = null;
+      bar.hidden = true;
+      bar.innerHTML = "";
+    }
+    return;
+  }
+  const hasText = hasComposerText();
+  const masked = !!(typeof privacyMode != "undefined" && privacyMode);
+  const sig = pid + "\0" + held.prompt + "\0" + (hasText ? 1 : 0) + "\0" + (masked ? 1 : 0);
+  if (heldBarSig === sig) return;
+  heldBarSig = sig;
+  const preview = (masked && typeof maskText == "function") ? maskText(held.prompt) : held.prompt;
+  bar.hidden = false;
+  bar.innerHTML =
+    '<div class="hp-body">' +
+      '<span class="hp-lbl">Held launch prompt</span>' +
+      '<span class="hp-txt">' + esc(preview) + '</span>' +
+    '</div>' +
+    '<button type="button" id="helduse" class="hp-act">' + (hasText ? "Swap draft" : "Use prompt") + '</button>' +
+    '<button type="button" id="helddismiss" class="hp-x" aria-label="Dismiss held launch prompt" title="Dismiss held launch prompt">&#10005;</button>';
+  const useBtn = bar.querySelector("#helduse");
+  if (useBtn) {
+    useBtn.onclick = e => {
+      e.stopPropagation();
+      feedback("tap");
+      const entry = heldSessionPrompts.get(pid);
+      if (!entry || current != pid) return;
+      const msg = $("#msg");
+      const prevText = msg ? (msg.value || "") : "";
+      if (prevText.trim()) {
+        heldSessionPrompts.set(pid, Object.assign({}, entry, { prompt: prevText }));
+      } else {
+        heldSessionPrompts.delete(pid);
+      }
+      if (msg) {
+        msg.value = entry.prompt;
+        composerRevision++;
+        if (typeof resizeComposer == "function") resizeComposer();
+        if (msg.focus) msg.focus();
+      }
+      renderHeldPromptBar(pid);
+    };
+  }
+  const xBtn = bar.querySelector("#helddismiss");
+  if (xBtn) {
+    xBtn.onclick = e => {
+      e.stopPropagation();
+      feedback("tap");
+      heldSessionPrompts.delete(pid);
+      renderHeldPromptBar(pid);
+    };
+  }
+}
+
+function restoreHeldPromptFor(pid) {
+  const held = pid != null ? heldSessionPrompts.get(pid) : null;
+  const msg = $("#msg");
+  if (held && held.prompt && msg && !hasComposerDraft()) {
+    heldSessionPrompts.delete(pid);
+    msg.value = held.prompt;
+    composerRevision++;
+    if (typeof resizeComposer == "function") resizeComposer();
+  }
+  renderHeldPromptBar(pid);
+}
+
+function findStartupHandoff(meta, excludePid) {
+  if (!meta || !meta.tty || (Date.now() - meta.at > 60000)) return null;
+  return agents.find(a =>
+    a.pid != excludePid &&
+    a.tty == meta.tty &&
+    a.provider == meta.provider &&
+    (!meta.cwd || a.cwd == meta.cwd) &&
+    !heldSessionPrompts.has(a.pid)
+  ) || null;
+}
+
+async function fetchSpawnOptions(dir = "") {
+  const generation = authGeneration;
+  const qs = dir ? "?dir=" + encodeURIComponent(dir) : "";
+  const data = await api("/api/spawn/options" + qs);
+  if (generation != authGeneration) throw new Error("Stale session");
+  spawnSupported = true;
+  if (!dir) spawnOptionsCache = data;
+  return data;
+}
+
+async function probeSpawnSupport() {
+  if (!spawnProbe || spawnProbe.generation != authGeneration) {
+    spawnProbe = { generation: authGeneration, pending: false, done: false, retryAt: 0 };
+  }
+  const probe = spawnProbe;
+  if (spawnSupported || probe.pending || probe.done || Date.now() < probe.retryAt) return;
+  probe.pending = true;
+  try {
+    await fetchSpawnOptions();
+    if (probe.generation == authGeneration) renderAgents();
+  } catch (e) {
+    probe.done = e.status == 404 || e.status == 405;
+    probe.retryAt = Date.now() + 5000;
+  } finally {
+    probe.pending = false;
+  }
+}
+
+async function refreshAgents(options = {}) {
+  const sequence = ++agentsRequestSequence;
+  const generation = options.generation == null ? authGeneration : options.generation;
+  const requestToken = TOKEN;
+  const result = await api("/api/agents", options.heartbeat ? {
+    __heartbeat: true,
+    __timeout: HEARTBEAT_TIMEOUT_MS,
+  } : undefined);
+  if (generation != authGeneration || requestToken != TOKEN || sequence != agentsRequestSequence) return false;
+  if (!Array.isArray(result)) throw new Error("Invalid agents response");
+  agents = result;
+  if (agents.some(a => a.spawn)) spawnSupported = true;
+  else if (!agents.length) probeSpawnSupport();
+  let prev = current;
+  notifyAttention(agents);
+  const livePids = new Set(agents.map(a => a.pid));
+  // Follow launcher PID handoffs (e.g. tmux pane shell PID -> agent PID on the same TTY + cwd).
+  if (typeof recentlySpawnedMeta != "undefined" && recentlySpawnedMeta &&
+      recentlySpawnedMeta.pid == prev && !livePids.has(prev)) {
+    const handed = findStartupHandoff(recentlySpawnedMeta, prev);
+    if (handed) {
+      if (heldSessionPrompts.has(prev)) {
+        const entry = heldSessionPrompts.get(prev);
+        heldSessionPrompts.delete(prev);
+        heldSessionPrompts.set(handed.pid, Object.assign({}, entry, { tty: handed.tty || entry.tty }));
+      }
+      current = handed.pid;
+      prev = handed.pid;
+      recentlySpawnedPID = handed.pid;
+      recentlySpawnedMeta.pid = handed.pid;
+    }
+  }
+  for (const [pid, entry] of Array.from(heldSessionPrompts.entries())) {
+    if (livePids.has(pid)) {
+      const liveAgent = agents.find(a => a.pid == pid);
+      if (liveAgent && liveAgent.tty && !entry.tty) entry.tty = liveAgent.tty;
+      continue;
+    }
+    const handed = findStartupHandoff(entry, pid);
+    heldSessionPrompts.delete(pid);
+    if (handed) {
+      heldSessionPrompts.set(handed.pid, Object.assign({}, entry, { tty: handed.tty || entry.tty }));
+      if (current == pid) {
+        current = handed.pid;
+        prev = handed.pid;
+      }
+    } else {
+      queueSavedSpawnPrompt(entry.prompt, true);
+    }
+  }
+  let switched = false;
+  if (pendingSpawnLaunch) {
+    if (Date.now() - pendingSpawnLaunch.at > 30000) {
+      const expired = pendingSpawnLaunch;
+      pendingSpawnLaunch = null;
+      if (expired.prompt) {
+        queueSavedSpawnPrompt(expired.prompt, false);
+        setStatus("New session didn\u2019t appear yet \u2014 prompt saved in + New session.", "", () => {});
+        statusTimer = setTimeout(() => setStatus("", ""), 10000);
+      }
+    } else {
+      const spawned = agents.find(a =>
+        !pendingSpawnLaunch.knownPids.has(a.pid) &&
+        a.provider == pendingSpawnLaunch.provider &&
+        a.cwd == pendingSpawnLaunch.cwd
+      );
+      if (spawned) {
+        const queuedPrompt = pendingSpawnLaunch.prompt;
+        pendingSpawnLaunch = null;
+        if (hasComposerDraft()) {
+          if (queuedPrompt) {
+            heldSessionPrompts.set(spawned.pid, {
+              prompt: queuedPrompt,
+              provider: spawned.provider,
+              cwd: spawned.cwd,
+              tty: spawned.tty || null,
+              at: Date.now(),
+            });
+          }
+          if (prev != null && livePids.has(prev)) {
+            setStatus("New " + providerLabel(spawned.provider) + " session is ready \u2014 kept your draft.", "success", () => {});
+            statusTimer = setTimeout(() => setStatus("", ""), 8000);
+          } else {
+            current = spawned.pid;
+            loadingLog = true;
+            resetTranscript();
+            clearPendingImage();
+            switched = true;
+            if (!hasComposerText() && queuedPrompt) {
+              heldSessionPrompts.delete(spawned.pid);
+              $("#msg").value = queuedPrompt;
+              composerRevision++;
+              resizeComposer();
+            }
+          }
+        } else {
+          current = spawned.pid;
+          loadingLog = true;
+          resetTranscript();
+          clearPendingImage();
+          if (queuedPrompt) {
+            $("#msg").value = queuedPrompt;
+            composerRevision++;
+            resizeComposer();
+          }
+          switched = true;
+        }
+      }
+    }
+  }
+  if (!switched && agents.length && !agents.some(a => a.pid == prev) &&
+      (prev == null || !hasComposerDraft())) {
+    current = agents[0].pid;
+    resetTranscript();
+    clearPendingImage();
+    restoreHeldPromptFor(current);
+    switched = true;
+  }
+  renderAgents();
+  renderHeldPromptBar(current);
+  renderAttention(agents.find(x => x.pid == current));
+  if (switched) refreshLog().catch(() => {});
+  return true;
+}
+
+// Persist picker selections and rendered approvals across polls until the pending prompt changes.
 let answer = null;
+let approvalSig = null;
 
 // Include pid to prevent cross-agent selection leaks; JSON encoding avoids delimiter collisions.
 function questionSignature(pid, provider, qs) {
@@ -1044,23 +1816,58 @@ function attentionQuestions(att) {
   }));
 }
 
+function setAlertVisible(visible) {
+  const panel = $("#alert");
+  panel.style.display = visible ? "block" : "none";
+  document.body.classList.toggle("has-alert", visible);
+}
+
+function renderDiffHTML(diff, expanded = false) {
+  if (!diff || (!diff.old && !diff.new)) return "";
+  const lines = [];
+  if (diff.old) {
+    diff.old.split("\n").forEach(l => lines.push('<span class="diff-ln del">- ' + esc(l) + "</span>"));
+  }
+  if (diff.new) {
+    diff.new.split("\n").forEach(l => lines.push('<span class="diff-ln add">+ ' + esc(l) + "</span>"));
+  }
+  const head = diff.path ? '<div class="diff-path">' + dispPath(diff.path) + "</div>" : "";
+  return '<div class="tool-diff"' + (expanded ? "" : " hidden") + ">" + head +
+    '<div class="diff-lines">' + lines.join("") + "</div></div>";
+}
+
 function renderAttention(a) {
   const panel = $("#alert");
   if (!a || !a.attention) {
     answer = null;
-    panel.style.display = "none";
+    approvalSig = null;
+    setAlertVisible(false);
     return;
   }
-  panel.style.display = "block";
+  setAlertVisible(true);
   panel.className = a.attention.kind == "question" ? "q" : "";
   if (a.attention.kind != "question") {
     answer = null;
-    panel.innerHTML = '<div class="ahead">Needs your approval</div>' +
-      '<div class="qq">' + md(a.attention.prompt || "") + "</div>" +
+    const sig = JSON.stringify([
+      a.pid, a.attention.kind || "", a.attention.prompt || "",
+      a.attention.detail || "", a.attention.diff || null, privacyMode ? 1 : 0,
+    ]);
+    // Skip DOM rewrite when the approval has not changed so inline diff scroll stays intact.
+    if (approvalSig === sig) return;
+    approvalSig = sig;
+    const showDetail = a.attention.detail &&
+      !(a.attention.diff && a.attention.diff.path && a.attention.detail == a.attention.diff.path);
+    const detail = showDetail
+      ? '<div class="alert-detail">' + dispLinked(a.attention.detail) + "</div>"
+      : "";
+    const diff = a.attention.diff ? renderDiffHTML(a.attention.diff, true) : "";
+    panel.innerHTML = '<div class="ahead"><span class="ahead-l">Needs your approval</span></div>' +
+      '<div class="qq">' + md(a.attention.prompt || "") + "</div>" + detail + diff +
       '<div class="decision-row"><button class="decision approve" data-key="enter">&#10003; Approve</button>' +
       '<button class="decision reject" data-key="esc">&#10005; Reject</button></div>';
     return;
   }
+  approvalSig = null;
   const qs = attentionQuestions(a.attention);
   const sig = questionSignature(a.pid, a.provider, qs);
   if (!answer || answer.sig != sig)
@@ -1078,7 +1885,11 @@ function answerComplete(qs, sel) {
 
 function renderQuestions() {
   const { questions: qs, sel } = answer;
-  let html = '<div class="ahead">Agent is asking</div>';
+  const answeredCount = sel.filter((s, i) => !(qs[i].options || []).length || s.size > 0).length;
+  const prog = qs.length > 1
+    ? '<span class="ahead-prog">' + answeredCount + " of " + qs.length + " answered</span>"
+    : "";
+  let html = '<div class="ahead"><span class="ahead-l">Agent is asking</span>' + prog + "</div>";
   qs.forEach((q, qi) => {
     if (q.header)
       html += '<div class="qhdr">' + esc(q.header) +
@@ -1172,26 +1983,56 @@ async function submitAnswer() {
   if (ok) {
     answer = null;
     $("#alert").style.display = "none";
+    document.body.classList.remove("has-alert");
   } else {
     renderQuestions();
   }
 }
+
+let unreadCount = 0;
 
 function nearBottom() {
   const el = $("#log");
   return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
 }
 
+function updateScrollButton() {
+  const el = $("#log");
+  const btn = $("#tolatest");
+  if (!el || !btn) return;
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  if (dist < 140) {
+    unreadCount = 0;
+    btn.hidden = true;
+    btn.classList.remove("unread");
+    return;
+  }
+  if (unreadCount > 0) {
+    btn.hidden = false;
+    btn.classList.add("unread");
+    btn.textContent = "\u2193 " + unreadCount + " new";
+  } else if (dist > 220) {
+    btn.hidden = false;
+    btn.classList.remove("unread");
+    btn.textContent = "\u2193 Latest";
+  } else {
+    btn.hidden = true;
+  }
+}
+
 function scrollToLatest() {
   const el = $("#log");
   el.scrollTop = el.scrollHeight;
+  unreadCount = 0;
   $("#tolatest").hidden = true;
+  $("#tolatest").classList.remove("unread");
 }
 
 let awaitingReply = false;
 let pendingEcho = null;
 
 function addEcho(text) {
+  clearEmptyState();
   if (pendingEcho) pendingEcho.node.classList.remove("pending");
   const d = document.createElement("div");
   d.className = "m user pending";
@@ -1262,15 +2103,94 @@ let logQueued = false;
 // Tool results resolve earlier rows by tool-use id.
 let toolNodes = {};
 
+let lastMsgRole = null;
+let lastMsgTs = 0;
+let recentlySpawnedPID = null;
+let recentlySpawnedMeta = null;
+let loadingLog = false;
+
+function clearEmptyState() {
+  const el = $("#log").querySelector(".empty-state, .shimmer-wrap");
+  if (el) el.remove();
+}
+
+function shimmerMarkup(opts = {}) {
+  const head = opts.title
+    ? '<div class="shimmer-head">' + (opts.logo || "") +
+      '<div class="shimmer-head-txt"><span class="shimmer-title">' + esc(opts.title) + '</span>' +
+      (opts.sub ? '<span class="shimmer-sub">' + opts.sub + "</span>" : "") + "</div></div>"
+    : "";
+  const userRow = opts.hasPrompt
+    ? '<div class="shimmer-bubble user"><span class="shimmer-line w-70"></span><span class="shimmer-line w-45"></span></div>'
+    : "";
+  const watch = opts.watch
+    ? '<div class="shimmer-actions"><button type="button" class="empty-cta secondary empty-mirror">Watch live terminal</button></div>'
+    : "";
+  return '<div class="shimmer-wrap' + (opts.compact ? " compact" : "") + '" role="status" aria-live="polite">' +
+    head + userRow +
+    '<div class="shimmer-bubble"><span class="shimmer-line w-85"></span><span class="shimmer-line w-65"></span><span class="shimmer-line w-40"></span></div>' +
+    '<div class="shimmer-bubble short"><span class="shimmer-line w-55"></span></div>' +
+    watch + "</div>";
+}
+
+function renderEmptyState() {
+  const log = $("#log");
+  if (!log || log.querySelector(".m, .tool-group")) return;
+  const cur = agents.find(a => a.pid == current);
+  const spawnMeta = recentlySpawnedMeta && recentlySpawnedMeta.pid == current ? recentlySpawnedMeta : null;
+  const spawnWithinCap = !spawnMeta || (Date.now() - spawnMeta.at < 20000);
+  const isStarting = !!(
+    spawnWithinCap && (
+      (cur && cur.starting) ||
+      (recentlySpawnedPID && current == recentlySpawnedPID)
+    )
+  );
+  if (isStarting) {
+    const prov = (cur && cur.provider) || (spawnMeta && spawnMeta.provider) || "";
+    const path = (cur && (cur.path || cur.cwd)) || (spawnMeta && spawnMeta.path) || "";
+    log.innerHTML = shimmerMarkup({
+      logo: prov ? providerLogo(prov) : "",
+      title: "Starting " + (providerLabel(prov) || "session") + "\u2026",
+      sub: path ? dispPath(path) : "Waiting for the CLI to initialize",
+      hasPrompt: !!(spawnMeta && spawnMeta.hasPrompt),
+      watch: !!(cur && cur.screen),
+    });
+    return;
+  }
+  if (!cur) {
+    const cta = spawnSupported
+      ? '<button type="button" class="empty-cta empty-new">+ Start a new session</button>'
+      : "";
+    log.innerHTML = '<div class="empty-state">' +
+      '<svg width="42" height="42" aria-hidden="true"><use href="#toki-mark"/></svg>' +
+      (current != null && hasComposerDraft()
+        ? '<h3>Selected session unavailable</h3><p>Your draft is kept. Choose a session from the menu to continue.</p>'
+        : '<h3>No active agents</h3><p>Start a coding agent on your Mac or launch one right from here.</p>') + cta + "</div>";
+    return;
+  }
+  if (loadingLog) {
+    log.innerHTML = shimmerMarkup({ compact: true });
+    return;
+  }
+  log.innerHTML = '<div class="empty-state">' + providerLogo(cur.provider) +
+    '<h3>' + dispTitle(cur.title) + '</h3>' +
+    '<p>' + (cur.writable ? "Ready — send a message below to get started." : "Waiting for activity from this read-only session.") + "</p></div>";
+}
+
 function resetTranscript() {
+  hideAutocomplete();
   logEpoch++;
   logSession = null;
   logInflight = false;
   logQueued = false;
   offset = 0;
   toolNodes = {};
+  unreadCount = 0;
+  lastMsgRole = null;
+  lastMsgTs = 0;
   $("#log").innerHTML = "";
   clearPending();
+  renderEmptyState();
 }
 
 function shortDuration(ms) {
@@ -1281,12 +2201,113 @@ function shortDuration(ms) {
   return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
 }
 
+function formatMsgTime(iso) {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  } catch (e) {
+    return "";
+  }
+}
+
 function toolRow(e) {
-  const detail = e.detail && e.detail != e.text
-    ? '<span class="tool-detail">' + dispLinked(e.detail) + "</span>"
-    : "";
-  return '<span class="tool-state" aria-hidden="true"></span>&#128295; <b>' + esc(e.tool) + "</b> " +
-    dispLinked(e.text || "") + detail;
+  const hasDetail = !!(e.detail && e.detail != e.text);
+  const params = Array.isArray(e.params) && e.params.length ? e.params : null;
+  const hasDiff = !!(e.diff && (e.diff.old || e.diff.new));
+  const expandable = hasDetail || !!params || hasDiff || (e.text && e.text.length > 52);
+
+  let extra = "";
+  if (hasDetail) {
+    extra += '<div class="tool-detail">' + dispLinked(e.detail) + "</div>";
+  }
+  if (params) {
+    extra += '<div class="tool-kv">' + params.map(([k, v]) => {
+      const shown = privacyMode ? maskText(v) : linkify(v);
+      return '<div class="tool-kv-row"><span class="tool-k">' + esc(k) +
+        '</span><span class="tool-v">' + shown + "</span></div>";
+    }).join("") + "</div>";
+  }
+  if (hasDiff) {
+    extra += renderDiffHTML(e.diff, true);
+  }
+  if (!extra && expandable && e.text) {
+    extra = '<div class="tool-detail">' + dispLinked(e.text) + "</div>";
+  }
+
+  const chev = expandable ? '<span class="tool-chev" aria-hidden="true"></span>' : "";
+  const head = '<span class="tool-line"><span class="tool-state" aria-hidden="true"></span><b>' +
+    esc(e.tool) + '</b><span class="tool-text">' + dispLinked(e.text || "") + "</span>" + chev + "</span>";
+  if (!expandable) return head;
+  return '<button type="button" class="tool-head-btn" aria-expanded="false">' + head +
+    '</button><div class="tool-extra" hidden>' + extra + "</div>";
+}
+
+function updateToolGroupHeader(group) {
+  const body = group.querySelector(".tg-body");
+  if (!body) return;
+  const rows = Array.from(body.querySelectorAll(":scope > .m.tool"));
+  const names = [];
+  let totalSec = 0;
+  rows.forEach(r => {
+    const n = r.dataset.tool || "";
+    if (n && !names.includes(n)) names.push(n);
+    totalSec += Number(r.dataset.durSec || 0);
+  });
+  const preview = names.slice(0, 3).join(", ") + (names.length > 3 ? " +" + (names.length - 3) : "");
+  const dur = totalSec >= 1 ? shortDuration(totalSec * 1000) : "";
+  const summary = group.querySelector(".tg-summary");
+  const durEl = group.querySelector(".tg-dur");
+  if (summary) summary.innerHTML = "<b>" + rows.length + " tools</b>" + (preview ? " · " + esc(preview) : "");
+  if (durEl) durEl.textContent = dur;
+}
+
+function isCollapsibleTool(el) {
+  return !!(el && el.classList && el.classList.contains("m") && el.classList.contains("tool") &&
+    !el.classList.contains("running") && !el.classList.contains("failed"));
+}
+
+function collapseCompletedTools() {
+  const log = $("#log");
+  if (!log) return;
+  let node = log.firstElementChild;
+  while (node) {
+    // Absorb a single completed tool right after an existing tool-group.
+    if (node.classList.contains("tool-group") && isCollapsibleTool(node.nextElementSibling)) {
+      const body = node.querySelector(".tg-body");
+      while (isCollapsibleTool(node.nextElementSibling)) {
+        body.appendChild(node.nextElementSibling);
+      }
+      updateToolGroupHeader(node);
+      node = node.nextElementSibling;
+      continue;
+    }
+    if (!isCollapsibleTool(node)) {
+      node = node.nextElementSibling;
+      continue;
+    }
+    const run = [node];
+    let cur = node.nextElementSibling;
+    while (isCollapsibleTool(cur)) {
+      run.push(cur);
+      cur = cur.nextElementSibling;
+    }
+    if (run.length >= 2) {
+      const group = document.createElement("div");
+      group.className = "tool-group";
+      group.innerHTML = '<button type="button" class="tg-btn" aria-expanded="false">' +
+        '<span class="tg-chev" aria-hidden="true"></span><span class="tg-summary"></span>' +
+        '<span class="tg-dur"></span></button><div class="tg-body"></div>';
+      const body = group.querySelector(".tg-body");
+      log.insertBefore(group, run[0]);
+      run.forEach(r => body.appendChild(r));
+      updateToolGroupHeader(group);
+      node = group.nextElementSibling;
+    } else {
+      node = cur;
+    }
+  }
 }
 
 function resolveToolNode(entry) {
@@ -1297,17 +2318,22 @@ function resolveToolNode(entry) {
   node.el.classList.add(entry.failed ? "failed" : "ok");
   const started = Date.parse(node.ts || "");
   const ended = Date.parse(entry.ts || "");
-  const took = shortDuration(ended - started);
+  const durMs = ended - started;
+  const took = shortDuration(durMs);
   if (took) {
+    node.el.dataset.durSec = String(Math.round(durMs / 1000));
     const stamp = document.createElement("span");
     stamp.className = "tool-took";
     stamp.textContent = took;
-    node.el.appendChild(stamp);
+    const line = node.el.querySelector(".tool-line") || node.el;
+    line.appendChild(stamp);
   }
+  collapseCompletedTools();
 }
 
 async function refreshLog() {
   if (!current) return;
+  if (connectionState != "connected") return;
   if (logInflight) {
     logQueued = true;
     return;
@@ -1316,13 +2342,20 @@ async function refreshLog() {
   logQueued = false;
   const epoch = logEpoch;
   const reqOffset = offset;
+  const generation = authGeneration;
+  const requestToken = TOKEN;
+  const requestPID = current;
   let r;
   try {
     r = await api(`/api/transcript?pid=${current}&offset=${reqOffset}`);
   } finally {
-    if (epoch == logEpoch) logInflight = false;
+    if (epoch == logEpoch) {
+      logInflight = false;
+      loadingLog = false;
+    }
   }
   if (epoch != logEpoch) return;
+  if (generation != authGeneration || requestToken != TOKEN || requestPID != current) return;
   if (reqOffset != offset) return;
   if (r.reset) {
     resetTranscript();
@@ -1346,6 +2379,11 @@ async function refreshLog() {
       continue;
     }
     if (e.role == "meta") continue;
+    clearEmptyState();
+    if (recentlySpawnedPID == current) {
+      recentlySpawnedPID = null;
+      recentlySpawnedMeta = null;
+    }
     if (e.role == "user" && pendingEcho && e.text.trim() == pendingEcho.text) {
       pendingEcho.node.remove();
       pendingEcho = null;
@@ -1358,8 +2396,10 @@ async function refreshLog() {
     }
     if (!added) hideTyping();
     const d = document.createElement("div");
-    d.className = "m " + e.role;
+    const isCont = (e.role == "user" || e.role == "assistant") && e.role == lastMsgRole;
+    d.className = "m " + e.role + (isCont ? " cont" : "");
     if (e.role == "tool") {
+      d.dataset.tool = e.tool || "";
       d.innerHTML = toolRow(e);
       // OpenCode tools lack completion ids, so they cannot safely show an in-flight state.
       if (e.id) {
@@ -1369,13 +2409,29 @@ async function refreshLog() {
     }
     else if (e.role == "assistant") d.innerHTML = md(e.text);
     else d.innerHTML = linkify(e.text);
+    if ((e.role == "user" || e.role == "assistant") && e.ts) {
+      const ms = Date.parse(e.ts);
+      if (Number.isFinite(ms) && Math.abs(ms - lastMsgTs) > 180000) {
+        const tsEl = document.createElement("span");
+        tsEl.className = "m-ts";
+        tsEl.textContent = formatMsgTime(e.ts);
+        d.appendChild(tsEl);
+        lastMsgTs = ms;
+      }
+    }
+    lastMsgRole = e.role;
     $("#log").appendChild(d);
     added++;
   }
+  if (added) collapseCompletedTools();
+  if (!$("#log").querySelector(".m, .tool-group")) renderEmptyState();
   if (awaitingReply) showTyping();
   if (added) {
     if (stick) scrollToLatest();
-    else $("#tolatest").hidden = false;
+    else {
+      unreadCount += added;
+      updateScrollButton();
+    }
   }
   if (logQueued) {
     logQueued = false;
@@ -1386,6 +2442,7 @@ async function refreshLog() {
 let sending = false;
 // Upload and terminal send share one guard; disable every send path while either owns it.
 let uploading = false;
+let composerRevision = 0;
 let statusTimer = null;
 
 function setUploading(on) {
@@ -1394,15 +2451,36 @@ function setUploading(on) {
   updateComposer(agents.find(a => a.pid == current) || null);
 }
 
-function setStatus(message, kind) {
+function setStatus(message, kind, onDismiss = null, dismissLabel = "Dismiss") {
   clearTimeout(statusTimer);
-  $("#status").textContent = message;
-  $("#status").className = kind || "";
+  const el = $("#status");
+  el.className = (kind || "") + (onDismiss && message ? " dismissible" : "");
+  if (!message) {
+    el.textContent = "";
+    return;
+  }
+  if (onDismiss) {
+    el.innerHTML = '<span class="status-txt">' + esc(message) + '</span>' +
+      '<button type="button" class="status-x" aria-label="' + escAttr(dismissLabel) +
+      '" title="' + escAttr(dismissLabel) + '">&#10005;</button>';
+    const x = el.querySelector(".status-x");
+    if (x) {
+      x.onclick = e => {
+        e.stopPropagation();
+        feedback("tap");
+        setStatus("", "");
+        onDismiss();
+      };
+    }
+  } else {
+    el.textContent = message;
+  }
 }
 
 // Callers that await first pass their captured pid to prevent cross-agent delivery.
 async function send(body, pid = current) {
   if (!pid || sending || uploading) return false;
+  if (connectionState != "connected") return false;
   const agent = agents.find(a => a.pid == pid);
   if (!agent || !agent.writable) return false;
   sending = true;
@@ -1427,7 +2505,10 @@ async function send(body, pid = current) {
     return true;
   } catch (e) {
     feedback("error");
-    setStatus("Couldn\u2019t send: " + e.message, "error");
+    const uncertain = /timed out|network|failed to fetch|load failed/i.test(e.message || "");
+    setStatus(uncertain
+      ? "Couldn\u2019t confirm the send - it may have been delivered."
+      : "Couldn\u2019t send: " + e.message, "error");
     return false;
   } finally {
     sending = false;
@@ -1436,16 +2517,26 @@ async function send(body, pid = current) {
   }
 }
 
-function sendText(text) {
+function sendText(text, pid = current, clearSubmittedDraft = false) {
+  if (!pid) return;
+  const revision = composerRevision;
+  const submittedDraft = $("#msg").value;
   addEcho(text);
   awaitingReply = true;
   showTyping();
   scrollToLatest();
-  send({ text }).then(ok => {
+  send({ text }, pid).then(ok => {
     if (!ok) {
       markEchoFailed();
       awaitingReply = false;
       hideTyping();
+      return;
+    }
+    if (clearSubmittedDraft && current == pid && composerRevision == revision &&
+        $("#msg").value == submittedDraft && submittedDraft.trim() == text.trim()) {
+      $("#msg").value = "";
+      resizeComposer();
+      renderHeldPromptBar(current);
     }
   });
 }
@@ -1455,6 +2546,7 @@ const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 const MAX_SEND_CHARS = 8000;
 
 let pendingImage = null;
+let pendingImageRevision = 0;
 
 function uploadsSupported() {
   const a = agents.find(x => x.pid == current);
@@ -1471,12 +2563,14 @@ function setPendingImage(blob) {
     return;
   }
   if (pendingImage) URL.revokeObjectURL(pendingImage.url);
-  pendingImage = { blob, url: URL.createObjectURL(blob) };
+  pendingImageRevision++;
+  pendingImage = { blob, url: URL.createObjectURL(blob), revision: pendingImageRevision };
   renderAttachPreview();
 }
 
 function clearPendingImage() {
   if (pendingImage) URL.revokeObjectURL(pendingImage.url);
+  pendingImageRevision++;
   pendingImage = null;
   renderAttachPreview();
 }
@@ -1502,6 +2596,7 @@ async function uploadImage(blob) {
     reader.readAsDataURL(blob);
   });
   const r = await api("/api/upload", {
+    __timeout: 90000,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ image: dataUrl }),
@@ -1514,24 +2609,26 @@ async function submitComposer() {
   if (sending || uploading) return;
   const input = $("#msg");
   const caption = input.value.trim();
+  const draftRevision = composerRevision;
   if (!pendingImage) {
     if (!caption) return;
-    input.value = "";
-    resizeComposer();
-    const agent = agents.find(a => a.pid == current);
+    const pid = current;
+    const agent = agents.find(a => a.pid == pid);
     if (isSlashCommand(caption) && agent && agent.writable && agent.screen) {
-      openCommandMirror(agent, caption, "Running " + caption + ": drive it with the keys below");
+      const submittedDraft = input.value;
+      const ok = await openCommandMirror(agent, caption, "Running " + caption + ": drive it with the keys below");
+      if (ok && current == pid && composerRevision == draftRevision && input.value == submittedDraft) {
+        input.value = "";
+        resizeComposer();
+        renderHeldPromptBar(current);
+      }
       return;
     }
-    sendText(caption);
+    sendText(caption, pid, true);
     return;
   }
-  const pid = current;  // Bind the upload and reply to the selected agent.
+  const pid = current;
   const image = pendingImage;
-  pendingImage = null;
-  renderAttachPreview();
-  input.value = "";
-  resizeComposer();
   setUploading(true);
   let echoed = false;
   try {
@@ -1555,15 +2652,20 @@ async function submitComposer() {
     }
     const ok = await send({ text: message }, pid);
     if (ok) {
-      URL.revokeObjectURL(image.url);
+      if (current == pid && pendingImage === image && composerRevision == draftRevision) {
+        clearPendingImage();
+        input.value = "";
+        resizeComposer();
+      }
+      else if (pendingImage === image) {
+        clearPendingImage();
+      }
     } else if (echoed && pendingEcho) {
-      // The failed bubble retries the already-uploaded path, so the local blob is no longer needed.
       markEchoFailed();
       awaitingReply = false;
       hideTyping();
-      URL.revokeObjectURL(image.url);
+      restoreAttachment(image, caption, pid);
     } else {
-      // Without a visible retry bubble, restore the attachment for a manual retry.
       restoreAttachment(image, caption, pid);
     }
   } catch (e) {
@@ -1576,6 +2678,10 @@ async function submitComposer() {
 
 // Restore only into the bound agent's shared composer; otherwise a retry could be misdelivered.
 function restoreAttachment(image, caption, pid) {
+  if (pendingImage !== image || image.revision != pendingImageRevision) {
+    if (pendingImage !== image) URL.revokeObjectURL(image.url);
+    return;
+  }
   if (current != pid) {
     URL.revokeObjectURL(image.url);
     // Navigation may have disabled this footer while uploading was still true.
@@ -1605,6 +2711,7 @@ document.addEventListener("click", async e => {
   if (uploading && (b.id == "send" || b.id == "clear" || b.id == "model" || b.id == "screen" ||
       b.dataset.key || b.dataset.opt || b.dataset.submit || b.dataset.text)) return;
   if (b.id == "send") {
+    hideAutocomplete();
     submitComposer();
   } else if (b.id == "attach") {
     $("#fileinput").click();
@@ -1613,13 +2720,16 @@ document.addEventListener("click", async e => {
   } else if (b.id == "clear") {
     clearContext();
   } else if (b.id == "model") {
-    openModelMirror(agents.find(a => a.pid == current));
+    openModelPicker(agents.find(a => a.pid == current));
   } else if (b.id == "screen") {
-    openScreenMirror(agents.find(a => a.pid == current));
-  } else if (b.id == "modelclose") {
-    closeModelMirror();
+    if (modelMirror) closeModelMirror();
+    else openScreenMirror(agents.find(a => a.pid == current));
+  } else if (b.id == "modelrefresh") {
+    if (modelMirror) refreshModelMirror();
   } else if (b.dataset.key) {
+    approvalSig = null;
     $("#alert").style.display = "none";
+    document.body.classList.remove("has-alert");
     await send({ key: b.dataset.key });
     if (modelMirror) refreshModelMirror();
   } else if (b.dataset.opt) {
@@ -1632,15 +2742,92 @@ document.addEventListener("click", async e => {
   }
 });
 
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {}
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) {}
+  ta.remove();
+  return ok;
+}
+
 $("#log").addEventListener("click", e => {
   if (e.target.closest("a")) return;
+  const copyBtn = e.target.closest(".code-copy");
+  if (copyBtn) {
+    const code = copyBtn.closest(".code-block") && copyBtn.closest(".code-block").querySelector("code");
+    if (code) {
+      copyText(code.textContent).then(ok => {
+        feedback(ok ? "success" : "error");
+        copyBtn.textContent = ok ? "Copied \u2713" : "Failed";
+        copyBtn.classList.toggle("copied", ok);
+        setTimeout(() => {
+          copyBtn.textContent = "Copy";
+          copyBtn.classList.remove("copied");
+        }, 1800);
+      });
+    }
+    return;
+  }
+  const tgBtn = e.target.closest(".tg-btn");
+  if (tgBtn) {
+    const group = tgBtn.closest(".tool-group");
+    const open = group.classList.toggle("open");
+    tgBtn.setAttribute("aria-expanded", String(open));
+    feedback("tap");
+    return;
+  }
+  const toolBtn = e.target.closest(".tool-head-btn");
+  if (toolBtn) {
+    const card = toolBtn.closest(".m.tool");
+    const extra = card && card.querySelector(".tool-extra");
+    if (extra) {
+      const open = extra.hidden;
+      extra.hidden = !open;
+      card.classList.toggle("expanded", open);
+      toolBtn.setAttribute("aria-expanded", String(open));
+      feedback("tap");
+    }
+    return;
+  }
+  const diffBtn = e.target.closest(".diff-toggle");
+  if (diffBtn) {
+    const diff = diffBtn.nextElementSibling;
+    if (diff && diff.classList.contains("tool-diff")) {
+      const open = diff.hidden;
+      diff.hidden = !open;
+      diffBtn.setAttribute("aria-expanded", String(open));
+      diffBtn.textContent = open ? "Hide diff" : "View diff";
+      feedback("tap");
+    }
+    return;
+  }
+  if (e.target.closest(".empty-new")) {
+    openNewSession();
+    return;
+  }
+  if (e.target.closest(".empty-mirror")) {
+    const cur = agents.find(a => a.pid == current);
+    if (cur) openScreenMirror(cur);
+    return;
+  }
   if (uploading) return;
   const f = e.target.closest(".m.user.failed");
   if (!f) return;
   const text = f.textContent;
   f.remove();
   feedback("tap");
-  sendText(text);
+  sendText(text, current, !pendingImage);
 });
 
 function resizeComposer() {
@@ -1657,11 +2844,555 @@ function resizeComposer() {
 
 $("#expand").addEventListener("click", toggleComposerExpanded);
 $("#terminaltoggle").addEventListener("click", () => setTerminalControlsOpen($("#terminalkeys").hidden));
-$("#msg").addEventListener("input", resizeComposer);
+$("#msg").addEventListener("input", () => {
+  composerRevision++;
+  resizeComposer();
+  updateAutocomplete();
+  renderHeldPromptBar(current);
+});
 $("#msg").addEventListener("keydown", e => {
+  if (e.key == "Escape" && !$("#acmenu").hidden) {
+    e.preventDefault();
+    hideAutocomplete();
+    return;
+  }
   if (e.key == "Enter" && !e.isComposing && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
     $("#send").click();
+  }
+});
+
+// --- Contextual '/' Slash Commands & '@' Workspace File Autocomplete ---
+const SLASH_SUGGESTIONS = [
+  { cmd: "/model", desc: "Switch model", forProviders: ["claude", "codex", "sarvam", "fx", "antigravity"] },
+  { cmd: "/models", desc: "Switch model", forProviders: ["opencode"] },
+  { cmd: "/compact", desc: "Compact conversation context" },
+  { cmd: "/usage", desc: "Inspect CLI usage" },
+  { cmd: "/status", desc: "Show session status" },
+  { cmd: "/help", desc: "Show CLI commands" },
+  { cmd: "/clear", desc: "Clear context" },
+];
+
+let acTimer = null;
+let acReqId = 0;
+
+function hideAutocomplete() {
+  clearTimeout(acTimer);
+  acReqId++;
+  const menu = $("#acmenu");
+  if (menu) {
+    menu.hidden = true;
+    menu.innerHTML = "";
+  }
+}
+
+function renderAutocomplete(items, onPick) {
+  const menu = $("#acmenu");
+  if (!menu) return;
+  if (!items.length) {
+    hideAutocomplete();
+    return;
+  }
+  const pid = current;
+  const generation = authGeneration;
+  const request = acReqId;
+  menu.innerHTML = items.map((item, idx) =>
+    '<button type="button" class="ac-item" role="option" data-ac="' + idx + '">' +
+    '<span class="ac-main">' + esc(item.label) + "</span>" +
+    (item.desc ? '<span class="ac-desc">' + esc(item.desc) + "</span>" : "") + "</button>"
+  ).join("");
+  menu.hidden = false;
+  menu.querySelectorAll(".ac-item").forEach(btn => {
+    btn.onclick = () => {
+      const valid = current == pid && generation == authGeneration && request == acReqId &&
+        agents.some(a => a.pid == pid && a.writable);
+      const picked = items[Number(btn.dataset.ac)];
+      hideAutocomplete();
+      if (valid && picked) onPick(picked);
+    };
+  });
+}
+
+function updateAutocomplete() {
+  const input = $("#msg");
+  const agent = agents.find(a => a.pid == current);
+  if (!input || !agent || !agent.writable) {
+    hideAutocomplete();
+    return;
+  }
+  const val = input.value;
+  // Slash command mode: leading "/" with no spaces or newlines yet (matches exact "/model" too).
+  if (/^\/[a-zA-Z0-9_-]*$/.test(val)) {
+    clearTimeout(acTimer);
+    acReqId++;
+    const q = val.toLowerCase();
+    const matches = SLASH_SUGGESTIONS.filter(s =>
+      (!s.forProviders || s.forProviders.includes(agent.provider)) &&
+      s.cmd.startsWith(q)
+    );
+    renderAutocomplete(matches.map(s => ({ label: s.cmd, desc: s.desc, cmd: s.cmd })), picked => {
+      input.value = "";
+      resizeComposer();
+      if (picked.cmd == "/clear") {
+        clearContext();
+      } else if (picked.cmd == "/model" || picked.cmd == "/models") {
+        openModelPicker(agent);
+      } else if (agent.screen) {
+        openCommandMirror(agent, picked.cmd, "Running " + picked.cmd + ": drive it with the keys below");
+      } else {
+        sendText(picked.cmd);
+      }
+    });
+    return;
+  }
+  // @file workspace autocomplete mode
+  if (!agent.files) {
+    hideAutocomplete();
+    return;
+  }
+  const caret = typeof input.selectionStart == "number" ? input.selectionStart : val.length;
+  const before = val.slice(0, caret);
+  const m = before.match(/(^|\s)@([^\s@]{0,60})$/);
+  if (!m) {
+    hideAutocomplete();
+    return;
+  }
+  const query = m[2];
+  const replaceStart = caret - query.length - 1;
+  const pid = agent.pid;
+  clearTimeout(acTimer);
+  const reqId = ++acReqId;
+  acTimer = setTimeout(async () => {
+    try {
+      const r = await api("/api/files?pid=" + encodeURIComponent(pid) + "&q=" + encodeURIComponent(query));
+      if (reqId != acReqId || current != pid) return;
+      const files = Array.isArray(r.files) ? r.files : [];
+      renderAutocomplete(files.slice(0, 12).map(f => ({ label: "@" + f, path: f })), picked => {
+        const curVal = input.value;
+        const nextVal = curVal.slice(0, replaceStart) + "@" + picked.path + " " + curVal.slice(caret);
+        input.value = nextVal;
+        const nextCaret = replaceStart + picked.path.length + 2;
+        try { input.setSelectionRange(nextCaret, nextCaret); } catch (e) {}
+        resizeComposer();
+        input.focus();
+      });
+    } catch (e) {
+      if (reqId == acReqId) hideAutocomplete();
+    }
+  }, 150);
+}
+
+// --- T3-Style Native Model Switcher Sheet (#modelpicker) ---
+let mpAgent = null;
+
+function closeModelPicker() {
+  const modal = $("#modelpicker");
+  if (modal) modal.hidden = true;
+  mpAgent = null;
+}
+
+function renderModelPickerList() {
+  const list = $("#mplist");
+  if (!list || !mpAgent) return;
+  const q = ($("#mpsearch").value || "").trim().toLowerCase();
+  const providers = (spawnOptionsCache && spawnOptionsCache.providers) || [];
+  const spec = providers.find(p => p.id == mpAgent.provider);
+  const canDirect = !!(spec ? spec.directModelSwitch : mpAgent.provider == "claude");
+  const models = [];
+  const pushUnique = m => {
+    if (m && !models.includes(m)) models.push(m);
+  };
+  if (mpAgent.model) pushUnique(mpAgent.model);
+  if (spec && Array.isArray(spec.models)) spec.models.forEach(pushUnique);
+  if (mpAgent.provider == "claude") ["sonnet", "opus", "haiku"].forEach(pushUnique);
+
+  const filtered = q ? models.filter(m => m.toLowerCase().includes(q)) : models;
+  const rows = [];
+  filtered.forEach(m => {
+    const isCurrent = mpAgent.model && (m == mpAgent.model || shortModel(mpAgent.model) == shortModel(m));
+    rows.push({
+      model: m,
+      label: shortModel(m),
+      tag: isCurrent ? "Current \u2713" : (canDirect ? "Switch" : "Via TUI"),
+      active: !!isCurrent,
+    });
+  });
+  if (canDirect && q && !models.some(m => m.toLowerCase() == q)) {
+    rows.push({ model: $("#mpsearch").value.trim(), label: $("#mpsearch").value.trim(), tag: "Use custom", active: false });
+  }
+  if (!rows.length) {
+    list.innerHTML = '<div class="sheet-sub" style="padding:10px 4px">Use the live terminal picker below to browse all models for ' +
+      esc(providerLabel(mpAgent.provider)) + ".</div>";
+    return;
+  }
+  list.innerHTML = rows.map(r =>
+    '<button type="button" class="mp-item' + (r.active ? " active" : "") + '" role="option" data-model="' +
+    escAttr(r.model) + '"><span class="mp-name">' + esc(r.label) +
+    '</span><span class="mp-tag">' + esc(r.tag) + "</span></button>"
+  ).join("");
+  list.querySelectorAll(".mp-item").forEach(btn => {
+    btn.onclick = async () => {
+      const chosen = btn.dataset.model;
+      const target = mpAgent;
+      closeModelPicker();
+      if (!target) return;
+      if (canDirect) {
+        const prefs = loadPrefs();
+        const savedModels = Object.assign({}, prefs.models, { [target.provider]: chosen });
+        savePrefs({ models: savedModels });
+        const ok = await send({ text: "/model " + chosen }, target.pid);
+        if (ok) setStatus("Switched model to " + shortModel(chosen) + " \u2713", "success");
+      } else {
+        openModelMirror(target);
+      }
+    };
+  });
+}
+
+async function openModelPicker(agent) {
+  if (!agent) return;
+  // Older servers without /api/spawn/options go straight to the live TUI mirror.
+  if (!agent.spawn && !spawnSupported && agent.provider != "claude") {
+    openModelMirror(agent);
+    return;
+  }
+  mpAgent = agent;
+  const sub = $("#mpsub");
+  if (sub) {
+    sub.textContent = providerLabel(agent.provider) +
+      (agent.model ? " · Current: " + shortModel(agent.model) : "");
+  }
+  $("#mpsearch").value = "";
+  $("#modelpicker").hidden = false;
+  renderModelPickerList();
+  if (agent.spawn || spawnSupported) {
+    fetchSpawnOptions().then(() => { if (mpAgent) renderModelPickerList(); }).catch(() => {});
+  }
+}
+
+$("#mpclose").addEventListener("click", closeModelPicker);
+$("#mpsearch").addEventListener("input", renderModelPickerList);
+$("#mptui").addEventListener("click", () => {
+  const target = mpAgent;
+  closeModelPicker();
+  if (target) openModelMirror(target);
+});
+$("#modelpicker").addEventListener("click", e => {
+  if (e.target.id == "modelpicker") closeModelPicker();
+});
+
+// --- T3-Style '+ New Session' Bottom Sheet (#newsession) ---
+let nsState = { provider: "", model: "", cwd: "", host: "", browseDir: "" };
+
+let spawningSession = false;
+let restoredSavedPromptInSheet = false;
+
+function syncCwdInput() {
+  const input = $("#nscwd");
+  if (!input) return;
+  input.value = privacyMode ? maskText(nsState.cwd || "") : (nsState.cwd || "");
+  input.readOnly = privacyMode;
+}
+
+function closeNewSession() {
+  const modal = $("#newsession");
+  if (modal) modal.hidden = true;
+}
+
+function renderNewSessionForm() {
+  const opts = spawnOptionsCache;
+  if (!opts) return;
+  const providers = opts.providers || [];
+  const hosts = opts.hosts || [];
+  const projects = opts.projects || [];
+
+  const provEl = $("#nsproviders");
+  if (!providers.length) {
+    provEl.innerHTML = '<p class="sheet-sub">No supported agent CLIs were found on this Mac.</p>';
+    $("#nsstart").disabled = true;
+    return;
+  }
+  $("#nsstart").disabled = spawningSession || !canPoll();
+  if (!providers.some(p => p.id == nsState.provider)) nsState.provider = providers[0].id;
+  const activeProv = providers.find(p => p.id == nsState.provider) || providers[0];
+
+  provEl.innerHTML = providers.map(p =>
+    '<button type="button" class="ns-prov' + (p.id == nsState.provider ? " on" : "") +
+    '" data-provider="' + escAttr(p.id) + '">' + providerLogo(p.id) +
+    "<span>" + esc(p.label) + "</span></button>"
+  ).join("");
+  provEl.querySelectorAll(".ns-prov").forEach(btn => {
+    btn.onclick = () => {
+      if (spawningSession) return;
+      nsState.provider = btn.dataset.provider;
+      const prefs = loadPrefs();
+      nsState.model = (prefs.models && prefs.models[nsState.provider]) || "";
+      renderNewSessionForm();
+    };
+  });
+
+  // Models for selected provider
+  const modelSec = $("#nsmodelsec");
+  const modelsEl = $("#nsmodels");
+  if (activeProv.supportsModel) {
+    modelSec.hidden = false;
+    const list = [""].concat(activeProv.models || []);
+    if (nsState.model && !list.includes(nsState.model)) list.push(nsState.model);
+    modelsEl.innerHTML = list.map(m =>
+      '<button type="button" class="ns-chip' + (m == nsState.model ? " on" : "") +
+      '" data-nsmodel="' + escAttr(m) + '">' + esc(m ? shortModel(m) : "Default") + "</button>"
+    ).join("");
+    modelsEl.querySelectorAll(".ns-chip").forEach(btn => {
+      btn.onclick = () => {
+        if (spawningSession) return;
+        nsState.model = btn.dataset.nsmodel;
+        renderNewSessionForm();
+      };
+    });
+  } else {
+    modelSec.hidden = true;
+    nsState.model = "";
+  }
+
+  // Recent projects (active agent's folder pre-selected on open)
+  const recEl = $("#nsrecent");
+  recEl.innerHTML = projects.map(p =>
+    '<button type="button" class="ns-proj' + (p.path == nsState.cwd ? " on" : "") +
+    '" data-cwd="' + escAttr(p.path) + '">' +
+    '<span class="ns-proj-name">' + dispTitle(p.name) + "</span>" +
+    '<span class="ns-proj-sub">' + dispPath(p.display) + (p.branch ? " (" + esc(p.branch) + ")" : "") + "</span></button>"
+  ).join("");
+  recEl.querySelectorAll(".ns-proj").forEach(btn => {
+    btn.onclick = () => {
+      if (spawningSession) return;
+      nsState.cwd = btn.dataset.cwd;
+      syncCwdInput();
+      renderNewSessionForm();
+    };
+  });
+
+  // Launch hosts
+  const hostSec = $("#nshostsec");
+  const hostsEl = $("#nshosts");
+  if (hosts.length) {
+    if (!hosts.some(h => h.id == nsState.host)) nsState.host = hosts[0].id;
+    hostSec.hidden = false;
+    hostsEl.innerHTML = hosts.map(h =>
+      '<button type="button" class="ns-chip' + (h.id == nsState.host ? " on" : "") +
+      '" data-host="' + escAttr(h.id) + '">' + esc(h.label) + "</button>"
+    ).join("");
+    hostsEl.querySelectorAll(".ns-chip").forEach(btn => {
+      btn.onclick = () => {
+        if (spawningSession) return;
+        nsState.host = btn.dataset.host;
+        renderNewSessionForm();
+      };
+    });
+  } else {
+    hostSec.hidden = true;
+  }
+}
+
+async function browseFolders(dir) {
+  const browser = $("#nsbrowser");
+  const dirsEl = $("#nsdirs");
+  const pathEl = $("#nsbpath");
+  const upBtn = $("#nsup");
+  browser.hidden = false;
+  dirsEl.innerHTML = '<span class="sheet-sub">Loading folders\u2026</span>';
+  try {
+    const data = await fetchSpawnOptions(dir || nsState.cwd || "~");
+    const b = data.browse;
+    if (!b) return;
+    nsState.browseDir = b.current;
+    nsState.cwd = b.current;
+    syncCwdInput();
+    pathEl.textContent = privacyMode ? maskText(b.display) : b.display;
+    upBtn.disabled = !b.parent;
+    upBtn.dataset.parent = b.parent || "";
+    if (!b.dirs.length) {
+      dirsEl.innerHTML = '<span class="sheet-sub">No subfolders here.</span>';
+    } else {
+      dirsEl.innerHTML = b.dirs.map(d =>
+        '<button type="button" class="ns-dir" data-dir="' + escAttr(d.path) + '">' + dispTitle(d.name) + "</button>"
+      ).join("");
+      dirsEl.querySelectorAll(".ns-dir").forEach(btn => {
+        btn.onclick = () => browseFolders(btn.dataset.dir);
+      });
+    }
+    renderNewSessionForm();
+  } catch (e) {
+    dirsEl.innerHTML = '<span class="sheet-sub">Could not open folder: ' + esc(e.message) + "</span>";
+  }
+}
+
+async function openNewSession() {
+  const modal = $("#newsession");
+  if (!modal) return;
+  if (savedSpawnPrompt) {
+    $("#nsprompt").value = savedSpawnPrompt;
+    $("#nsstatus").textContent = savedSpawnPrompts.length > 1
+      ? "Restored your unsent prompt (" + savedSpawnPrompts.length + " saved)."
+      : "Restored your unsent prompt from the previous launch.";
+    restoredSavedPromptInSheet = true;
+  } else {
+    $("#nsstatus").textContent = "";
+    $("#nsprompt").value = "";
+    restoredSavedPromptInSheet = false;
+  }
+  $("#nsbrowser").hidden = true;
+  modal.hidden = false;
+  const cur = agents.find(a => a.pid == current);
+  const prefs = loadPrefs();
+  try {
+    const data = await fetchSpawnOptions();
+    const providers = data.providers || [];
+    const projects = data.projects || [];
+    const defaultProvider = (prefs.provider && providers.some(p => p.id == prefs.provider) && prefs.provider)
+      || (cur && providers.some(p => p.id == cur.provider) && cur.provider)
+      || (providers[0] && providers[0].id) || "";
+    const defaultCwd = (cur && cur.cwd) || (projects[0] && projects[0].path) || data.home || "";
+    nsState = {
+      provider: defaultProvider,
+      model: (prefs.models && prefs.models[defaultProvider]) || "",
+      cwd: defaultCwd,
+      host: prefs.host || (data.hosts && data.hosts[0] && data.hosts[0].id) || "",
+      browseDir: defaultCwd,
+    };
+    syncCwdInput();
+    renderNewSessionForm();
+  } catch (e) {
+    $("#nsstatus").textContent = "Couldn\u2019t load launcher options: " + e.message;
+  }
+}
+
+$("#nscancel").addEventListener("click", closeNewSession);
+$("#newsession").addEventListener("click", e => {
+  if (e.target.id == "newsession") closeNewSession();
+});
+$("#nscwd").addEventListener("input", () => {
+  if (!privacyMode) nsState.cwd = $("#nscwd").value.trim();
+});
+$("#nsbrowsebtn").addEventListener("click", () => {
+  const browser = $("#nsbrowser");
+  if (!browser.hidden) {
+    browser.hidden = true;
+  } else {
+    browseFolders((!privacyMode && $("#nscwd").value.trim()) || nsState.cwd || "~");
+  }
+});
+$("#nsup").addEventListener("click", () => {
+  const parent = $("#nsup").dataset.parent;
+  if (parent) browseFolders(parent);
+});
+$("#nsstart").addEventListener("click", async () => {
+  if (spawningSession) return;
+  const cwd = (privacyMode ? nsState.cwd : $("#nscwd").value.trim()) || nsState.cwd || "";
+  const prompt = $("#nsprompt").value.trim();
+  if (!nsState.provider) {
+    $("#nsstatus").textContent = "Choose an agent to launch.";
+    return;
+  }
+  if (!cwd) {
+    $("#nsstatus").textContent = "Enter or choose a project folder.";
+    $("#nscwd").focus();
+    return;
+  }
+  const btn = $("#nsstart");
+  spawningSession = true;
+  btn.disabled = true;
+  btn.textContent = "Starting\u2026";
+  $("#nsstatus").textContent = "";
+  const knownPids = new Set(agents.map(a => a.pid));
+  try {
+    const r = await api("/api/spawn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: nsState.provider,
+        cwd,
+        model: nsState.model || null,
+        prompt: prompt || null,
+        host: nsState.host || null,
+      }),
+    });
+    const prefs = loadPrefs();
+    const models = Object.assign({}, prefs.models || {});
+    if (nsState.model) models[nsState.provider] = nsState.model;
+    savePrefs({ provider: nsState.provider, models, host: r.host || nsState.host });
+    if (restoredSavedPromptInSheet) {
+      consumeSavedSpawnPrompt();
+      restoredSavedPromptInSheet = false;
+    }
+    closeNewSession();
+    feedback("success");
+    if (r.pid) {
+      if (pendingSpawnLaunch && pendingSpawnLaunch.prompt) {
+        queueSavedSpawnPrompt(pendingSpawnLaunch.prompt, false);
+      }
+      pendingSpawnLaunch = null;
+      current = r.pid;
+      clearPendingImage();
+      recentlySpawnedPID = r.pid;
+      recentlySpawnedMeta = {
+        pid: r.pid,
+        provider: nsState.provider,
+        cwd: r.cwd || cwd,
+        path: r.cwd || cwd,
+        tty: r.tty || null,
+        hasPrompt: !!(prompt && r.promptForwarded),
+        at: Date.now(),
+      };
+      loadingLog = true;
+      resetTranscript();
+      if (prompt && !r.promptForwarded) {
+        if (hasComposerText()) {
+          heldSessionPrompts.set(r.pid, {
+            prompt,
+            provider: nsState.provider,
+            cwd: r.cwd || cwd,
+            tty: r.tty || null,
+            at: Date.now(),
+          });
+        } else {
+          $("#msg").value = prompt;
+          resizeComposer();
+        }
+      }
+      renderHeldPromptBar(r.pid);
+      setStatus("Started " + providerLabel(nsState.provider) + " via " + r.host + " \u2713", "success");
+      statusTimer = setTimeout(() => setStatus("", ""), 4000);
+    } else {
+      if (pendingSpawnLaunch && pendingSpawnLaunch.prompt) {
+        queueSavedSpawnPrompt(pendingSpawnLaunch.prompt, false);
+      }
+      // Do not put an unforwarded prompt into the previous agent's composer; hold it until
+      // the newly launched session in the exact resolved folder appears in /api/agents.
+      pendingSpawnLaunch = {
+        provider: nsState.provider,
+        cwd: r.cwd || cwd,
+        prompt: (prompt && !r.promptForwarded) ? prompt : "",
+        knownPids,
+        at: Date.now(),
+      };
+      setStatus(
+        "Started " + providerLabel(nsState.provider) + " via " + r.host +
+        (pendingSpawnLaunch.prompt ? " — switching once it appears…" : " \u2713"),
+        "success"
+      );
+      statusTimer = setTimeout(() => setStatus("", ""), 4000);
+    }
+    await refreshAgents();
+    if (current) refreshLog().catch(() => {});
+  } catch (e) {
+    feedback("error");
+    let msg = e.message;
+    try { msg = JSON.parse(e.message).error || msg; } catch (_) {}
+    $("#nsstatus").textContent = "Couldn\u2019t start session: " + msg;
+  } finally {
+    spawningSession = false;
+    btn.disabled = !canPoll() || !((spawnOptionsCache && spawnOptionsCache.providers || []).length);
+    btn.textContent = "Start session";
   }
 });
 
@@ -1698,15 +3429,123 @@ $("#ddbtn").addEventListener("click", e => {
   e.stopPropagation();
   setAgentListOpen(!$("#dd").classList.contains("open"), true);
 });
+$("#dddrawer").addEventListener("click", e => e.stopPropagation());
+$("#ddlist").addEventListener("click", e => {
+  const closeBtn = e.target.closest(".ddclose");
+  if (!closeBtn) return;
+  e.stopPropagation();
+  const pid = Number(closeBtn.dataset.closePid);
+  const target = agents.find(a => a.pid == pid);
+  if (target) {
+    setAgentListOpen(false);
+    showCloseSessionConfirm(target);
+  }
+});
+$("#ddclosebtn").addEventListener("click", () => {
+  setAgentListOpen(false);
+  $("#ddbtn").focus();
+});
+$("#drawernewbtn").addEventListener("click", () => {
+  setAgentListOpen(false);
+  openNewSession();
+});
+$("#ddbackdrop").addEventListener("click", () => setAgentListOpen(false));
+$("#attentionjump").addEventListener("click", () => {
+  const pid = Number($("#attentionjump").dataset.pid);
+  if (!pid || pid == current) return;
+  current = pid;
+  loadingLog = true;
+  resetTranscript();
+  clearPendingImage();
+  restoreHeldPromptFor(current);
+  renderAgents();
+  renderAttention(agents.find(a => a.pid == current));
+  refreshLog();
+});
 $("#dd").addEventListener("keydown", handleAgentPickerKeydown);
 document.addEventListener("click", () => setAgentListOpen(false));
 window.addEventListener("resize", sizeAgentList);
 window.addEventListener("orientationchange", sizeAgentList);
 if (window.visualViewport) window.visualViewport.addEventListener("resize", sizeAgentList);
 $("#tolatest").addEventListener("click", scrollToLatest);
-$("#log").addEventListener("scroll", () => {
-  if (nearBottom()) $("#tolatest").hidden = true;
-}, { passive: true });
+$("#log").addEventListener("scroll", updateScrollButton, { passive: true });
+
+// Long-press tooltip for icon/action buttons on touch devices (suppresses accidental click on hold).
+(() => {
+  const tip = $("#btntip");
+  if (!tip) return;
+  const TIP_SELECTOR = ".composer button, header button, .mm-head button";
+  let holdTimer = null;
+  let hideTimer = null;
+  let suppressClickUntil = 0;
+  let startX = 0;
+  let startY = 0;
+
+  function hideTip() {
+    clearTimeout(hideTimer);
+    tip.hidden = true;
+  }
+
+  function showTipFor(btn) {
+    const label = btn.getAttribute("title") || btn.getAttribute("aria-label") || "";
+    if (!label) return;
+    clearTimeout(hideTimer);
+    tip.textContent = label;
+    tip.hidden = false;
+    const rect = btn.getBoundingClientRect();
+    const tipW = tip.offsetWidth || 120;
+    const pad = 12;
+    const center = Math.max(pad + tipW / 2, Math.min(window.innerWidth - pad - tipW / 2, rect.left + rect.width / 2));
+    const above = rect.top > 56;
+    tip.style.left = center + "px";
+    tip.style.top = (above ? rect.top - 10 : rect.bottom + 10) + "px";
+    tip.style.transform = above ? "translate(-50%,-100%)" : "translate(-50%,0)";
+    feedback("tap");
+    hideTimer = setTimeout(hideTip, 1800);
+  }
+
+  document.addEventListener("pointerdown", e => {
+    const btn = e.target && e.target.closest ? e.target.closest(TIP_SELECTOR) : null;
+    if (!btn || btn.disabled || btn.id == "send") return;
+    startX = e.clientX;
+    startY = e.clientY;
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      suppressClickUntil = Date.now() + 500;
+      showTipFor(btn);
+    }, 420);
+  }, { passive: true });
+
+  document.addEventListener("pointermove", e => {
+    if (!holdTimer) return;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > 10) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+  }, { passive: true });
+
+  for (const ev of ["pointerup", "pointercancel"]) {
+    document.addEventListener(ev, () => {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }, { passive: true });
+  }
+
+  document.addEventListener("contextmenu", e => {
+    if (e.target && e.target.closest && e.target.closest(TIP_SELECTOR)) e.preventDefault();
+  });
+
+  document.addEventListener("click", e => {
+    if (Date.now() < suppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressClickUntil = 0;
+      return;
+    }
+    if (!tip.hidden) hideTip();
+  }, true);
+})();
 
 $("#enablealerts").addEventListener("click", async () => {
   try {
@@ -1724,6 +3563,8 @@ $("#privacytoggle").addEventListener("click", () => {
   button.setAttribute("aria-label", privacyMode ? "Show agent names" : "Hide agent names");
   button.title = privacyMode ? "Show agent names" : "Hide agent names";
   renderAgents();
+  renderAttention(agents.find(x => x.pid == current));
+  syncCwdInput();
   if (lastUsage) renderUsage(lastUsage);
 });
 
@@ -1750,7 +3591,7 @@ function manualConnect() {
     remoteAPIBase(host);
   } catch (e) {
     feedback("error");
-    setPairStatus("Enter your Mac\u2019s Tailscale host, like name.tailnet.ts.net.", "manualhost");
+    setPairStatus("Enter your Mac\u2019s Tailscale host, like name.tailnet.ts.net or name.tailnet.ts.net:8766.", "manualhost");
     return;
   }
   connectWith(host, token);
@@ -1765,21 +3606,68 @@ function goHome() {
   location.replace(location.pathname);
 }
 
+let pendingConfirmAction = null;
+
 function showDisconnectConfirm() {
+  setAgentListOpen(false);
+  $("#confirmtitle").textContent = "Disconnect this device?";
+  $("#confirmbody").textContent = "You\u2019ll return to the connect screen and need Toki\u2019s code or QR to pair again.";
+  $("#confirmok").textContent = "Disconnect";
+  pendingConfirmAction = goHome;
+  $("#confirm").hidden = false;
+  $("#confirmcancel").focus();
+}
+
+function showCloseSessionConfirm(agent) {
+  const closeToken = agent.closeToken || null;
+  $("#confirmtitle").textContent = "Close this session?";
+  $("#confirmbody").textContent = agent.writable
+    ? "This will stop " + plainTitle(agent.title) + " and close its terminal on your Mac."
+    : "This will stop the " + plainTitle(agent.title) + " process on your Mac.";
+  $("#confirmok").textContent = "Close session";
+  pendingConfirmAction = async () => {
+    setStatus("Closing session\u2026", "sending");
+    try {
+      const payload = { pid: agent.pid };
+      if (closeToken) payload.closeToken = closeToken;
+      const r = await api("/api/close", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      feedback("success");
+      setStatus("Session closed \u2713", "success");
+      if (current == agent.pid) {
+        current = null;
+        resetTranscript();
+      }
+      await refreshAgents();
+      if (current) refreshLog().catch(() => {});
+    } catch (e) {
+      feedback("error");
+      let msg = e.message;
+      try { msg = JSON.parse(e.message).error || msg; } catch (_) {}
+      setStatus("Couldn\u2019t close session: " + msg, "error");
+    } finally {
+      statusTimer = setTimeout(() => setStatus("", ""), 4000);
+    }
+  };
   $("#confirm").hidden = false;
   $("#confirmcancel").focus();
 }
 
 function hideDisconnectConfirm() {
+  pendingConfirmAction = null;
   $("#confirm").hidden = true;
-  $("#home").focus();
+  $("#ddbtn").focus();
 }
 
 $("#home").addEventListener("click", showDisconnectConfirm);
 $("#confirmcancel").addEventListener("click", hideDisconnectConfirm);
 $("#confirmok").addEventListener("click", () => {
+  const action = pendingConfirmAction;
   hideDisconnectConfirm();
-  goHome();
+  if (action) action();
 });
 $("#confirm").addEventListener("click", e => {
   if (e.target.id == "confirm") hideDisconnectConfirm();
@@ -1799,7 +3687,11 @@ $("#confirm").addEventListener("keydown", e => {
   }
 });
 document.addEventListener("keydown", e => {
-  if (e.key == "Escape" && !$("#confirm").hidden) hideDisconnectConfirm();
+  if (e.key == "Escape") {
+    if (!$("#confirm").hidden) hideDisconnectConfirm();
+    else if (!$("#modelpicker").hidden) closeModelPicker();
+    else if (!$("#newsession").hidden) closeNewSession();
+  }
 });
 $("#pairhome").addEventListener("click", goHome);
 
@@ -1936,14 +3828,15 @@ function resolveScanLink(value, pageURL) {
   const token = params.get("token");
   if (!token) return { error: "That QR code isn\u2019t a Toki Remote Control link." };
   const named = (params.get("host") || "").trim();
-  if (named)
+  if (named) {
     return isTailscaleHost(named)
       ? { host: named, token }
       : { error: "That link\u2019s address isn\u2019t a Tailscale name. Open Connect in Toki and scan its current code." };
+  }
   // Cross-origin HTTPS pages can reach only the Tailscale form, not a plain-HTTP LAN link.
   if (pageOrigin && target.origin == pageOrigin) return { host: "", token };
-  if (isTailscaleHost(target.hostname)) return { host: target.hostname, token };
-  return { error: "This page can\u2019t reach " + target.hostname + ". Open that link directly on this device, or switch Toki\u2019s host to Tailscale." };
+  if (isTailscaleHost(target.host)) return { host: target.host, token };
+  return { error: "This page can\u2019t reach " + target.host + ". Open that link directly on this device, or switch Toki\u2019s host to Tailscale." };
 }
 
 function handleScan(value) {
