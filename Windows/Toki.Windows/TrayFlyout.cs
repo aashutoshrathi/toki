@@ -48,13 +48,7 @@ internal sealed class TrayFlyout : Form {
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var logo = new PictureBox {
-            Name = "FlyoutBrandLogo", Image = brandImage, SizeMode = PictureBoxSizeMode.Zoom,
-            Size = new Size(24, 24), Margin = new Padding(0, 0, 8, 0), Anchor = AnchorStyles.Left
-        };
-        var title = Theme.CreateLabel("Toki", 15, Theme.Text, true);
-        title.Anchor = AnchorStyles.Left;
-        title.Margin = Padding.Empty;
+        BrandIcon.AddHeading(header, brandImage, "FlyoutBrandLogo");
         var dismiss = new ModernButton(dismissGlyph: true) {
             AccessibleName = "Close usage panel",
             Size = new Size(32, 32), FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false,
@@ -64,8 +58,6 @@ internal sealed class TrayFlyout : Form {
         dismiss.FlatAppearance.BorderSize = 0;
         dismiss.FlatAppearance.MouseOverBackColor = Theme.Hover;
         dismiss.Click += (_, _) => Hide();
-        header.Controls.Add(logo, 0, 0);
-        header.Controls.Add(title, 1, 0);
         header.Controls.Add(dismiss, 2, 0);
         root.Controls.Add(header, 0, 0);
         _status = Theme.CreateLabel("Loading usage…", 9, Theme.MutedText);

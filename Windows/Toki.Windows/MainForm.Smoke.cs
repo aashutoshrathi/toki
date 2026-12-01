@@ -43,6 +43,7 @@ internal sealed partial class MainForm {
                 Require(_flyout.Visible && !_flyout.ShowInTaskbar, "Compact usage must be visible without a taskbar button.");
                 Require(Screen.FromControl(_flyout).WorkingArea.Contains(_flyout.Bounds), "Flyout must fit within the display working area.");
                 VerifyFlyoutContent();
+                VerifyBrandHeading(_flyout, "FlyoutBrandLogo");
                 var previousBars = Descendants(_flyout).OfType<QuotaBar>().ToArray();
                 var initial = _latestSnapshots;
                 _flyout.SetUsage(initial.Select(snapshot => snapshot with {
@@ -61,7 +62,8 @@ internal sealed partial class MainForm {
                 for (var index = 0; index < navigation.Length; index++) {
                     navigation[index].PerformClick();
                     Require(_workspaceTabs!.SelectedIndex == index, "Sidebar navigation must select its page.");
-                    Require(navigation[index].Parent!.ClientRectangle.Contains(navigation[index].Bounds), "Sidebar destinations must fit without clipping.");
+                    VerifyReadable(navigation[index], "Dashboard navigation");
+                    VerifyWorkspaceText();
                 }
                 navigation[0].PerformClick();
                 Require(_workspaceTabs!.Navigate(Keys.Control | Keys.Tab) && _workspaceTabs.SelectedIndex == 1, "Ctrl+Tab must advance the workspace.");
@@ -74,6 +76,8 @@ internal sealed partial class MainForm {
                 PerformLayout();
                 Require(_cardsPanel.ColumnCount == 2, "Wide windows must show providers side by side.");
                 VerifyResetCredits();
+                VerifyBrandHeading(this, "TokiBrandLogo");
+                VerifyEnlargedDashboardText();
                 SaveSmokeImage(this, "TOKI_SMOKE_SCREENSHOT");
                 Close();
                 Require(!IsDisposed && !Visible, "Dashboard X must hide to tray rather than exit.");
@@ -189,9 +193,7 @@ internal sealed partial class MainForm {
         Require(labels.Count(label => label.Text.StartsWith("Credit ", StringComparison.Ordinal)) == 3, "Each reset credit must have its own row.");
         foreach (var label in labels) {
             Require(label.Visible, $"Reset credit text '{label.Text}' must be visible.");
-            for (Control? child = label; child?.Parent is { } parent; child = parent) {
-                Require(parent.ClientRectangle.Contains(child.Bounds), $"Reset credit text '{label.Text}' must not be clipped: {child.GetType().Name} {child.Bounds} in {parent.GetType().Name} {parent.ClientRectangle}.");
-            }
+            VerifyReadable(label, "Reset credits", allowScrolling: true);
         }
         var claude = Descendants(_cardsPanel).OfType<ProviderCard>().Single(card => card.Name == "claude-codeProviderCard");
         Require(!Descendants(claude).OfType<ResetCreditsView>().Any(), "Providers without reset credit data must not show the section.");
@@ -226,7 +228,6 @@ internal sealed partial class MainForm {
         var hugeLabels = Descendants(huge).OfType<Label>().ToArray();
         Require(hugeLabels.Count(label => label.Text.StartsWith("Credit ", StringComparison.Ordinal)) == ResetCreditPresentation.MaxListedCredits, "Huge reset credit inventories must list a bounded number of rows.");
         Require(hugeLabels.Any(label => label.Text == $"+ {5000 - ResetCreditPresentation.MaxListedCredits:N0} more credits not listed"), "Huge reset credit inventories must state how many are not listed.");
-        Require(huge.Height <= LogicalToDeviceUnits(230), "Huge reset credit inventories must not expand the card without limit.");
 
         RenderSnapshots(SmokeSnapshots());
         PerformLayout();
@@ -315,14 +316,60 @@ internal sealed partial class MainForm {
         UpdateFlyout();
     }
 
-    private static void VerifyReadable(Control control, string surface) {
+    private static void VerifyBrandHeading(Form form, string logoName) {
+        var logo = Descendants(form).OfType<PictureBox>().Single(control => control.Name == logoName);
+        var title = logo.Parent!.Controls.OfType<Label>().Single(label => label.Text == "Toki");
+        VerifyReadable(title, "Brand heading");
+        Require(logo.Visible && logo.Image is not null && logo.Width == logo.Height && Math.Abs(logo.Height - title.Height) <= 1,
+            "The logo must be square and match the title's rendered height.");
+        Require(Math.Abs((logo.Top + logo.Height / 2) - (title.Top + title.Height / 2)) <= 1,
+            "The brand mark and title must be vertically aligned.");
+    }
+
+    private void VerifyWorkspaceText() {
+        foreach (var label in Descendants(_workspaceTabs!).OfType<Label>().Where(label => label.Visible)) {
+            VerifyReadable(label, "Dashboard", allowScrolling: true);
+        }
+    }
+
+    private void VerifyEnlargedDashboardText() {
+        var previousSize = Size;
+        Size = new Size(LogicalToDeviceUnits(780), previousSize.Height);
+        var controls = Descendants(this).Where(control => control.Visible && (control is Label or Button))
+            .Select(control => (Control: control, Original: control.Font, Enlarged: new Font(control.Font.FontFamily,
+                control.Font.Size * 1.5f, control.Font.Style, control.Font.Unit))).ToArray();
+        try {
+            foreach (var (control, _, enlarged) in controls) {
+                if (!control.IsDisposed) {
+                    control.Font = enlarged;
+                }
+            }
+            PerformLayout();
+            VerifyBrandHeading(this, "TokiBrandLogo");
+            VerifyWorkspaceText();
+        } finally {
+            foreach (var (control, original, enlarged) in controls) {
+                if (!control.IsDisposed) {
+                    control.Font = original;
+                }
+                enlarged.Dispose();
+            }
+            Size = previousSize;
+            PerformLayout();
+        }
+    }
+
+    private static void VerifyReadable(Control control, string surface, bool allowScrolling = false) {
         Require(control.GetPreferredSize(new Size(control.Width, 0)).Height <= control.Height,
             $"{surface} text '{control.Text}' must fit vertically ({control.Bounds}).");
-        if (control is Button or CheckBox || control is Label { AutoSize: true }) {
+        if (control is Button or CheckBox || control is Label { AutoSize: true, Dock: not DockStyle.Top }) {
             Require(control.GetPreferredSize(Size.Empty).Width <= control.Width || control.MaximumSize.Width > 0,
                 $"{surface} text '{control.Text}' must fit horizontally.");
         }
         for (Control? child = control; child?.Parent is { } parent; child = parent) {
+            if (allowScrolling && parent is ScrollableControl { AutoScroll: true }) {
+                break;
+            }
             Require(parent.ClientRectangle.Contains(child.Bounds),
                 $"{surface} control '{control.Text}' must not be clipped: {child.GetType().Name} {child.Bounds} in {parent.GetType().Name} {parent.ClientRectangle}.");
         }

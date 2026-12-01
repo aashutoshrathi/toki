@@ -50,18 +50,18 @@ internal sealed partial class MainForm : Form {
             }
         }
 
-        AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96, 96);
         BackColor = Theme.Background;
         ClientSize = new Size(1040, 740);
         DoubleBuffered = true;
         Font = new Font("Segoe UI", 9, FontStyle.Regular, GraphicsUnit.Point);
         ForeColor = Theme.Text;
         KeyPreview = true;
-        MinimumSize = new Size(760, 600);
+        MinimumSize = new Size(680, 440);
         Name = "TokiMainForm";
         StartPosition = FormStartPosition.CenterScreen;
-        Text = "Toki - Windows Preview 4.0.0-preview.9";
+        Text = "Toki - Windows Preview 4.0.0-preview.10";
 
         _brandIcon = BrandIcon.Load();
         _brandImage = _brandIcon.ToBitmap();
@@ -79,44 +79,18 @@ internal sealed partial class MainForm : Form {
             RowCount = 3
         };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-        var header = new BufferedTable {
-            BackColor = Theme.Background,
-            ColumnCount = 3,
-            Dock = DockStyle.Fill,
-            RowCount = 1
-        };
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 58));
+        var header = BufferedTable.Content(3);
+        header.BackColor = Theme.Background;
+        header.RowCount = 1;
+        header.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-
-        var logo = new PictureBox {
-            BackColor = Theme.Background,
-            Dock = DockStyle.Fill,
-            Image = _brandImage,
-            Margin = new Padding(0, 4, 8, 4),
-            Name = "TokiBrandLogo",
-            SizeMode = PictureBoxSizeMode.Zoom
-        };
-        header.Controls.Add(logo, 0, 0);
-
-        var titlePanel = new FlowLayoutPanel {
-            AutoSize = true,
-            BackColor = Theme.Background,
-            FlowDirection = FlowDirection.TopDown,
-            Margin = new Padding(0),
-            WrapContents = false
-        };
-        var title = Theme.CreateLabel("Toki", 22, Theme.Text, true);
-        title.Margin = new Padding(0);
-        var subtitle = Theme.CreateLabel("Your coding companion", 9, Theme.MutedText);
-        subtitle.Margin = new Padding(0);
-        titlePanel.Controls.Add(title);
-        titlePanel.Controls.Add(subtitle);
-        header.Controls.Add(titlePanel, 1, 0);
+        BrandIcon.AddHeading(header, _brandImage, "TokiBrandLogo");
 
         var headerButtons = new FlowLayoutPanel {
             AutoSize = true,
@@ -136,36 +110,32 @@ internal sealed partial class MainForm : Form {
         header.Controls.Add(headerButtons, 2, 0);
         root.Controls.Add(header, 0, 0);
 
-        var statusPanel = new BufferedTable {
-            BackColor = Theme.Background,
-            ColumnCount = 2,
-            Dock = DockStyle.Fill,
-            RowCount = 1
-        };
-        statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 65));
-        statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 35));
+        var statusPanel = BufferedTable.Content(2);
+        statusPanel.Margin = new Padding(0, 6, 0, 10);
+        statusPanel.RowCount = 1;
+        statusPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        statusPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _statusLabel = Theme.CreateLabel(smokeTest ? "Smoke test initialized." : "Usage has not been loaded.", 9.5f, Theme.MutedText);
-        _statusLabel.AutoEllipsis = true;
-        _statusLabel.AutoSize = false;
-        _statusLabel.Dock = DockStyle.Fill;
+        _statusLabel.Anchor = AnchorStyles.Left;
         _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
         statusPanel.Controls.Add(_statusLabel, 0, 0);
         _lastCheckedLabel = Theme.CreateLabel("Last checked: never", 9, Theme.MutedText);
-        _lastCheckedLabel.AutoEllipsis = true;
-        _lastCheckedLabel.AutoSize = false;
-        _lastCheckedLabel.Dock = DockStyle.Fill;
+        _lastCheckedLabel.Anchor = AnchorStyles.Right;
         _lastCheckedLabel.TextAlign = ContentAlignment.MiddleRight;
         statusPanel.Controls.Add(_lastCheckedLabel, 1, 0);
+        void FitStatus() {
+            var width = statusPanel.ClientSize.Width - _lastCheckedLabel.PreferredWidth
+                - _lastCheckedLabel.Margin.Horizontal - _statusLabel.Margin.Horizontal;
+            _statusLabel.MaximumSize = new Size(Math.Max(1, width), 0);
+        }
+        statusPanel.SizeChanged += (_, _) => FitStatus();
+        _lastCheckedLabel.SizeChanged += (_, _) => FitStatus();
         root.Controls.Add(statusPanel, 0, 1);
 
-        _cardsPanel = new BufferedTable {
-            AutoScroll = false,
-            BackColor = Theme.Background,
-            ColumnCount = 2,
-            Dock = DockStyle.Top,
-            Name = "ProviderCardsPanel",
-            RowCount = 0
-        };
+        _cardsPanel = BufferedTable.Content(2);
+        _cardsPanel.BackColor = Theme.Background;
+        _cardsPanel.Name = "ProviderCardsPanel";
         _cardsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         _cardsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         root.Controls.Add(CreateWorkspace(), 0, 2);
@@ -233,6 +203,17 @@ internal sealed partial class MainForm : Form {
                 RenderSnapshots(_latestSnapshots);
             }
         };
+    }
+
+    protected override void OnLoad(EventArgs e) {
+        base.OnLoad(e);
+        var area = Screen.FromControl(this).WorkingArea;
+        var ideal = SizeFromClientSize(new Size(LogicalToDeviceUnits(1040), LogicalToDeviceUnits(740)));
+        MinimumSize = new Size(Math.Min(Width, Math.Min(LogicalToDeviceUnits(680), area.Width)),
+            Math.Min(Height, Math.Min(LogicalToDeviceUnits(440), area.Height)));
+        Size = new Size(Math.Min(ideal.Width, area.Width), Math.Min(ideal.Height, area.Height));
+        Location = new Point(Math.Clamp(Left, area.Left, area.Right - Width),
+            Math.Clamp(Top, area.Top, area.Bottom - Height));
     }
 
     protected override void OnHandleCreated(EventArgs e) {
@@ -431,10 +412,8 @@ internal sealed partial class MainForm : Form {
         }
 
         _cardsPanel.RowCount = (snapshots.Count + columns - 1) / columns;
-        var rowHeight = LogicalToDeviceUnits(snapshots.Max(ProviderCard.PreferredRowHeight));
-        _cardsPanel.Height = _cardsPanel.RowCount * rowHeight;
         for (var row = 0; row < _cardsPanel.RowCount; row++) {
-            _cardsPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, rowHeight));
+            _cardsPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         }
         for (var index = 0; index < snapshots.Count; index++) {
             var card = new ProviderCard(DisplaySnapshot(snapshots[index])) {
@@ -459,12 +438,11 @@ internal sealed partial class MainForm : Form {
 
     private void AddFullWidthMessage(string message, Color color) {
         var label = Theme.CreateLabel(message, 11, color);
-        label.AutoSize = false;
-        label.Dock = DockStyle.Fill;
+        label.Dock = DockStyle.Top;
         label.Margin = new Padding(8);
         label.TextAlign = ContentAlignment.MiddleCenter;
         _cardsPanel.RowCount = 1;
-        _cardsPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        _cardsPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         _cardsPanel.Controls.Add(label, 0, 0);
         _cardsPanel.SetColumnSpan(label, _cardsPanel.ColumnCount);
     }

@@ -9,21 +9,18 @@ internal sealed class WorkspaceView : UserControl {
     private int _selectedIndex;
 
     internal WorkspaceView() {
-        AutoScaleDimensions = new SizeF(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleMode = AutoScaleMode.Inherit;
         DoubleBuffered = true;
         BackColor = Theme.Background;
         Dock = DockStyle.Fill;
         _layout = new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-        _layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 172));
+        _layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         _navigation = new FlowLayoutPanel {
-            Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false,
-            Padding = new Padding(0, 12, 14, 0), Margin = Padding.Empty, AutoScroll = true
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Top, FlowDirection = FlowDirection.TopDown, WrapContents = false,
+            Padding = new Padding(0, 6, 10, 0), Margin = Padding.Empty
         };
-        var caption = Theme.CreateLabel("WORKSPACE", 8, Theme.MutedText, true);
-        caption.Margin = new Padding(12, 0, 0, 16);
-        _navigation.Controls.Add(caption);
         _content = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Background };
         _layout.Controls.Add(_navigation, 0, 0);
         _layout.Controls.Add(_content, 1, 0);
@@ -34,21 +31,26 @@ internal sealed class WorkspaceView : UserControl {
         var index = _pages.Count;
         var page = new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(10, 8, 0, 0) };
         page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        page.RowStyles.Add(new RowStyle(SizeType.Absolute, 76));
+        page.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        var heading = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-        var headingTitle = Theme.CreateLabel(title, 19, Theme.Text, true);
-        headingTitle.Margin = new Padding(0, 0, 0, 6);
-        heading.Controls.Add(headingTitle);
-        heading.Controls.Add(Theme.CreateLabel(description, 9, Theme.MutedText));
+        var heading = BufferedTable.Content();
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        heading.Margin = new Padding(0, 0, 0, 12);
+        var headingTitle = Theme.CreateLabel(title, 17, Theme.Text, true);
+        headingTitle.Dock = DockStyle.Top;
+        headingTitle.Margin = new Padding(0, 0, 0, 4);
+        var descriptionLabel = Theme.CreateLabel(description, 9, Theme.MutedText);
+        descriptionLabel.Dock = DockStyle.Top;
+        descriptionLabel.Margin = Padding.Empty;
+        heading.AddContentRow(headingTitle);
+        heading.AddContentRow(descriptionLabel);
         var body = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, AutoScroll = true };
         page.Controls.Add(heading, 0, 0);
         page.Controls.Add(body, 0, 1);
         _pages.Add(page);
         _content.Controls.Add(page);
         var button = Theme.CreateButton(navigation);
-        button.AutoSize = false;
-        button.Size = new Size(152, 44);
+        button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         button.Margin = new Padding(0, 0, 0, 8);
         button.TextAlign = ContentAlignment.MiddleLeft;
         button.Name = $"WorkspaceNavigation{index}";

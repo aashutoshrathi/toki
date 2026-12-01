@@ -2,86 +2,60 @@ using Toki.Core;
 
 namespace Toki.Windows;
 
-internal sealed class ProviderCard : UserControl {
-    private const int NameHeight = 36;
-    private const int DetailHeight = 38;
-    private const int FooterHeight = 26;
-    private const int CardPadding = 18;
-    private const int CardMargin = 8;
-    private const int WindowRowHeight = 82;
-    private const int EmptyContentHeight = 40;
-    private const int MinimumCardHeight = 310;
-
+internal sealed class ProviderCard : Panel {
     internal ProviderCard(ProviderSnapshot snapshot) {
-        AutoScaleDimensions = new SizeF(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
         AccessibleName = $"{snapshot.Name} usage";
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
         DoubleBuffered = true;
         BackColor = Theme.Card;
-        Height = MinimumCardHeight;
-        Margin = new Padding(CardMargin);
-        MinimumSize = new Size(300, 280);
+        Margin = new Padding(8);
         Name = $"{snapshot.Id}ProviderCard";
-        Padding = new Padding(CardPadding);
+        Padding = new Padding(16);
 
-        var layout = new BufferedTable {
-            BackColor = Theme.Card,
-            ColumnCount = 1,
-            Dock = DockStyle.Fill,
-            RowCount = 4
-        };
+        var layout = BufferedTable.Content();
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, NameHeight));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, DetailHeight));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, FooterHeight));
 
-        var nameLabel = Theme.CreateLabel(snapshot.Name, 15, Theme.Text, true);
-        nameLabel.Dock = DockStyle.Fill;
-        nameLabel.TextAlign = ContentAlignment.MiddleLeft;
-        layout.Controls.Add(nameLabel, 0, 0);
+        var name = Theme.CreateLabel(snapshot.Name, 15, Theme.Text, true);
+        name.Dock = DockStyle.Top;
+        layout.AddContentRow(name);
+        var detail = Theme.CreateLabel(snapshot.Setup != ProviderSetup.None ? "Setup needed" : snapshot.Detail, 9, Theme.MutedText);
+        detail.Dock = DockStyle.Top;
+        detail.Margin = new Padding(3, 0, 3, 12);
+        detail.UseMnemonic = false;
+        layout.AddContentRow(detail);
 
-        var detailLabel = Theme.CreateLabel(snapshot.Setup != ProviderSetup.None ? "Setup needed" : snapshot.Detail, 9, Theme.MutedText);
-        detailLabel.AutoEllipsis = true;
-        detailLabel.AutoSize = false;
-        detailLabel.Dock = DockStyle.Fill;
-        detailLabel.TextAlign = ContentAlignment.MiddleLeft;
-        layout.Controls.Add(detailLabel, 0, 1);
-
-        var content = new Panel {
-            Margin = Padding.Empty,
-            BackColor = Theme.Card,
-            Dock = DockStyle.Fill
-        };
         if (snapshot.Setup != ProviderSetup.None) {
             var (instructions, guide) = ProviderSetupView.Create(snapshot.Setup);
-            var setup = new BufferedTable { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill };
-            setup.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            setup.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            setup.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            setup.Controls.Add(instructions, 0, 0);
-            setup.Controls.Add(guide, 0, 1);
-            content.Controls.Add(setup);
-        } else if (!string.IsNullOrWhiteSpace(snapshot.Error)) {
-            content.Controls.Add(new Label {
-                AutoSize = false,
-                Dock = DockStyle.Fill,
-                Font = new Font("Segoe UI", 10, FontStyle.Regular, GraphicsUnit.Point),
-                ForeColor = Theme.Error,
-                Text = $"Usage unavailable\n\n{snapshot.Error}",
-                TextAlign = ContentAlignment.MiddleLeft,
-                UseMnemonic = false
-            });
+            instructions.AutoSize = true;
+            instructions.Dock = DockStyle.Top;
+            layout.AddContentRow(instructions);
+            layout.AddContentRow(guide);
         } else {
-            content.Controls.Add(CreateContent(snapshot));
+            if (snapshot.Error is { } error && !string.IsNullOrWhiteSpace(error)) {
+                var message = Theme.CreateLabel(error, 10, Theme.Error);
+                message.Dock = DockStyle.Top;
+                message.UseMnemonic = false;
+                layout.AddContentRow(message);
+            } else {
+                if (snapshot.Windows.Count == 0) {
+                    layout.AddContentRow(Theme.CreateLabel("No usage windows were reported.", 10, Theme.MutedText));
+                }
+                foreach (var window in snapshot.Windows) {
+                    var row = double.IsFinite(window.UsedPercent)
+                        ? (Control)new QuotaWindowView(window)
+                        : Theme.CreateLabel($"{window.Label}: invalid usage data", 10, Theme.Error);
+                    layout.AddContentRow(row);
+                }
+                if (snapshot.ResetCredits is { } credits) {
+                    layout.AddContentRow(new ResetCreditsView(snapshot.Id, credits));
+                }
+            }
+            var checkedLabel = Theme.CreateLabel($"Checked {snapshot.CheckedAt.ToLocalTime():g}", 8.5f, Theme.MutedText);
+            checkedLabel.Dock = DockStyle.Top;
+            checkedLabel.Margin = new Padding(3, 10, 3, 0);
+            layout.AddContentRow(checkedLabel);
         }
-        layout.Controls.Add(content, 0, 2);
-
-        var checkedLabel = Theme.CreateLabel(snapshot.Setup == ProviderSetup.None ? $"Checked {snapshot.CheckedAt.ToLocalTime():g}" : "", 8.5f, Theme.MutedText);
-        checkedLabel.Dock = DockStyle.Fill;
-        checkedLabel.TextAlign = ContentAlignment.MiddleLeft;
-        layout.Controls.Add(checkedLabel, 0, 3);
-
         Controls.Add(layout);
     }
 
@@ -95,107 +69,41 @@ internal sealed class ProviderCard : UserControl {
         e.Graphics.FillPath(brush, path);
         e.Graphics.DrawPath(pen, path);
     }
-
-    internal static int PreferredRowHeight(ProviderSnapshot snapshot) {
-        var cardHeight = NameHeight + DetailHeight + FooterHeight + CardPadding * 2 + ContentHeight(snapshot);
-        return Math.Max(MinimumCardHeight, cardHeight) + CardMargin * 2;
-    }
-
-    private static int ContentHeight(ProviderSnapshot snapshot) {
-        if (!string.IsNullOrWhiteSpace(snapshot.Error)) {
-            return EmptyContentHeight;
-        }
-        var height = snapshot.Windows.Count == 0 ? EmptyContentHeight : snapshot.Windows.Count * WindowRowHeight;
-        return snapshot.ResetCredits is { } credits ? height + ResetCreditsView.MeasureHeight(credits) : height;
-    }
-
-    private static Control CreateContent(ProviderSnapshot snapshot) {
-        var panel = new TableLayoutPanel {
-            AutoScroll = true,
-            BackColor = Theme.Card,
-            ColumnCount = 1,
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0),
-            RowCount = 0
-        };
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-
-        if (snapshot.Windows.Count == 0) {
-            AddRow(panel, CreateMessage("No usage windows were reported.", Theme.MutedText, 10), EmptyContentHeight);
-        } else {
-            foreach (var window in snapshot.Windows) {
-                AddRow(panel, CreateWindowRow(window), WindowRowHeight);
-            }
-        }
-        if (snapshot.ResetCredits is { } credits) {
-            AddRow(panel, new ResetCreditsView(snapshot.Id, credits) { Dock = DockStyle.Top }, ResetCreditsView.MeasureHeight(credits));
-        }
-
-        return panel;
-    }
-
-    private static Control CreateWindowRow(QuotaWindow window) {
-        return double.IsFinite(window.UsedPercent)
-            ? new QuotaWindowView(window) { Dock = DockStyle.Top }
-            : CreateMessage($"{window.Label}: invalid usage data", Theme.Error);
-    }
-
-    private static Label CreateMessage(string text, Color color, float fontSize = 9.5f) {
-        return new Label {
-            AutoSize = false,
-            Dock = DockStyle.Fill,
-            Font = new Font("Segoe UI", fontSize, FontStyle.Regular, GraphicsUnit.Point),
-            ForeColor = color,
-            Text = text,
-            TextAlign = ContentAlignment.MiddleLeft
-        };
-    }
-
-    private static void AddRow(TableLayoutPanel panel, Control control, int height) {
-        var row = panel.RowCount++;
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
-        panel.Controls.Add(control, 0, row);
-    }
 }
 
-internal sealed class QuotaWindowView : UserControl {
+internal sealed class QuotaWindowView : Panel {
     internal QuotaWindowView(QuotaWindow window) {
-        AutoScaleDimensions = new SizeF(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoSize = true;
+        AutoSizeMode = AutoSizeMode.GrowAndShrink;
         DoubleBuffered = true;
         BackColor = Theme.Card;
-        Height = 78;
-        Margin = new Padding(0, 0, 0, 4);
-        Padding = new Padding(0, 4, 0, 0);
+        Dock = DockStyle.Top;
+        Margin = new Padding(0, 0, 0, 10);
 
         var remaining = window.RemainingPercent;
         var label = string.IsNullOrWhiteSpace(window.Label) ? "Usage window" : window.Label;
 
-        var layout = new BufferedTable {
-            BackColor = Theme.Card,
-            ColumnCount = 2,
-            Dock = DockStyle.Fill,
-            RowCount = 3
-        };
+        var layout = BufferedTable.Content(2);
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 14));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowCount = 3;
+        for (var row = 0; row < layout.RowCount; row++) {
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        }
 
         var windowLabel = Theme.CreateLabel(label, 10, Theme.Text, true);
-        windowLabel.Dock = DockStyle.Fill;
-        windowLabel.TextAlign = ContentAlignment.MiddleLeft;
+        windowLabel.Dock = DockStyle.Top;
         layout.Controls.Add(windowLabel, 0, 0);
 
         var remainingLabel = Theme.CreateLabel($"{remaining:0.#}% remaining", 10, remaining <= 20 ? Theme.Amber : Theme.Sage, true);
-        remainingLabel.Dock = DockStyle.Fill;
-        remainingLabel.TextAlign = ContentAlignment.MiddleRight;
+        remainingLabel.Anchor = AnchorStyles.Right;
         layout.Controls.Add(remainingLabel, 1, 0);
 
         var bar = new QuotaBar {
             AccessibleName = $"{label} remaining quota",
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
+            Height = 8,
+            Margin = new Padding(3, 3, 3, 3),
             RemainingPercent = remaining
         };
         layout.Controls.Add(bar, 0, 1);
@@ -205,11 +113,9 @@ internal sealed class QuotaWindowView : UserControl {
             ? $"Resets {resetsAt.ToLocalTime():ddd, MMM d, h:mm tt} (local)"
             : "Reset time unavailable";
         var resetLabel = Theme.CreateLabel(resetText, 8.5f, Theme.MutedText);
-        resetLabel.Dock = DockStyle.Fill;
-        resetLabel.TextAlign = ContentAlignment.MiddleLeft;
+        resetLabel.Dock = DockStyle.Top;
         layout.Controls.Add(resetLabel, 0, 2);
         layout.SetColumnSpan(resetLabel, 2);
-
         Controls.Add(layout);
     }
 }

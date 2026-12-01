@@ -93,6 +93,20 @@ internal sealed class SurfacePanel : Panel {
 
 internal sealed class BufferedTable : TableLayoutPanel {
     internal BufferedTable() { DoubleBuffered = true; }
+
+    internal static BufferedTable Content(int columns = 1) => new() {
+        AutoSize = true,
+        AutoSizeMode = AutoSizeMode.GrowAndShrink,
+        ColumnCount = columns,
+        Dock = DockStyle.Top,
+        Margin = Padding.Empty
+    };
+
+    internal void AddContentRow(Control control) {
+        var row = RowCount++;
+        RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        Controls.Add(control, 0, row);
+    }
 }
 
 internal sealed class DarkComboBox : ComboBox {

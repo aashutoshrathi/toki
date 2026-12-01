@@ -46,8 +46,8 @@ There is no released Windows installer. Get a build from GitHub Actions:
 1. Sign in to GitHub.
 2. Open the **Actions** tab, then the **Windows preview** workflow.
 3. Open the latest run for `release/v4.0.0`, or a run for your pull request.
-4. Download the `toki-windows-preview-4.0.0-preview.9-win-x64` artifact.
-5. Unzip the artifact, then unzip `Toki-windows-preview-4.0.0-preview.9-win-x64.zip`.
+4. Download the `toki-windows-preview-4.0.0-preview.10-win-x64` artifact.
+5. Unzip the artifact, then unzip `Toki-windows-preview-4.0.0-preview.10-win-x64.zip`.
 6. If an older Toki is running, choose **Quit Toki** from its tray menu first. Keep the new extracted files together, then run `Toki.exe`. The compact usage panel opens; the full dashboard stays closed.
 
 The build is unsigned. Windows SmartScreen may show **Windows protected your PC**. Click **More info**, then **Run anyway**. Do not turn off SmartScreen or Defender. If your organization blocks unsigned apps, ask IT or build from source.
@@ -142,24 +142,24 @@ dotnet run --project Windows/Toki.Core.Tests -c Release
 Build the portable package:
 
 ```powershell
-pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.9 -Runtime win-x64
+pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.10 -Runtime win-x64
 ```
 
-The script writes `artifacts/windows/Toki-windows-preview-4.0.0-preview.9-win-x64.zip` and `Toki-windows-preview-4.0.0-preview.9-win-x64.zip.sha256`.
+The script writes `artifacts/windows/Toki-windows-preview-4.0.0-preview.10-win-x64.zip` and `Toki-windows-preview-4.0.0-preview.10-win-x64.zip.sha256`.
 
 Packaging downloads the pinned Python runtime from python.org and verifies its SHA256. The tester needs no separate .NET or Python install. Running the UI directly from source does not include Python; use the packaged build for Remote Control. Trimming and ReadyToRun are off, so the same publish works from macOS with the .NET 10 SDK and `EnableWindowsTargeting`.
 
 ARM64 is optional and untested:
 
 ```powershell
-pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.9 -Runtime win-arm64
+pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.10 -Runtime win-arm64
 ```
 
 ## Continuous integration
 
 `.github/workflows/windows.yml` runs on pull requests to `main` and `release/**`, on pushes to `main` and `release/**` (including `release/v4.0.0`), and on manual dispatch. It runs the core tests, publishes the self-contained `win-x64` package, starts the packaged `Toki.exe` with `--smoke-test`, runs real HTTP pairing/transcript/revocation tests against the bundled Python runtime, and uploads UI smoke images with the zip and its SHA256 file.
 
-The artifact is versioned as `toki-windows-preview-4.0.0-preview.9-win-x64`. It is a preview build, not a stable release or a public installer.
+The artifact is versioned as `toki-windows-preview-4.0.0-preview.10-win-x64`. It is a preview build, not a stable release or a public installer.
 
 The smoke test checks tray-first startup, compact-panel placement, dashboard close-to-tray, outside-click dismissal, and supported native title-bar attributes in light and dark mode before exiting with code 0. It uses fixture quotas and loopback HTTP only, with no provider credentials or provider requests. It does not validate real provider calls. Real validation needs a signed-in tester on Windows.
 
@@ -168,7 +168,7 @@ The smoke test checks tray-first startup, compact-panel placement, dashboard clo
 Compare the zip hash with the `.sha256` file:
 
 ```powershell
-Get-FileHash .\Toki-windows-preview-4.0.0-preview.9-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Toki-windows-preview-4.0.0-preview.10-win-x64.zip -Algorithm SHA256
 ```
 
 ## Limits

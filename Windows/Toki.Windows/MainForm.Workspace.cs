@@ -20,7 +20,7 @@ internal sealed partial class MainForm {
     private bool _scanIncomplete;
     private readonly ComboBox _reach = new DarkComboBox() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly ComboBox _addresses = new DarkComboBox() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly CheckBox _shareTranscripts = new ModernToggle() { Text = "Share recent conversation transcripts with paired devices", AutoSize = true };
+    private readonly CheckBox _shareTranscripts = new ModernToggle() { Text = "Share conversation transcripts", AutoSize = true };
     private readonly Button _remoteToggle = Theme.CreateButton("Start sharing", true);
     private readonly TextBox _connectLink = new() { ReadOnly = true };
     private readonly Label _remoteStatus = new();
@@ -33,8 +33,8 @@ internal sealed partial class MainForm {
         _workspaceTabs = tabs;
         tabs.AddPage("Overview", "Usage overview", "Your remaining quota, across providers.").Controls.Add(_cardsPanel);
         var activity = tabs.AddPage("Activity", "Session & Events", "Track a coding session and see recent changes.");
-        var layout = VerticalLayout(58, 125, -1);
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true };
+        var layout = VerticalLayout(3, 2);
+        var buttons = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         var start = Theme.CreateButton("Start session");
         var stop = Theme.CreateButton("End session");
         var clear = Theme.CreateButton("Clear events");
@@ -43,16 +43,17 @@ internal sealed partial class MainForm {
         clear.Click += (_, _) => { _activity.ClearEvents(); RenderActivity(); };
         buttons.Controls.AddRange([start, stop, clear]);
         layout.Controls.Add(buttons, 0, 0);
-        _sessionSummary.Dock = DockStyle.Fill;
-        _sessionSummary.AutoEllipsis = true;
+        _sessionSummary.Dock = DockStyle.Top;
+        _sessionSummary.AutoSize = true;
+        _sessionSummary.Margin = new Padding(3, 6, 3, 12);
         layout.Controls.Add(_sessionSummary, 0, 1);
         ConfigureList(_eventList);
         _eventList.HorizontalScrollbar = true;
         layout.Controls.Add(_eventList, 0, 2);
         activity.Controls.Add(layout);
         var sessions = tabs.AddPage("Conversations", "Recent conversations", "Pick up where you left off. History from this computer.");
-        var sessionLayout = VerticalLayout(44, 56, -1);
-        var filters = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        var sessionLayout = VerticalLayout(3, 2);
+        var filters = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         _sessionSearch.BorderStyle = BorderStyle.FixedSingle;
         _sessionSearch.BackColor = Theme.Card;
         _sessionSearch.ForeColor = Theme.Text;
@@ -65,7 +66,9 @@ internal sealed partial class MainForm {
         _sessionProvider.SelectedIndexChanged += (_, _) => RenderSessionList();
         filters.Controls.AddRange([_sessionSearch, _sessionProvider]);
         sessionLayout.Controls.Add(filters, 0, 0);
-        _scanStatus.Dock = DockStyle.Fill;
+        _scanStatus.Dock = DockStyle.Top;
+        _scanStatus.AutoSize = true;
+        _scanStatus.Margin = new Padding(3, 6, 3, 12);
         _scanStatus.Text = "Recent local conversations, not a list of live agents. Refreshes every 15 seconds.";
         sessionLayout.Controls.Add(_scanStatus, 0, 1);
         _sessionList.Dock = DockStyle.Fill;
@@ -100,11 +103,12 @@ internal sealed partial class MainForm {
         return tabs;
     }
 
-    private static TableLayoutPanel VerticalLayout(params int[] heights) {
-        var layout = new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = heights.Length };
+    private static BufferedTable VerticalLayout(int rows, int fillRow = -1) {
+        var layout = fillRow < 0 ? BufferedTable.Content() : new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 1 };
+        layout.RowCount = rows;
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        foreach (var height in heights) {
-            layout.RowStyles.Add(height < 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
+        for (var row = 0; row < rows; row++) {
+            layout.RowStyles.Add(row == fillRow ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
         }
         return layout;
     }
@@ -116,8 +120,17 @@ internal sealed partial class MainForm {
         list.BorderStyle = BorderStyle.None;
         list.IntegralHeight = false;
         list.DrawMode = DrawMode.OwnerDrawFixed;
-        list.ItemHeight = LogicalToPixels(list, 32);
-        list.DpiChangedAfterParent += (_, _) => list.ItemHeight = LogicalToPixels(list, 32);
+        void FitItems() {
+            if (!list.IsHandleCreated) {
+                return;
+            }
+            using var graphics = list.CreateGraphics();
+            var textHeight = TextRenderer.MeasureText(graphics, "Ag", list.Font).Height;
+            list.ItemHeight = Math.Min(255, textHeight + LogicalToPixels(list, 12));
+        }
+        list.HandleCreated += (_, _) => FitItems();
+        list.FontChanged += (_, _) => FitItems();
+        list.DpiChangedAfterParent += (_, _) => FitItems();
         list.DrawItem += (_, e) => {
             if (e.Index < 0) { return; }
             using var brush = new SolidBrush((e.State & DrawItemState.Selected) != 0 ? Theme.CardHover : Theme.Card);
@@ -131,12 +144,12 @@ internal sealed partial class MainForm {
     private static int LogicalToPixels(Control control, int value) => (int)Math.Round(value * control.DeviceDpi / 96.0);
 
     private Control CreateRemotePanel() {
-        var layout = VerticalLayout(64, 44, 36, 36, 42, 44, -1, 44);
+        var layout = VerticalLayout(8);
         var note = Theme.CreateLabel("Pair with a six-digit code. Sharing is read-only and stays off after restart. Transcripts are optional and include prompts and tool output.", 9.5f, Theme.MutedText);
-        note.AutoSize = false;
-        note.Dock = DockStyle.Fill;
+        note.Dock = DockStyle.Top;
+        note.Margin = new Padding(3, 0, 3, 10);
         layout.Controls.Add(note, 0, 0);
-        var options = new FlowLayoutPanel { Dock = DockStyle.Fill };
+        var options = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
         _reach.Items.AddRange(["This computer", "Local network", "Tailscale"]);
         _reach.SelectedIndex = 0;
         _reach.Width = 140;
@@ -177,7 +190,8 @@ internal sealed partial class MainForm {
         _connectLink.BackColor = Theme.Card;
         _connectLink.ForeColor = Theme.Text;
         layout.Controls.Add(_connectLink, 0, 3);
-        _remoteStatus.Dock = DockStyle.Fill;
+        _remoteStatus.Dock = DockStyle.Top;
+        _remoteStatus.AutoSize = true;
         layout.Controls.Add(_remoteStatus, 0, 4);
         var copy = Theme.CreateButton("Copy connect link");
         copy.Click += (_, _) => {
@@ -187,6 +201,8 @@ internal sealed partial class MainForm {
         };
         layout.Controls.Add(copy, 0, 5);
         ConfigureList(_devices);
+        _devices.Dock = DockStyle.Top;
+        _devices.Height = 120;
         layout.Controls.Add(_devices, 0, 6);
         var revoke = Theme.CreateButton("Revoke selected device");
         revoke.Click += (_, _) => {
