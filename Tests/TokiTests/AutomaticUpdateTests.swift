@@ -91,7 +91,7 @@ final class AutomaticUpdateTests: XCTestCase {
         return session
     }
 
-    func testAutomaticUpdatesDefaultOffAndPersist() async {
+    func testAutomaticUpdatesDefaultOnAndPersist() async {
         let store = defaults()
         let checker = UpdateChecker(
             session: session(data: releaseData()),
@@ -101,7 +101,12 @@ final class AutomaticUpdateTests: XCTestCase {
             mockVersion: nil,
             installHandler: { _ in }
         )
+        XCTAssertTrue(checker.automaticUpdatesEnabled)
+
+        checker.setAutomaticUpdatesEnabled(false)
         XCTAssertFalse(checker.automaticUpdatesEnabled)
+        XCTAssertEqual(store.object(forKey: "automaticUpdatesEnabled") as? Bool, false)
+        XCTAssertFalse(UpdateChecker(currentVersion: "9.0.0", defaults: store, mockVersion: nil).automaticUpdatesEnabled)
 
         checker.setAutomaticUpdatesEnabled(true)
         let checked = await waitFor { !checker.isChecking }
@@ -166,10 +171,13 @@ final class AutomaticUpdateTests: XCTestCase {
 
     func testManualInstallWaitsForAnInFlightCheck() async {
         let recorder = Recorder()
+        let store = defaults()
+        // This test is about the manual path; keep the automatic installer out of it.
+        store.set(false, forKey: "automaticUpdatesEnabled")
         let checker = UpdateChecker(
             session: session(data: releaseData()),
             currentVersion: "3.4.7",
-            defaults: defaults(),
+            defaults: store,
             mockVersion: nil,
             installHandler: { _ in recorder.installs += 1 }
         )
