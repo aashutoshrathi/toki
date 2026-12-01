@@ -11,12 +11,47 @@ struct BrewCaskInstall: Equatable, Sendable {
     var brewBinary: String { brewPrefix + "/bin/brew" }
 }
 
-/// A finished `brew` invocation. `status` is nil when brew could not be launched at all.
+/// A finished `brew` invocation. `status` is nil when brew could not be launched at all;
+/// `timedOut` is set when the deadline expired and the process was terminated.
 struct BrewCaskResult: Equatable, Sendable {
     let status: Int32?
     let output: String
+    var timedOut: Bool = false
 
-    var succeeded: Bool { status == 0 }
+    var succeeded: Bool { status == 0 && !timedOut }
+}
+
+/// Collects pipe output on the readability queue so a descendant that inherits the write end
+/// cannot keep the caller blocked in `readDataToEndOfFile` after brew itself has exited.
+private final class BrewOutputCollector: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var buffer = Data()
+    private var finished = false
+
+    func append(_ data: Data) {
+        condition.lock()
+        buffer.append(data)
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func finish() {
+        condition.lock()
+        finished = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func waitForFinish(timeout: TimeInterval) -> Data {
+        condition.lock()
+        let deadline = Date().addingTimeInterval(timeout)
+        while !finished {
+            if !condition.wait(until: deadline) { break }
+        }
+        let data = buffer
+        condition.unlock()
+        return data
+    }
 }
 
 enum BrewCask {
@@ -138,7 +173,18 @@ enum BrewCask {
     /// Runs off the main actor because brew takes minutes.
     static let pinnedTapEnvironment = ["HOMEBREW_NO_AUTO_UPDATE": "1"]
 
-    static func run(_ arguments: [String], brewBinary: String, environment: [String: String] = [:]) async -> BrewCaskResult {
+    /// A brew step that has not finished in this long is treated as hung. The value is
+    /// deliberately generous: a cold `brew upgrade --cask` can download a full DMG.
+    static let defaultTimeout: TimeInterval = 900
+    static let terminationGracePeriod: TimeInterval = 5
+
+    static func run(
+        _ arguments: [String],
+        brewBinary: String,
+        environment: [String: String] = [:],
+        timeout: TimeInterval = defaultTimeout,
+        gracePeriod: TimeInterval = terminationGracePeriod
+    ) async -> BrewCaskResult {
         await withCheckedContinuation { continuation in
             DispatchQueue.global().async {
                 let process = Process()
@@ -150,16 +196,51 @@ enum BrewCask {
                 let pipe = Pipe()
                 process.standardOutput = pipe
                 process.standardError = pipe
+                let collector = BrewOutputCollector()
+                let handle = pipe.fileHandleForReading
+                handle.readabilityHandler = { readable in
+                    let data = readable.availableData
+                    if data.isEmpty {
+                        readable.readabilityHandler = nil
+                        collector.finish()
+                    } else {
+                        collector.append(data)
+                    }
+                }
                 do {
                     try process.run()
-                    // Drain before waiting, or a step that fills the pipe buffer blocks forever.
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    let deadline = Date().addingTimeInterval(timeout)
+                    while process.isRunning && Date() < deadline {
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    var timedOut = false
+                    if process.isRunning {
+                        timedOut = true
+                        process.terminate()
+                        let graceDeadline = Date().addingTimeInterval(terminationGracePeriod)
+                        while process.isRunning && Date() < graceDeadline {
+                            Thread.sleep(forTimeInterval: 0.05)
+                        }
+                        if process.isRunning {
+                            kill(process.processIdentifier, SIGKILL)
+                        }
+                    }
                     process.waitUntilExit()
+                    // A descendant can inherit the pipe and keep it open after brew exits.
+                    // Drain what is already buffered, then stop waiting for EOF.
+                    var output = String(data: collector.waitForFinish(timeout: 2), encoding: .utf8) ?? ""
+                    handle.readabilityHandler = nil
+                    if timedOut {
+                        if !output.isEmpty { output += "\n" }
+                        output += "brew timed out after \(Int(timeout.rounded()))s"
+                    }
                     continuation.resume(returning: BrewCaskResult(
-                        status: process.terminationStatus,
-                        output: String(data: data, encoding: .utf8) ?? ""
+                        status: timedOut ? 124 : process.terminationStatus,
+                        output: output,
+                        timedOut: timedOut
                     ))
                 } catch {
+                    handle.readabilityHandler = nil
                     continuation.resume(returning: BrewCaskResult(status: nil, output: error.localizedDescription))
                 }
             }

@@ -31,6 +31,7 @@ struct AvailableUpdate: Equatable {
     let releaseURL: URL
     let downloadURL: URL
     let isPrerelease: Bool
+    var digest: String? = nil
     var whyUpdate: String? = nil
 }
 
@@ -38,10 +39,12 @@ struct GitHubRelease: Decodable, Sendable {
     struct Asset: Decodable, Equatable, Sendable {
         let name: String
         let browserDownloadURL: URL
+        var digest: String? = nil
 
         enum CodingKeys: String, CodingKey {
             case name
             case browserDownloadURL = "browser_download_url"
+            case digest
         }
     }
 
@@ -246,6 +249,11 @@ final class UpdateChecker: ObservableObject {
                 continue
             }
             let result = await BrewCask.run(command, brewBinary: install.brewBinary, environment: BrewCask.pinnedTapEnvironment)
+            // A timed-out uninstall may already have removed the bundle. Treat it as removed
+            // so the recovery path reinstalls the old cask instead of claiming nothing changed.
+            if result.timedOut, BrewCask.isUninstall(command) {
+                uninstalled = true
+            }
             guard result.succeeded else {
                 await recoverFromFailedCaskSwitch(
                     install: install, target: target, uninstalled: uninstalled, failure: result
@@ -372,7 +380,8 @@ final class UpdateChecker: ObservableObject {
             do {
                 let prepared = try await UpdateInstaller.prepare(
                     downloadURL: update.downloadURL,
-                    expectedVersion: update.version
+                    expectedVersion: update.version,
+                    expectedDigest: update.digest
                 )
                 persistPendingUpdate(target: update.version)
                 try UpdateInstaller.launchHelper(for: prepared)
@@ -408,6 +417,10 @@ final class UpdateChecker: ObservableObject {
         let cask = install.cask
         let upgrade = BrewCask.upgradeCommand(for: cask)
         var result = await BrewCask.run(upgrade, brewBinary: install.brewBinary)
+        if result.timedOut {
+            failBrewTimeout(result, cask: cask)
+            return
+        }
         guard result.status != nil else {
             failBrewHandoff(
                 code: "brew_missing",
@@ -424,6 +437,10 @@ final class UpdateChecker: ObservableObject {
         if result.succeeded, !brewDelivered(update) {
             _ = await BrewCask.run(BrewCask.refreshCommand, brewBinary: install.brewBinary)
             result = await BrewCask.run(upgrade, brewBinary: install.brewBinary)
+            if result.timedOut {
+                failBrewTimeout(result, cask: cask)
+                return
+            }
         }
 
         guard result.succeeded, brewDelivered(update) else {
@@ -467,6 +484,14 @@ final class UpdateChecker: ObservableObject {
         DiagnosticLogger.shared.record(.error, component: "updater", code: code, detail: detail ?? message)
         installError = message
         isInstalling = false
+    }
+
+    private func failBrewTimeout(_ result: BrewCaskResult, cask: String) {
+        failBrewHandoff(
+            code: "brew_timeout",
+            message: "brew did not finish in time. \(BrewCask.recoveryAdvice(for: cask))",
+            detail: "timedOut=true output=\(result.output.suffix(200))"
+        )
     }
 
     /// Reopens the app after brew replaced the bundle; these casks have no quit/reopen
@@ -653,6 +678,7 @@ final class UpdateChecker: ObservableObject {
                 releaseURL: release.htmlURL,
                 downloadURL: asset.browserDownloadURL,
                 isPrerelease: release.prerelease,
+                digest: asset.digest,
                 whyUpdate: release.body.flatMap(Self.whyUpdateLine(fromNotes:))
             )
             availableUpdate = update

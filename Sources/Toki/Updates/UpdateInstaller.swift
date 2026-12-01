@@ -1,9 +1,24 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 struct PreparedUpdate {
     let stagedAppURL: URL
     let targetAppURL: URL
+    let version: String
+}
+
+struct HelperRequest: Equatable {
+    let stagedAppURL: URL
+    let targetAppURL: URL
+    let expectedVersion: String
+    let parentPID: Int32
+}
+
+enum HelperInvocation: Equatable {
+    case notHelper
+    case invalid(String)
+    case install(HelperRequest)
 }
 
 // Reference box so the concurrent stderr read can hand its result back across the
@@ -12,18 +27,73 @@ private final class DataBox: @unchecked Sendable {
     var data = Data()
 }
 
+/// Rejects a redirect before URLSession follows it, so the download can only move between
+/// GitHub-controlled hosts. Returning nil cancels the redirect and leaves the 3xx response,
+/// which `prepare` then rejects because it is not a success status.
+private final class TrustedRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, UpdateInstaller.isTrustedAssetURL(url) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 enum UpdateInstaller {
-    static func prepare(downloadURL: URL, expectedVersion: String) async throws -> PreparedUpdate {
-        guard downloadURL.scheme == "https", downloadURL.host == "github.com", downloadURL.pathExtension.lowercased() == "dmg" else {
+    /// Hosts GitHub uses for the initial release URL and the asset CDN it redirects to.
+    /// Redirects are checked hop by hop so a compromised or misconfigured release cannot
+    /// hand the updater an arbitrary host.
+    private static let trustedAssetHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    ]
+
+    static func prepare(
+        downloadURL: URL,
+        expectedVersion: String,
+        expectedDigest: String? = nil
+    ) async throws -> PreparedUpdate {
+        guard isTrustedDownloadURL(downloadURL) else {
             throw LocalizedErrorMessage("The release download is not a trusted GitHub DMG.")
+        }
+        let expectedSHA256: String?
+        if let expectedDigest {
+            guard let normalized = normalizedSHA256Digest(expectedDigest) else {
+                throw LocalizedErrorMessage("The release download has an invalid checksum.")
+            }
+            expectedSHA256 = normalized
+        } else {
+            expectedSHA256 = nil
         }
 
         var request = URLRequest(url: downloadURL)
         request.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = 60
-        let (temporaryDownload, response) = try await URLSession.shared.download(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        let redirectGuard = TrustedRedirectDelegate()
+        let (temporaryDownload, response) = try await URLSession.shared.download(
+            for: request,
+            delegate: redirectGuard
+        )
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let finalURL = http.url,
+              isTrustedAssetURL(finalURL) else {
             throw LocalizedErrorMessage("GitHub could not download the update.")
+        }
+        if let expectedSHA256 {
+            let actual = try sha256Hex(of: temporaryDownload)
+            guard actual == expectedSHA256 else {
+                throw LocalizedErrorMessage("The downloaded update did not match the release checksum.")
+            }
         }
 
         let workingDirectory = FileManager.default.temporaryDirectory
@@ -51,7 +121,11 @@ enum UpdateInstaller {
             mountURL = nil
             try? FileManager.default.removeItem(at: dmgURL)
 
-            return PreparedUpdate(stagedAppURL: stagedApp, targetAppURL: installedAppURL())
+            return PreparedUpdate(
+                stagedAppURL: stagedApp,
+                targetAppURL: installedAppURL(),
+                version: expectedVersion
+            )
         } catch {
             if let mountURL { try? unmount(mountURL) }
             try? FileManager.default.removeItem(at: workingDirectory)
@@ -69,23 +143,124 @@ enum UpdateInstaller {
             "--install-update",
             update.stagedAppURL.path,
             update.targetAppURL.path,
+            update.version,
             String(ProcessInfo.processInfo.processIdentifier)
         ]
         try process.run()
     }
 
-    static func runHelperIfRequested(arguments: [String]) -> Bool {
-        guard arguments.count == 5, arguments[1] == "--install-update" else { return false }
+    /// Classifies the command line before any filesystem work. A malformed helper invocation
+    /// is reported as such rather than falling through to a normal app launch, so a caller
+    /// cannot use a bad argument list to leave the app running in an unexpected state.
+    static func helperInvocation(arguments: [String]) -> HelperInvocation {
+        guard arguments.count >= 2, arguments[1] == "--install-update" else {
+            return .notHelper
+        }
+        guard arguments.count == 6 else {
+            return .invalid("The update helper was invoked with the wrong number of arguments.")
+        }
+        guard let parentPID = Int32(arguments[5]), parentPID > 0 else {
+            return .invalid("The update helper received an invalid parent process id.")
+        }
         let stagedApp = URL(fileURLWithPath: arguments[2])
         let targetApp = URL(fileURLWithPath: arguments[3])
-        // Fail safe: a malformed PID means continue normal startup, not exit the app.
-        guard let parentPID = Int32(arguments[4]) else { return false }
+        let expectedVersion = arguments[4]
+        if let error = validateHelperRequest(
+            stagedApp: stagedApp,
+            targetApp: targetApp,
+            parentPID: parentPID,
+            expectedVersion: expectedVersion
+        ) {
+            return .invalid(error)
+        }
+        return .install(HelperRequest(
+            stagedAppURL: stagedApp,
+            targetAppURL: targetApp,
+            expectedVersion: expectedVersion,
+            parentPID: parentPID
+        ))
+    }
 
-        while kill(parentPID, 0) == 0 {
+    /// The helper runs as the same user as the app it replaces, so path checks are about
+    /// keeping a stray local invocation from turning into an arbitrary file swap, not about
+    /// defending against a different account. The staged bundle must be the one `prepare`
+    /// created under the temporary directory, and the target must be the bundle this helper
+    /// is running from.
+    static func validateHelperRequest(
+        stagedApp: URL,
+        targetApp: URL,
+        parentPID: Int32,
+        expectedVersion: String,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+        runningBundle: URL = Bundle.main.bundleURL
+    ) -> String? {
+        guard parentPID > 0 else {
+            return "The update helper received an invalid parent process id."
+        }
+        guard !expectedVersion.isEmpty else {
+            return "The update helper received an empty version."
+        }
+        let staged = stagedApp.standardizedFileURL
+        let target = targetApp.standardizedFileURL
+        guard staged.lastPathComponent == "Toki.app", staged.pathExtension == "app" else {
+            return "The staged update is not a Toki app bundle."
+        }
+        guard target.pathExtension == "app" else {
+            return "The update target is not an app bundle."
+        }
+        guard staged != target else {
+            return "The staged update and the target are the same bundle."
+        }
+        let stagingRoot = staged.deletingLastPathComponent().standardizedFileURL
+        guard stagingRoot.lastPathComponent.hasPrefix("TokiUpdate-") else {
+            return "The staged update is not in a Toki update directory."
+        }
+        guard stagingRoot.deletingLastPathComponent().standardizedFileURL
+            == temporaryDirectory.standardizedFileURL else {
+            return "The staged update is outside the temporary directory."
+        }
+        guard target == runningBundle.standardizedFileURL else {
+            return "The update target is not the running app bundle."
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: staged.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return "The staged update is missing."
+        }
+        return nil
+    }
+
+    /// Waits for the app that launched the helper to exit. A positive PID is required, and
+    /// the wait is bounded so a stuck or reused PID cannot leave the helper running forever.
+    static func waitForParentExit(pid: Int32, timeout: TimeInterval) -> Bool {
+        guard pid > 0 else { return false }
+        let deadline = Date().addingTimeInterval(timeout)
+        while kill(pid, 0) == 0 {
+            if Date() >= deadline { return false }
             Thread.sleep(forTimeInterval: 0.2)
+        }
+        return true
+    }
+
+    static func runHelper(_ request: HelperRequest) -> Bool {
+        guard waitForParentExit(pid: request.parentPID, timeout: 60) else {
+            fputs("Toki update failed: the previous app did not exit.\n", stderr)
+            return false
+        }
+        do {
+            // Re-verify the copied bundle immediately before the swap. `prepare` verified the
+            // mounted copy; this catches a staged bundle that changed on disk in between.
+            try verify(app: request.stagedAppURL, expectedVersion: request.expectedVersion)
+        } catch {
+            DiagnosticLogger.shared.record(.error, component: "updater_helper", code: "staged_verify_failed", detail: diagnosticErrorDetail(error))
+            DiagnosticLogger.shared.flush()
+            fputs("Toki update failed: \(error.localizedDescription)\n", stderr)
+            return false
         }
 
         let fileManager = FileManager.default
+        let targetApp = request.targetAppURL
+        let stagedApp = request.stagedAppURL
         let backup = targetApp.deletingLastPathComponent()
             .appendingPathComponent("Toki.previous.app", isDirectory: true)
         do {
@@ -113,8 +288,53 @@ enum UpdateInstaller {
             DiagnosticLogger.shared.record(.error, component: "updater_helper", code: "replace_failed", detail: diagnosticErrorDetail(error))
             DiagnosticLogger.shared.flush()
             fputs("Toki update failed: \(error.localizedDescription)\n", stderr)
+            return false
         }
         return true
+    }
+
+    static func isTrustedDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme == "https",
+              url.host?.lowercased() == "github.com",
+              url.pathExtension.lowercased() == "dmg",
+              !url.path.contains("..") else {
+            return false
+        }
+        return url.path.hasPrefix("/aashutoshrathi/toki/releases/download/")
+    }
+
+    static func isTrustedAssetURL(_ url: URL) -> Bool {
+        guard url.scheme == "https", let host = url.host?.lowercased() else { return false }
+        return trustedAssetHosts.contains(host)
+    }
+
+    /// GitHub reports asset digests as `sha256:<hex>`. Accept a bare 64-character hex digest
+    /// too, but reject anything else rather than silently skipping verification.
+    static func normalizedSHA256Digest(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hex: String
+        if trimmed.hasPrefix("sha256:") {
+            hex = String(trimmed.dropFirst("sha256:".count))
+        } else if trimmed.count == 64 {
+            hex = trimmed
+        } else {
+            return nil
+        }
+        guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return hex
+    }
+
+    static func sha256Hex(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let data = try handle.read(upToCount: 1 << 20) ?? Data()
+            if data.isEmpty { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     static func installedAppURL() -> URL {
