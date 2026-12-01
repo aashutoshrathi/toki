@@ -682,9 +682,13 @@ enum ActiveAgentScanner {
         }
         var environment: [String] = []
         while index < buffer.count {
-            guard let entry = nextString() else { break }
+            // A partial entry means the buffer was cut short; that is a failed read, not data.
+            guard let entry = nextString() else { return nil }
             if !entry.isEmpty { environment.append(entry) }
         }
+        // The kernel omits the environment entirely for some processes. An empty list is not
+        // "this process had no environment"; it is "the read did not return one".
+        guard !environment.isEmpty else { return nil }
         return environment
     }
 

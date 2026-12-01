@@ -227,45 +227,51 @@ function tokenedRequest(p, o, inQuery, scope) {
   return requestDeadline(() => fetch(url, opts), scope);
 }
 
-// Credential-free: a current server advertises Bearer support on every JSON response, including
-// the 403 an unauthenticated request gets. Sending no token means this probe can never leak one.
-async function serverSupportsBearer(scope) {
-  const response = await requestDeadline(
-    () => fetch(API_BASE + "/api/agents", { signal: scope.signal }),
-    scope
-  );
-  return response.headers.get("X-Toki-Auth") === "bearer";
+// Credential-free: does the browser let this page send an Authorization header at all? A dummy
+// token answers it without exposing the session token. Any response means the preflight allowed
+// the header, so the server understands Bearer even if it rejected the token.
+async function headerRequestReachesServer(scope) {
+  try {
+    await requestDeadline(
+      () => fetch(API_BASE + "/api/agents", {
+        headers: { Authorization: "Bearer toki-probe" },
+        signal: scope.signal,
+      }),
+      scope
+    );
+    return true;
+  } catch (blocked) {
+    return false;
+  }
 }
 
 // Probe with GET: old servers either return 403 same-origin or fail the header preflight cross-origin.
 async function resolveTokenTransport(generation, scope) {
   if (tokenTransport) return tokenTransport;
-  let confirmedLegacy = false;
   try {
-    const probe = await tokenedRequest("/api/agents", undefined, false, scope);
-    if (probe.status != 403 || probe.headers.get("X-Toki-Auth") === "bearer") {
-      // Any other answer means the server processed the Bearer header. A current server
-      // advertises that even on a 403, which then means the token is bad or expired -- not
-      // that the header is unsupported -- so the token must not be retried in the URL.
-      if (generation == authGeneration) tokenTransport = "header";
-      return tokenTransport;
-    }
-    // A bare 403 is ambiguous: a server that predates Bearer, or one that rejected this token.
+    // Any answer at all proves the browser was allowed to send Authorization, which means the
+    // server understands Bearer. A 403 then means the token is bad or expired -- not that the
+    // header is unsupported -- so the token must never be retried in the URL.
+    await tokenedRequest("/api/agents", undefined, false, scope);
+    if (generation == authGeneration) tokenTransport = "header";
+    return tokenTransport;
   } catch (rejected) {
-    // A rejected fetch proves nothing on its own: the browser may have refused the preflight,
-    // or the network may have dropped a request the server actually received.
+    // The request never left: the preflight was refused, or the network failed.
   }
-  // Only a credential-free confirmation may send the session token into a URL. If it cannot be
-  // made, stay on the header and let the request fail rather than leak the token to a maybe.
+  // Credential-free: is the server reachable at all? Without that, a dropped request says
+  // nothing about which transport it supports.
   try {
-    confirmedLegacy = !(await serverSupportsBearer(scope));
+    await requestDeadline(
+      () => fetch(API_BASE + "/api/agents", { signal: scope.signal }),
+      scope
+    );
   } catch (unreachable) {
     return "header";
   }
-  if (!confirmedLegacy) {
-    if (generation == authGeneration) tokenTransport = "header";
-    return tokenTransport;
-  }
+  // Reachable, but the header request did not leave. The dummy token settles whether that was
+  // the browser refusing Authorization (a server that predates Bearer) or a one-off failure.
+  if (await headerRequestReachesServer(scope)) return "header";
+  // Only now, with the server reachable and the header refused, may the token go in a URL.
   try {
     const probe = await tokenedRequest("/api/agents", undefined, true, scope);
     if (probe.ok) {

@@ -4393,7 +4393,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         if self.headers.get("Origin") == HOSTED_ORIGIN:
             self.send_header("Access-Control-Allow-Origin", HOSTED_ORIGIN)
-            self.send_header("Access-Control-Expose-Headers", "X-Toki-Auth")
 
     def _secure(self, document=False):
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -4508,10 +4507,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        # Lets the page tell "this server understands Bearer auth" apart from "this token is
-        # bad". Without it, a 403 from an expired session looks like a legacy server and the
-        # page falls back to putting the token in the query string.
-        self.send_header("X-Toki-Auth", "bearer")
         self._secure()
         self._cors()
         self.end_headers()

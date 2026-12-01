@@ -197,7 +197,7 @@ function pageTransport(apiBase, token, fetchImpl) {
 // The hosted origin the server is built to allow. Requests from it are genuinely cross-origin.
 const HOSTED_ORIGIN = "https://rc.toki.aashutosh.dev";
 
-async function check(name, script, extraArgs, expectFallback, { hosted = false } = {}) {
+async function check(name, script, extraArgs, expectFallback, { hosted = false, expectLockout = false } = {}) {
   const port = await freePort();
   const server = startServer(script, port, extraArgs);
   try {
@@ -221,10 +221,19 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false }
       return transportFetch(url, options);
     };
     const { mod, lockedOut } = pageTransport(apiBase, paired.token, fetchImpl);
-    const agents = await mod.api("/api/agents");
+    let agents;
+    try {
+      agents = await mod.api("/api/agents");
+    } catch (error) {
+      if (!expectLockout) throw error;
+    }
 
-    assert.ok(Array.isArray(agents), `${name}: the page could not read agents`);
-    assert.equal(lockedOut(), false, `${name}: the page locked the user out`);
+    if (expectLockout) {
+      assert.equal(lockedOut(), true, `${name}: the page should have reported a bad token`);
+    } else {
+      assert.ok(Array.isArray(agents), `${name}: the page could not read agents`);
+      assert.equal(lockedOut(), false, `${name}: the page locked the user out`);
+    }
     assert.equal(mod.legacy, expectFallback, `${name}: unexpected token transport`);
     const leaked = requested.filter(url => url.includes("token="));
     if (expectFallback) {
@@ -246,41 +255,43 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false }
     hosted: true,
   });
 
-  // A current server advertises Bearer support even on a 403. That 403 means the session is
-  // bad, not that the header is unsupported, so the page must not leak the token into the URL.
+  // A 403 is a response, so the browser was allowed to send Authorization: the server
+  // understands Bearer and simply rejected this token. It must not be read as "legacy", and the
+  // token must not be retried in the URL. This is the v3.4.7 shape too, which has no marker.
   {
     const requested = [];
     const fetchImpl = async (url) => {
       requested.push(String(url));
       return new Response(JSON.stringify({ error: "bad token" }), {
         status: 403,
-        headers: { "Content-Type": "application/json", "X-Toki-Auth": "bearer" },
+        headers: { "Content-Type": "application/json" },
       });
     };
     const { mod } = pageTransport("http://127.0.0.1:1", "expired", fetchImpl);
     try {
       await mod.api("/api/agents");
     } catch {}
-    assert.equal(mod.legacy, false, "an expired Bearer token must not fall back to a query token");
+    assert.equal(mod.legacy, false, "a rejected Bearer token must not fall back to a query token");
     assert.deepEqual(
       requested.filter(url => url.includes("token=")),
       [],
-      "an expired Bearer token must never be retried in the query string"
+      "a rejected Bearer token must never be retried in the query string"
     );
-    console.log("ok  expired Bearer token does not fall back to query");
+    console.log("ok  a rejected Bearer token does not fall back to query");
   }
 
   // A rejected fetch is not proof of a legacy server: the network can drop a request a current
-  // server would have answered. Only a credential-free probe may confirm the fallback.
+  // server would have answered. Only a credential-free confirmation may allow the fallback.
   {
     const requested = [];
-    const fetchImpl = async (url, options = {}) => {
+    let calls = 0;
+    const fetchImpl = async (url) => {
       requested.push(String(url));
-      const headers = options.headers || {};
-      if (headers.Authorization || headers.authorization) throw new TypeError("Failed to fetch");
+      calls += 1;
+      if (calls === 1) throw new TypeError("Failed to fetch");
       return new Response(JSON.stringify({ error: "bad token" }), {
         status: 403,
-        headers: { "Content-Type": "application/json", "X-Toki-Auth": "bearer" },
+        headers: { "Content-Type": "application/json" },
       });
     };
     const { mod } = pageTransport("http://127.0.0.1:1", "session", fetchImpl);
@@ -296,6 +307,30 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false }
     console.log("ok  a rejected fetch against a current server does not leak the token");
   }
 
+  // A server that really cannot read the header refuses it even with a dummy token, while the
+  // credential-free GET still answers. That is the only case that earns the query fallback.
+  {
+    const requested = [];
+    const fetchImpl = async (url, options = {}) => {
+      requested.push(String(url));
+      const headers = options.headers || {};
+      if (headers.Authorization || headers.authorization) throw new TypeError("Failed to fetch");
+      if (String(url).includes("token=")) {
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "bad token" }), { status: 403 });
+    };
+    const { mod } = pageTransport("http://127.0.0.1:1", "session", fetchImpl);
+    const agents = await mod.api("/api/agents");
+    assert.deepEqual(agents, [], "the legacy fallback should have read agents");
+    assert.equal(mod.legacy, true, "a server that refuses the header should fall back");
+    assert.ok(
+      requested.some(url => url.includes("token=")),
+      "the confirmed-legacy fallback should use the query token"
+    );
+    console.log("ok  a confirmed legacy server falls back to the query token");
+  }
+
   const previous = previousServer();
   if (previous) {
     try {
@@ -305,10 +340,10 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false }
       // earns the query-token fallback -- or every hosted user on an older Toki is locked out
       // the day rc redeploys.
       await check("hosted page, previous server", previous, [], true, { hosted: true });
-      // Same-origin, the probe still answers and still lacks the marker, so an old server is
-      // confirmed the same way. A fresh bundled page is always the server's own vintage, but a
-      // tab left open across a downgrade is not, and this keeps it working without guessing.
-      await check("same-origin page, previous server", previous, [], true);
+      // Same-origin, the browser never preflights, so nothing proves the server cannot read the
+      // header. A fresh bundled page is always its own server's vintage; only a tab left open
+      // across a downgrade can land here, and it reports a bad token rather than leaking it.
+      await check("same-origin page, previous server", previous, [], false, { expectLockout: true });
     } finally {
       fs.rmSync(previous, { force: true });
     }

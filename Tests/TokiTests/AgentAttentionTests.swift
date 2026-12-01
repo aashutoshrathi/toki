@@ -187,15 +187,21 @@ final class AgentDisambiguationTests: XCTestCase {
     }
 
     func testProcArgsParsingKeepsArgumentsOutOfTheEnvironment() {
-        var bytes: [UInt8] = []
-        withUnsafeBytes(of: Int32(2)) { bytes.append(contentsOf: $0) }
-        bytes.append(contentsOf: Array("codex\0".utf8))
-        bytes.append(contentsOf: [0, 0]) // alignment padding ps leaves after the path
-        bytes.append(contentsOf: Array("codex\0".utf8))
-        bytes.append(contentsOf: Array("--prompt=PATH=/usr/bin\0".utf8))
-        bytes.append(contentsOf: Array("PATH=/usr/bin\0".utf8))
-        bytes.append(contentsOf: Array("CODEX_HOME=/Users/x/.codex work\0".utf8))
+        func procArgs(environment: [String], terminated: Bool = true) -> [UInt8] {
+            var bytes: [UInt8] = []
+            withUnsafeBytes(of: Int32(2)) { bytes.append(contentsOf: $0) }
+            bytes.append(contentsOf: Array("codex\0".utf8))
+            bytes.append(contentsOf: [0, 0]) // alignment padding ps leaves after the path
+            bytes.append(contentsOf: Array("codex\0".utf8))
+            bytes.append(contentsOf: Array("--prompt=PATH=/usr/bin\0".utf8))
+            for (index, entry) in environment.enumerated() {
+                bytes.append(contentsOf: Array(entry.utf8))
+                if terminated || index < environment.count - 1 { bytes.append(0) }
+            }
+            return bytes
+        }
 
+        let bytes = procArgs(environment: ["PATH=/usr/bin", "CODEX_HOME=/Users/x/.codex work"])
         let environment = ActiveAgentScanner.environment(fromProcArgs2: bytes)
         XCTAssertEqual(environment, ["PATH=/usr/bin", "CODEX_HOME=/Users/x/.codex work"])
         XCTAssertEqual(
@@ -204,6 +210,14 @@ final class AgentDisambiguationTests: XCTestCase {
         )
         // A buffer that stops before the environment is a failed read, not an empty one.
         XCTAssertNil(ActiveAgentScanner.environment(fromProcArgs2: Array(bytes.prefix(20))))
+        // The kernel omits the environment for some processes; that must stay unknown.
+        XCTAssertNil(ActiveAgentScanner.environment(fromProcArgs2: procArgs(environment: [])))
+        // An entry with no terminator is a truncated read, not a value.
+        XCTAssertNil(
+            ActiveAgentScanner.environment(
+                fromProcArgs2: procArgs(environment: ["PATH=/usr/bin"], terminated: false)
+            )
+        )
     }
 }
 
