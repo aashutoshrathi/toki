@@ -5,7 +5,7 @@ namespace Toki.Windows;
 internal sealed class ResetCreditsView : UserControl {
     private const int TopGap = 6;
     private const int HeaderHeight = 22;
-    private const int RowHeight = 18;
+    private const int RowHeight = 22;
     private const int OverflowHeight = 18;
 
     internal ResetCreditsView(string providerId, CodexResetCredits credits) {
@@ -16,6 +16,7 @@ internal sealed class ResetCreditsView : UserControl {
         DoubleBuffered = true;
         Name = $"{providerId}ResetCredits";
         Padding = new Padding(0, TopGap, 0, 0);
+        Margin = Padding.Empty;
         Height = MeasureHeight(credits);
 
         var rows = ResetCreditPresentation.Rows(credits);
@@ -23,42 +24,32 @@ internal sealed class ResetCreditsView : UserControl {
 
         var layout = new BufferedTable {
             BackColor = Theme.Card,
-            ColumnCount = 1,
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0),
-            RowCount = 0
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-
-        var header = new BufferedTable {
-            BackColor = Theme.Card,
             ColumnCount = 2,
             Dock = DockStyle.Fill,
-            Margin = new Padding(0),
-            RowCount = 1
+            Margin = Padding.Empty,
+            RowCount = 0
         };
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+
         var title = Theme.CreateLabel("Reset credits", 9.5f, Theme.Text, true);
-        title.Dock = DockStyle.Fill;
-        title.TextAlign = ContentAlignment.MiddleLeft;
-        header.Controls.Add(title, 0, 0);
         var summary = Theme.CreateLabel(ResetCreditPresentation.Summary(credits), 9, rows.Count == 0 ? Theme.MutedText : Theme.Sage, rows.Count > 0);
-        summary.Dock = DockStyle.Fill;
+        AddRow(layout, title, summary, HeaderHeight);
         summary.TextAlign = ContentAlignment.MiddleRight;
-        header.Controls.Add(summary, 1, 0);
-        AddRow(layout, header, HeaderHeight);
 
         foreach (var row in rows) {
-            AddRow(layout, CreateRow(row), RowHeight);
+            var label = Theme.CreateLabel(row.Label, 8.5f, Theme.MutedText);
+            var detail = Theme.CreateLabel(row.Detail, 8.5f, row.HasExpiry ? Theme.Text : Theme.MutedText);
+            AddRow(layout, label, detail, RowHeight);
         }
         if (overflow is not null) {
             var note = Theme.CreateLabel(overflow, 8.5f, Theme.MutedText);
-            note.AutoSize = false;
-            note.AutoEllipsis = true;
+            var index = layout.RowCount++;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, OverflowHeight));
             note.Dock = DockStyle.Fill;
-            note.TextAlign = ContentAlignment.MiddleLeft;
-            AddRow(layout, note, OverflowHeight);
+            note.Margin = Padding.Empty;
+            layout.Controls.Add(note, 0, index);
+            layout.SetColumnSpan(note, 2);
         }
 
         Controls.Add(layout);
@@ -70,33 +61,18 @@ internal sealed class ResetCreditsView : UserControl {
         return TopGap + HeaderHeight + rows * RowHeight + overflow;
     }
 
-    private static Control CreateRow(ResetCreditRow row) {
-        var layout = new BufferedTable {
-            BackColor = Theme.Card,
-            ColumnCount = 2,
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0),
-            RowCount = 1
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        var label = Theme.CreateLabel(row.Label, 8.5f, Theme.MutedText);
+    private static void AddRow(TableLayoutPanel panel, Label label, Label detail, int height) {
+        var row = panel.RowCount++;
+        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
         label.Dock = DockStyle.Fill;
         label.Margin = new Padding(0, 0, 8, 0);
         label.TextAlign = ContentAlignment.MiddleLeft;
-        layout.Controls.Add(label, 0, 0);
-        var detail = Theme.CreateLabel(row.Detail, 8.5f, row.HasExpiry ? Theme.Text : Theme.MutedText);
+        detail.Dock = DockStyle.Fill;
         detail.AutoSize = false;
         detail.AutoEllipsis = true;
-        detail.Dock = DockStyle.Fill;
+        detail.Margin = Padding.Empty;
         detail.TextAlign = ContentAlignment.MiddleLeft;
-        layout.Controls.Add(detail, 1, 0);
-        return layout;
-    }
-
-    private static void AddRow(TableLayoutPanel panel, Control control, int height) {
-        var row = panel.RowCount++;
-        panel.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
-        panel.Controls.Add(control, 0, row);
+        panel.Controls.Add(label, 0, row);
+        panel.Controls.Add(detail, 1, row);
     }
 }

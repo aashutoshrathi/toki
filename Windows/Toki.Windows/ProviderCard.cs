@@ -49,6 +49,7 @@ internal sealed class ProviderCard : UserControl {
         layout.Controls.Add(detailLabel, 0, 1);
 
         var content = new Panel {
+            Margin = Padding.Empty,
             BackColor = Theme.Card,
             Dock = DockStyle.Fill
         };

@@ -188,7 +188,7 @@ internal sealed partial class MainForm {
         foreach (var label in labels) {
             Require(label.Visible, $"Reset credit text '{label.Text}' must be visible.");
             for (Control? child = label; child?.Parent is { } parent; child = parent) {
-                Require(parent.ClientRectangle.Contains(child.Bounds), $"Reset credit text '{label.Text}' must not be clipped.");
+                Require(parent.ClientRectangle.Contains(child.Bounds), $"Reset credit text '{label.Text}' must not be clipped: {child.GetType().Name} {child.Bounds} in {parent.GetType().Name} {parent.ClientRectangle}.");
             }
         }
         var claude = Descendants(_cardsPanel).OfType<ProviderCard>().Single(card => card.Name == "claude-codeProviderCard");
@@ -224,7 +224,7 @@ internal sealed partial class MainForm {
         var hugeLabels = Descendants(huge).OfType<Label>().ToArray();
         Require(hugeLabels.Count(label => label.Text.StartsWith("Credit ", StringComparison.Ordinal)) == ResetCreditPresentation.MaxListedCredits, "Huge reset credit inventories must list a bounded number of rows.");
         Require(hugeLabels.Any(label => label.Text == $"+ {5000 - ResetCreditPresentation.MaxListedCredits:N0} more credits not listed"), "Huge reset credit inventories must state how many are not listed.");
-        Require(huge.Height <= LogicalToDeviceUnits(220), "Huge reset credit inventories must not expand the card without limit.");
+        Require(huge.Height <= LogicalToDeviceUnits(230), "Huge reset credit inventories must not expand the card without limit.");
 
         RenderSnapshots(SmokeSnapshots());
         PerformLayout();
