@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 3.4.7" src="https://img.shields.io/badge/version-3.4.7-2f80ed">
+  <img alt="Version 3.4.8" src="https://img.shields.io/badge/version-3.4.8-2f80ed">
   <img alt="Downloads" src="https://img.shields.io/github/downloads/aashutoshrathi/toki/total">
   <img alt="Stars" src="https://img.shields.io/github/stars/aashutoshrathi/toki">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111">
@@ -29,17 +29,16 @@
   </picture>
 </p>
 
-## 3.4.7 - Remote sessions and automatic updates
+## 3.4.8 - Security and reliability hardening
 
-Start work from your phone and let Toki keep itself updated:
+Four security and reliability hardening updates across Remote Control, updates, account state, and agent discovery:
 
-- **New sessions:** pick an installed agent, a project, a model, a first prompt and a terminal (tmux, Rex, Ghostty, iTerm2 or Terminal), and start it from your phone.
-- **Close sessions:** end a session's tmux pane, Rex block or Ghostty terminal from the drawer. Sessions owned by an app have no close button.
-- **A redesigned app:** a slide-over session drawer, a floating composer, approvals above the composer, inline diffs, `@` file suggestions and a searchable model picker.
-- **Antigravity:** two sessions in the same folder no longer share a transcript.
-- **Optional automatic updates:** enable the setting to install and restart without asking, follow Stable or Beta, and confirm success after restart. It is off by default.
+- **Remote Control hardening:** strict `X-Forwarded-For` and Origin scheme validation, mandatory `closeToken` on `/api/close`, base64-encoded `Terminal.app` launches, `--` before `tmux send-keys`, isolated `stderr` IPC, and explicit per-document opt-in for legacy query-token fallback.
+- **Self-updater provenance and timeouts:** GitHub repo and redirect-host checks, SHA-256 asset verification, `--install-update` helper re-verification and PID bounds, plus bounded `brew` timeouts and recovery.
+- **Store and Claude Code accuracy:** preserves the onboarding Keychain gate on local-only setups, guards refresh/reload/manual-reset races, scopes Claude 429 rollbacks per account, and matches org-specific labels cleanly.
+- **Web UI, agents, and secret hygiene:** synthetic negative-PID endpoints, upload socket deadlines, sentinel-safe Markdown, `lsof`/process-arg cwd & `CODEX_HOME` fixes, bounded `Shell.run`, and `0o600` private log/config writes with broader token redaction.
 
-See the [full 3.4.7 changelog](CHANGELOG.md#347---2026-12-01) for details.
+See the [full 3.4.8 changelog](CHANGELOG.md#348---2026-12-01) for details.
 
 ## What Toki does
 

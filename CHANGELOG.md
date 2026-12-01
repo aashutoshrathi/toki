@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.4.8 - 2026-12-01
+
+One Line: Security and reliability hardening across Remote Control, the self-updater, multi-account Claude state, and agent discovery.
+
+### Highlights
+- **End-to-end hardening release.** Closes four audit tracks across Remote Control (`#215`), the self-updater (`#216`), `UsageStore` and Claude Code multi-account handling (`#217`), and the companion web app, agent discovery, and diagnostics (`#218`).
+
+### Security
+- **Remote Control proxy, origin, and terminal hardening.** `toki_remote.py` validates repeated and malformed `X-Forwarded-For` headers fail-closed under `loopback`, `tailnet`, and `private`, evaluates the rightmost untrusted hop, enforces Origin scheme and normalized authority matching, requires `closeToken` on HTTP `/api/close`, passes `--` before `tmux send-keys` text, and launches `Terminal.app` sessions via ASCII base64 `os.execvp` instead of typing raw prompts into a PTY. `RemoteControlServer` separates `stderr` from the control pipe, prevents `.hosted` + `.localhost` from advertising an unreachable `100.x` fallback, and rejects launching `.custom` mode with a blank host.
+- **Self-updater provenance and helper bounds.** `UpdateInstaller` restricts downloads to `/aashutoshrathi/toki/`, validates redirect hosts against approved GitHub asset domains, checks SHA-256 asset digests when published, re-verifies the staged bundle immediately before swapping, enforces a positive parent PID and bounded wait in `--install-update`, and bounds `BrewCask` commands with `SIGTERM`/`SIGKILL` timeouts and clean recovery when `brew` hangs.
+- **Private credential storage and log redaction.** `SecureStore.write` creates replacement files with `0o600` upfront before writing bytes, `DiagnosticLogger` creates and repairs `toki.log` and rotated archives with `0o600` permissions, and `redacted(_:)` strips `sk-ant-`, `sk-proj-`, `xai-`, and JWT tokens before truncation.
+- **Explicit opt-in for legacy query-token transport.** The Remote Control web app no longer caches `/?token=...` URLs in `sw.js`, stops falling back to `?token=` probes after a `403` `Bearer` rejection, and scopes legacy query-token fallback to a per-document opt-in nonce bound to the current host and session.
+
+### Fixed
+- **Onboarding Keychain gate, refresh races, and Claude account isolation.** Local-only onboarding no longer unlocks background Keychain reads without explicit approval, `UsageStore.refresh()` guards against stale `config` reloads and queues follow-up refreshes, manual reset redemptions are shielded from concurrent stale auto-redeem passes, DND recording no longer burns notification delivery cooldowns or re-arms low-quota alerts across loading/error placeholders, and `renameAccount` matches Claude labels by organization UUID/name before email without persisting auto-detected rows unnecessarily.
+- **Claude Code token identity, reset recovery, and 429 scope.** `ClaudeCodeUsageClient` verifies `claude-swap` tokens against the profile before use, re-reads expired credentials on reset and preserves reset credits across verified fallback reads, and `UsageFetcher` scopes 429 rollbacks and cache lookups to the owning account instead of rolling back healthy siblings.
+- **Web UI synthetic PIDs, upload deadlines, and Markdown rendering.** `toki_remote.py` supports negative synthetic T3 Code / Zed PIDs on `/api/transcript`, `/api/files`, and `/api/screen`, rejects non-object JSON bodies with `400`, bounds `git` and HTTP body reads so stalled uploads release upload slots, and `markdown.js` prevents `\u0000F<n>\u0000` sentinel collisions from crashing rendering.
+- **Agent cwd/Codex home accuracy, process timeouts, and Sarvam JSONL bounds.** `AgentSessionResolver.workingDirectory(fromCommand:)` verifies decoded paths and defers to `lsof` for dashed folders, `codexHome` inspects `KERN_PROCARGS2` exact boundaries, `ZedThreadStore` and resolver caches are synchronized, `Shell.run` and `SecretResolver.runShell` bound execution and drain inherited pipes cleanly, and `SarvamCodeUsageClient.forEachEntry` discards oversized JSONL lines through the next newline.
+
 ## 3.4.7 - 2026-12-01
 
 One Line: Start and close agent sessions from your phone, with a redesigned Remote Control app and optional automatic updates.
