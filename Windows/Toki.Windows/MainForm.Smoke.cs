@@ -44,7 +44,11 @@ internal sealed partial class MainForm {
                 Require(Screen.FromControl(_flyout).WorkingArea.Contains(_flyout.Bounds), "Flyout must fit within the display working area.");
                 VerifyFlyoutContent();
                 var previousBars = Descendants(_flyout).OfType<QuotaBar>().ToArray();
-                UpdateFlyout();
+                var initial = _latestSnapshots;
+                _flyout.SetUsage(initial.Select(snapshot => snapshot with {
+                    CheckedAt = snapshot.CheckedAt.AddMinutes(1),
+                    Windows = snapshot.Windows.ToArray()
+                }).ToArray(), _statusLabel.Text, false);
                 Require(previousBars.SequenceEqual(Descendants(_flyout).OfType<QuotaBar>()), "Unchanged tray data should preserve controls.");
                 SaveSmokeImage(_flyout, "TOKI_SMOKE_FLYOUT_SCREENSHOT");
                 ShowDashboard();
@@ -276,7 +280,6 @@ internal sealed partial class MainForm {
 
     private void VerifyFreshInstall() {
         var previous = _latestSnapshots;
-        var normalHeight = _flyout.Height;
         var now = DateTimeOffset.UtcNow;
         const string diagnostic = @"Missing C:\Users\Private\.credentials.json";
         RenderSnapshots([
@@ -285,7 +288,10 @@ internal sealed partial class MainForm {
         ]);
         _flyout.SetUsage(_latestSnapshots, "Connect a provider to see your usage.", false);
         _flyout.PerformLayout();
-        Require(_flyout.Height <= normalHeight, "Setup must fit in the compact flyout.");
+        var providers = Descendants(_flyout).OfType<FlyoutProviderList>().Single();
+        Require(!providers.CanScroll, "Both setup cards must fit on the smoke-test display.");
+        Require(Descendants(_flyout).OfType<PictureBox>().Any(logo => logo.Visible && logo.Image is not null),
+            "The flyout header must show the Toki logo.");
         var controls = Descendants(_flyout).ToArray();
         Require(controls.OfType<LinkLabel>().Count() == 2, "Both provider setup guides must be available.");
         Require(controls.All(control => !control.Text.Contains(diagnostic, StringComparison.Ordinal)), "Setup must not show credential paths.");
@@ -293,19 +299,32 @@ internal sealed partial class MainForm {
             VerifyReadable(control, "Fresh install");
         }
         SaveSmokeImage(_flyout, "TOKI_SMOKE_SETUP_SCREENSHOT");
+        var fullHeight = _flyout.Height;
+        _flyout.Height -= _flyout.LogicalToDeviceUnits(130);
+        Require(providers.CanScroll, "Smaller displays must have a scrollable provider area.");
+        var lastCard = providers.Cards[providers.Cards.Count - 1];
+        var initialTop = lastCard.Top;
+        Require(providers.ScrollPage(1) && lastCard.Top < initialTop, "Page Down must scroll the provider area.");
+        for (var page = 0; page < 3 && lastCard.Bottom > lastCard.Parent!.ClientSize.Height; page++) {
+            providers.ScrollPage(1);
+        }
+        Require(lastCard.Bottom <= lastCard.Parent!.ClientSize.Height, "Scrolling down must reveal the last card.");
+        _flyout.Height = fullHeight;
+        Require(!providers.CanScroll && providers.Cards[0].Top == 0, "Growing the flyout must hide the scrollbar and reset scrolling.");
         RenderSnapshots(previous);
         UpdateFlyout();
     }
 
     private static void VerifyReadable(Control control, string surface) {
         Require(control.GetPreferredSize(new Size(control.Width, 0)).Height <= control.Height,
-            $"{surface} text '{control.Text}' must fit vertically.");
+            $"{surface} text '{control.Text}' must fit vertically ({control.Bounds}).");
         if (control is Button or CheckBox || control is Label { AutoSize: true }) {
             Require(control.GetPreferredSize(Size.Empty).Width <= control.Width || control.MaximumSize.Width > 0,
                 $"{surface} text '{control.Text}' must fit horizontally.");
         }
         for (Control? child = control; child?.Parent is { } parent; child = parent) {
-            Require(parent.ClientRectangle.Contains(child.Bounds), $"{surface} control '{control.Text}' must not be clipped.");
+            Require(parent.ClientRectangle.Contains(child.Bounds),
+                $"{surface} control '{control.Text}' must not be clipped: {child.GetType().Name} {child.Bounds} in {parent.GetType().Name} {parent.ClientRectangle}.");
         }
     }
 

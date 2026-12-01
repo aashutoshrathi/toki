@@ -21,8 +21,10 @@ internal static class Shapes {
 internal sealed class ModernButton : Button {
     private bool _hovered;
     private bool _pressed;
+    private readonly bool _dismissGlyph;
 
-    internal ModernButton() {
+    internal ModernButton(bool dismissGlyph = false) {
+        _dismissGlyph = dismissGlyph;
         DoubleBuffered = true;
         ResizeRedraw = true;
     }
@@ -51,6 +53,15 @@ internal sealed class ModernButton : Button {
             using var pen = new Pen(Theme.Sage, LogicalToDeviceUnits(2));
             e.Graphics.DrawPath(pen, path);
         }
+        if (_dismissGlyph) {
+            var center = new PointF(Width / 2f, Height / 2f);
+            var radius = LogicalToDeviceUnits(5);
+            using var glyph = new Pen(ForeColor, LogicalToDeviceUnits(1)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            e.Graphics.DrawLine(glyph, center.X - radius, center.Y - radius, center.X + radius, center.Y + radius);
+            e.Graphics.DrawLine(glyph, center.X + radius, center.Y - radius, center.X - radius, center.Y + radius);
+            return;
+        }
+
         var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
         flags |= TextAlign == ContentAlignment.MiddleLeft ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter;
         if (!ShowKeyboardCues) {

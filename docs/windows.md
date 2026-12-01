@@ -8,7 +8,7 @@ The preview is for testers who run Claude Code and Codex on Windows. It is not f
 
 - Tray icon with a quota summary and a compact floating usage panel.
 - Tray-first startup; the full dashboard opens only when you choose Dashboard.
-- Dark native title bars on the dashboard and Settings.
+- System light and dark appearance, including native title bars.
 - Dashboard with Claude Code and Codex quota.
 - Claude Code 5 hour and 7 day remaining quota, with reset times.
 - Codex quota through the local app-server. When Codex reports reset credits, open Dashboard > Overview to check the total count and the first eight credits, ordered by expiration. Dates use local time. If Codex omits a date, the dashboard shows “no expiry reported.” You can test the display without spending a credit.
@@ -46,8 +46,8 @@ There is no released Windows installer. Get a build from GitHub Actions:
 1. Sign in to GitHub.
 2. Open the **Actions** tab, then the **Windows preview** workflow.
 3. Open the latest run for `release/v4.0.0`, or a run for your pull request.
-4. Download the `toki-windows-preview-4.0.0-preview.7-win-x64` artifact.
-5. Unzip the artifact, then unzip `Toki-windows-preview-4.0.0-preview.7-win-x64.zip`.
+4. Download the `toki-windows-preview-4.0.0-preview.8-win-x64` artifact.
+5. Unzip the artifact, then unzip `Toki-windows-preview-4.0.0-preview.8-win-x64.zip`.
 6. If an older Toki is running, choose **Quit Toki** from its tray menu first. Keep the new extracted files together, then run `Toki.exe`. The compact usage panel opens; the full dashboard stays closed.
 
 The build is unsigned. Windows SmartScreen may show **Windows protected your PC**. Click **More info**, then **Run anyway**. Do not turn off SmartScreen or Defender. If your organization blocks unsigned apps, ask IT or build from source.
@@ -58,9 +58,9 @@ Left-click the Toki tray icon to open or dismiss the compact usage panel. If the
 
 The panel shows each provider's quota and reset times, with the 5-hour window before the weekly window even when Codex returns them in reverse order. Click outside it or press Escape to dismiss it; Toki keeps refreshing in the tray. Use **Dashboard** for the larger window, or **Settings** to change configuration. Right-click the tray icon for usage, dashboard, Settings, refresh, DND, and Quit. Starting Toki again opens the existing instance's compact panel.
 
-The dashboard and Settings use dark native title bars on Windows 11, including when Windows uses its light theme. Windows high-contrast mode keeps the system title-bar colors.
+Toki follows the Windows app color mode, including the dashboard and Settings title bars. Quit and reopen Toki after changing the Windows color mode. Windows contrast themes use system colors.
 
-The dashboard uses a dark sidebar: **Overview**, **Activity**, **Conversations**, and **Remote viewing**. Use Ctrl+Tab / Ctrl+Shift+Tab to switch sections, or focus a sidebar button and use the arrow keys. Provider cards stack in narrow windows. Buttons, toggles, dropdowns and list headers use the same dark palette; keyboard focus remains visible. Unchanged tray readings retain their controls when reopened.
+The dashboard sidebar has four sections: **Overview**, **Activity**, **Conversations**, and **Remote viewing**. Use Ctrl+Tab / Ctrl+Shift+Tab to switch sections, or focus a sidebar button and use the arrow keys. Provider cards stack in narrow windows. Buttons, toggles, dropdowns and list headers follow the same palette; keyboard focus remains visible. Unchanged tray readings retain their controls when reopened.
 
 ## Privacy and launch at sign-in
 
@@ -118,7 +118,7 @@ Sign in to Claude Code and Codex in a terminal before you start.
 - **Expired login.** Sign out in the CLI, then refresh. Toki shows a clear auth error.
 - **Panel.** Left-click the tray icon to toggle the panel. Click outside or press Escape to dismiss it. Reopen it and confirm the same quota remains. No extra taskbar button appears for the panel.
 - **Dashboard.** Choose Dashboard in the panel or tray menu. Close its window and confirm Toki stays running. Start Toki again and confirm only the compact panel opens.
-- **Dark title bars.** Check the dashboard and Settings with Windows in light mode. Their title bars should match Toki's dark UI; native minimize/maximize/close buttons should still work.
+- **Appearance.** Restart Toki in each Windows app color mode. Check that the tray panel, dashboard, and Settings match, and that title-bar controls still work. At high display scaling, both setup cards should fit whenever the screen has room. On smaller displays, try scrolling the cards while the footer stays visible.
 - **Privacy.** Turn on Hide sensitive info in the tray. Account details, titles, paths and pairing details should be hidden; quotas stay visible. Restart and check it remains on. Reveal details to restore search.
 - **Sign-in startup.** Enable it in Settings, then sign out/in. Only the tray icon should appear, and sharing should stay off. Disable and repeat; Toki should not start. Check Windows Startup apps if registration is overridden.
 - **Conversation filters.** Search a title or project and switch providers; only matching recent conversations should remain. Clear the search and select All providers to restore the list.
@@ -133,7 +133,7 @@ Sign in to Claude Code and Codex in a terminal before you start.
 
 ## Build and test locally
 
-Run the core tests (currently 91 tests):
+Run the core tests:
 
 ```powershell
 dotnet run --project Windows/Toki.Core.Tests -c Release
@@ -142,33 +142,33 @@ dotnet run --project Windows/Toki.Core.Tests -c Release
 Build the portable package:
 
 ```powershell
-pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.7 -Runtime win-x64
+pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.8 -Runtime win-x64
 ```
 
-The script writes `artifacts/windows/Toki-windows-preview-4.0.0-preview.7-win-x64.zip` and `Toki-windows-preview-4.0.0-preview.7-win-x64.zip.sha256`.
+The script writes `artifacts/windows/Toki-windows-preview-4.0.0-preview.8-win-x64.zip` and `Toki-windows-preview-4.0.0-preview.8-win-x64.zip.sha256`.
 
 Packaging downloads the pinned Python runtime from python.org and verifies its SHA256. The tester needs no separate .NET or Python install. Running the UI directly from source does not include Python; use the packaged build for Remote Control. Trimming and ReadyToRun are off, so the same publish works from macOS with the .NET 10 SDK and `EnableWindowsTargeting`.
 
 ARM64 is optional and untested:
 
 ```powershell
-pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.7 -Runtime win-arm64
+pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.8 -Runtime win-arm64
 ```
 
 ## Continuous integration
 
 `.github/workflows/windows.yml` runs on pull requests to `main` and `release/**`, on pushes to `main` and `release/**` (including `release/v4.0.0`), and on manual dispatch. It runs the core tests, publishes the self-contained `win-x64` package, starts the packaged `Toki.exe` with `--smoke-test`, runs real HTTP pairing/transcript/revocation tests against the bundled Python runtime, and uploads UI smoke images with the zip and its SHA256 file.
 
-The artifact is versioned as `toki-windows-preview-4.0.0-preview.7-win-x64`. It is a preview build, not a stable release or a public installer.
+The artifact is versioned as `toki-windows-preview-4.0.0-preview.8-win-x64`. It is a preview build, not a stable release or a public installer.
 
-The smoke test checks tray-first startup, compact-panel placement, dashboard close-to-tray, outside-click dismissal, and supported native dark-frame attributes before exiting with code 0. It uses fixture quotas and loopback HTTP only, with no provider credentials or provider requests. It does not validate real provider calls. Real validation needs a signed-in tester on Windows.
+The smoke test checks tray-first startup, compact-panel placement, dashboard close-to-tray, outside-click dismissal, and supported native title-bar attributes in light and dark mode before exiting with code 0. It uses fixture quotas and loopback HTTP only, with no provider credentials or provider requests. It does not validate real provider calls. Real validation needs a signed-in tester on Windows.
 
 ## Verify a download
 
 Compare the zip hash with the `.sha256` file:
 
 ```powershell
-Get-FileHash .\Toki-windows-preview-4.0.0-preview.7-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Toki-windows-preview-4.0.0-preview.8-win-x64.zip -Algorithm SHA256
 ```
 
 ## Limits

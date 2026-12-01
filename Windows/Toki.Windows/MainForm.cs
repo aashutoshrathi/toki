@@ -61,12 +61,12 @@ internal sealed partial class MainForm : Form {
         MinimumSize = new Size(760, 600);
         Name = "TokiMainForm";
         StartPosition = FormStartPosition.CenterScreen;
-        Text = "Toki - Windows Preview 4.0.0-preview.7";
+        Text = "Toki - Windows Preview 4.0.0-preview.8";
 
         _brandIcon = BrandIcon.Load();
         _brandImage = _brandIcon.ToBitmap();
         Icon = _brandIcon;
-        _flyout = new TrayFlyout(_brandIcon);
+        _flyout = new TrayFlyout(_brandIcon, _brandImage);
         _flyout.DashboardRequested += ShowDashboard;
         _flyout.SettingsRequested += () => SettingsButton_Click(this, EventArgs.Empty);
         _flyout.RefreshRequested += () => _ = RefreshUsageAsync();

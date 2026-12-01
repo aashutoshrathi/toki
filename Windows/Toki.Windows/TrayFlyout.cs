@@ -3,7 +3,7 @@ using Toki.Core;
 namespace Toki.Windows;
 
 internal sealed class TrayFlyout : Form {
-    private readonly FlowLayoutPanel _providers;
+    private readonly FlyoutProviderList _providers;
     private readonly Label _status;
     private readonly Button _refresh;
     private IReadOnlyList<ProviderSnapshot>? _renderedSnapshots;
@@ -15,14 +15,14 @@ internal sealed class TrayFlyout : Form {
     internal event Action? SettingsRequested;
     internal event Action? RefreshRequested;
 
-    internal TrayFlyout(Icon icon) {
+    internal TrayFlyout(Icon icon, Image brandImage) {
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
         Font = new Font("Segoe UI", 9, FontStyle.Regular, GraphicsUnit.Point);
         DoubleBuffered = true;
         BackColor = Theme.Background;
         ForeColor = Theme.Text;
-        ClientSize = new Size(400, 490);
+        ClientSize = new Size(400, 440);
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -43,33 +43,42 @@ internal sealed class TrayFlyout : Form {
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var header = new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        var header = new BufferedTable { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        header.Controls.Add(Theme.CreateLabel("Toki", 19, Theme.Text, true), 0, 0);
         header.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var dismiss = Theme.CreateButton("×");
-        dismiss.MinimumSize = Size.Empty;
-        dismiss.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        dismiss.Padding = new Padding(8, 2, 8, 2);
-        dismiss.AccessibleName = "Close usage panel";
+        var logo = new PictureBox {
+            Name = "FlyoutBrandLogo", Image = brandImage, SizeMode = PictureBoxSizeMode.Zoom,
+            Size = new Size(24, 24), Margin = new Padding(0, 0, 8, 0), Anchor = AnchorStyles.Left
+        };
+        var title = Theme.CreateLabel("Toki", 15, Theme.Text, true);
+        title.Anchor = AnchorStyles.Left;
+        title.Margin = Padding.Empty;
+        var dismiss = new ModernButton(dismissGlyph: true) {
+            AccessibleName = "Close usage panel",
+            Size = new Size(32, 32), FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false,
+            BackColor = Theme.Background, ForeColor = Theme.Text, Cursor = Cursors.Hand,
+            Margin = Padding.Empty, Anchor = AnchorStyles.Right
+        };
+        dismiss.FlatAppearance.BorderSize = 0;
+        dismiss.FlatAppearance.MouseOverBackColor = Theme.Hover;
         dismiss.Click += (_, _) => Hide();
-        header.Controls.Add(dismiss, 1, 0);
+        header.Controls.Add(logo, 0, 0);
+        header.Controls.Add(title, 1, 0);
+        header.Controls.Add(dismiss, 2, 0);
         root.Controls.Add(header, 0, 0);
         _status = Theme.CreateLabel("Loading usage…", 9, Theme.MutedText);
         _status.Anchor = AnchorStyles.Left;
-        _status.Margin = new Padding(3, 2, 3, 10);
+        _status.Margin = new Padding(0, 5, 0, 12);
         root.Controls.Add(_status, 0, 1);
-        _providers = new FlowLayoutPanel {
-            Dock = DockStyle.Fill,
-            AutoScroll = true,
-            FlowDirection = FlowDirection.TopDown,
-            WrapContents = false,
-            Margin = Padding.Empty
-        };
-        _providers.SizeChanged += (_, _) => FitProviderWidths();
+        _providers = new FlyoutProviderList { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        _providers.SizeChanged += (_, _) => _providers.FitCards();
         root.Controls.Add(_providers, 0, 2);
-        var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Margin = Padding.Empty };
+        var actions = new FlowLayoutPanel {
+            Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            WrapContents = false, Margin = new Padding(0, 8, 0, 0)
+        };
         _refresh = Theme.CreateButton("&Refresh", true);
         _refresh.Click += (_, _) => RefreshRequested?.Invoke();
         var dashboard = Theme.CreateButton("&Dashboard");
@@ -89,27 +98,34 @@ internal sealed class TrayFlyout : Form {
     internal void SetUsage(IReadOnlyList<ProviderSnapshot> snapshots, string status, bool refreshing) {
         _status.Text = status;
         _refresh.Enabled = !refreshing;
-        if (_renderedSnapshots is not null && _renderedSnapshots.SequenceEqual(snapshots)) {
+        if (_renderedSnapshots is { } previous && SameCards(previous, snapshots)) {
             return;
         }
-        var wasSetup = NeedsSetup(_renderedSnapshots);
         _renderedSnapshots = snapshots.ToArray();
         RenderProviders(snapshots);
-        if (Visible && !_workingArea.IsEmpty && wasSetup != NeedsSetup(snapshots)) {
+        if (Visible && !_workingArea.IsEmpty) {
             PlaceOnScreen();
         }
     }
 
+    private static bool SameCards(IReadOnlyList<ProviderSnapshot> previous, IReadOnlyList<ProviderSnapshot> current) =>
+        previous.Count == current.Count && previous.Zip(current).All(pair =>
+            pair.First.Id == pair.Second.Id
+            && pair.First.Name == pair.Second.Name
+            && pair.First.Setup == pair.Second.Setup
+            && (pair.First.Error is null) == (pair.Second.Error is null)
+            && pair.First.Windows.SequenceEqual(pair.Second.Windows));
+
     private void RenderProviders(IReadOnlyList<ProviderSnapshot> snapshots) {
         _providers.SuspendLayout();
-        foreach (var control in _providers.Controls.Cast<Control>().ToArray()) {
+        foreach (var control in _providers.Cards.Cast<Control>().ToArray()) {
             control.Dispose();
         }
-        _providers.Controls.Clear();
+        _providers.Cards.Clear();
         foreach (var snapshot in snapshots) {
             var card = new SurfacePanel {
                 BackColor = Theme.Card,
-                Padding = new Padding(LogicalToDeviceUnits(10)),
+                Padding = new Padding(LogicalToDeviceUnits(12)),
                 Margin = new Padding(0, 0, 0, LogicalToDeviceUnits(8))
             };
             var rows = new BufferedTable {
@@ -124,6 +140,7 @@ internal sealed class TrayFlyout : Form {
                 var (instructions, guide) = ProviderSetupView.Create(snapshot.Setup);
                 AddRow(rows, instructions, LogicalToDeviceUnits(42));
                 AddRow(rows, guide, LogicalToDeviceUnits(26));
+                guide.Enter += (_, _) => _providers.Reveal(guide, card);
             } else if (snapshot.Error is not null) {
                 var error = Theme.CreateLabel("Couldn’t check usage. See Dashboard for details.", 9, Theme.Error);
                 error.AutoSize = false;
@@ -138,10 +155,10 @@ internal sealed class TrayFlyout : Form {
             }
             card.Height = card.Padding.Vertical + rows.RowStyles.Cast<RowStyle>().Sum(style => (int)style.Height);
             card.Controls.Add(rows);
-            _providers.Controls.Add(card);
+            _providers.Cards.Add(card);
         }
-        FitProviderWidths();
         _providers.ResumeLayout(true);
+        _providers.FitCards();
     }
 
     private Control CreateQuotaRow(QuotaWindow window) {
@@ -198,11 +215,22 @@ internal sealed class TrayFlyout : Form {
 
     private void PlaceOnScreen() {
         var area = _workingArea;
-        var height = NeedsSetup(_renderedSnapshots) ? 350 : 490;
-        var size = new Size(Math.Min(LogicalToDeviceUnits(400), area.Width), Math.Min(LogicalToDeviceUnits(height), area.Height));
+        var gap = LogicalToDeviceUnits(8);
         var point = _anchor ?? new Point(area.Right, area.Bottom);
-        Bounds = FlyoutPlacement.Place(area, size, point, LogicalToDeviceUnits(8));
-        FitProviderWidths();
+        var width = Math.Min(LogicalToDeviceUnits(400), area.Width);
+        var availableHeight = Math.Max(1, area.Height - gap);
+        var root = (TableLayoutPanel)_providers.Parent!;
+        SuspendLayout();
+        Width = width;
+        _status.MaximumSize = new Size(Math.Max(1, width - root.Padding.Horizontal), 0);
+        ResumeLayout(true);
+        root.PerformLayout();
+
+        var chromeHeight = ClientSize.Height - _providers.Height;
+        var minimumHeight = LogicalToDeviceUnits(NeedsSetup(_renderedSnapshots) ? 380 : 150);
+        var desiredHeight = Math.Max(minimumHeight, chromeHeight + _providers.ContentHeight + gap);
+        Bounds = FlyoutPlacement.Place(area, new Size(width, Math.Min(desiredHeight, availableHeight)), point, gap);
+        _providers.FitCards();
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e) {
@@ -237,6 +265,9 @@ internal sealed class TrayFlyout : Form {
             }
             return true;
         }
+        if ((keyData is Keys.PageUp or Keys.PageDown) && _providers.ScrollPage(keyData == Keys.PageUp ? -1 : 1)) {
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
@@ -251,19 +282,18 @@ internal sealed class TrayFlyout : Form {
 
     protected override void OnPaint(PaintEventArgs e) {
         base.OnPaint(e);
-        using var pen = new Pen(Theme.Track);
+        using var pen = new Pen(Theme.Border);
         e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
     }
 
-    private void FitProviderWidths() {
-        if (_status.Parent is { } parent) {
-            _status.MaximumSize = new Size(Math.Max(1, parent.DisplayRectangle.Width - _status.Margin.Horizontal), 0);
+    protected override void OnMouseWheel(MouseEventArgs e) {
+        if (_providers.CanScroll) {
+            _providers.ScrollWheel(e.Delta);
+            if (e is HandledMouseEventArgs handled) {
+                handled.Handled = true;
+            }
         }
-        var scrollbarWidth = LogicalToDeviceUnits(18);
-        var width = Math.Max(1, _providers.ClientSize.Width - scrollbarWidth);
-        foreach (Control card in _providers.Controls) {
-            card.Width = width;
-        }
+        base.OnMouseWheel(e);
     }
 
     private static void AddRow(TableLayoutPanel panel, Control control, int height) {

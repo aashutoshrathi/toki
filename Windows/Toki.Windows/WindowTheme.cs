@@ -11,7 +11,7 @@ internal static class WindowTheme {
         if (SystemInformation.HighContrast) {
             return;
         }
-        Set(handle, ImmersiveDarkMode, 1);
+        Set(handle, ImmersiveDarkMode, Theme.IsDark ? 1 : 0);
         Set(handle, CaptionColor, ColorTranslator.ToWin32(Theme.Background));
         Set(handle, TextColor, ColorTranslator.ToWin32(Theme.Text));
     }
@@ -21,7 +21,7 @@ internal static class WindowTheme {
             return;
         }
         foreach (var (attribute, expected) in new[] {
-            (ImmersiveDarkMode, 1),
+            (ImmersiveDarkMode, Theme.IsDark ? 1 : 0),
             (CaptionColor, ColorTranslator.ToWin32(Theme.Background)),
             (TextColor, ColorTranslator.ToWin32(Theme.Text))
         }) {
