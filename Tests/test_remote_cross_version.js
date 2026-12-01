@@ -189,7 +189,7 @@ function pageTransport(apiBase, token, fetchImpl) {
     "navigator",
     "LEGACY_AUTH_KEY",
     "showLegacyAuthPrompt",
-    `${transport}\nconnectionState = "connected";\nreturn { api, grantLegacyAuth, get legacy() { return tokenTransport === "query"; }, get legacyRequired() { return legacyAuthRequired; }, set legacyRequired(value) { legacyAuthRequired = value; } };`
+    `${transport}\nconnectionState = "connected";\nreturn { api, grantLegacyAuth, get nonce() { return LEGACY_AUTH_NONCE; }, get legacy() { return tokenTransport === "query"; }, get legacyRequired() { return legacyAuthRequired; }, set legacyRequired(value) { legacyAuthRequired = value; } };`
   );
   const mod = build(apiBase, token, fetchImpl, () => {
     lockedOut = true;
@@ -243,25 +243,17 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
         [],
         `${name}: the session token leaked before the opt-in`
       );
-      const tab = "check-tab";
-      globalThis.sessionStorage = {
-        getItem: key => (key === "toki.tab" ? tab : null),
-        setItem() {},
-        removeItem() {},
-      };
+      const store = new Map();
       globalThis.localStorage = {
-        getItem: key =>
-          key === "toki.legacyAuth"
-            ? JSON.stringify({ tab, host: apiBase, session: paired.token })
-            : null,
-        setItem() {},
-        removeItem() {},
+        getItem: key => (store.has(key) ? store.get(key) : null),
+        setItem: (key, value) => store.set(key, String(value)),
+        removeItem: key => store.delete(key),
       };
       try {
+        mod.grantLegacyAuth();
         agents = await mod.api("/api/agents");
       } finally {
         delete globalThis.localStorage;
-        delete globalThis.sessionStorage;
       }
     }
 
@@ -358,28 +350,18 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       }
       return new Response(JSON.stringify({ error: "bad token" }), { status: 403 });
     };
-    // localStorage is shared by every tab; sessionStorage is not. Consent must live in the
-    // shared store but only count for the tab that granted it.
+    // localStorage is shared by every tab, including a duplicated one; consent must still only
+    // count for the document that granted it.
     const shared = new Map();
-    const tabStorage = tab => ({
-      local: {
+    const useShared = () => {
+      globalThis.localStorage = {
         getItem: key => (shared.has(key) ? shared.get(key) : null),
         setItem: (key, value) => shared.set(key, String(value)),
         removeItem: key => shared.delete(key),
-      },
-      session: {
-        getItem: key => (key === "toki.tab" ? tab : null),
-        setItem() {},
-        removeItem() {},
-      },
-    });
-    const useTab = tab => {
-      globalThis.localStorage = tab.local;
-      globalThis.sessionStorage = tab.session;
+      };
     };
 
-    const tabA = tabStorage("tab-a");
-    useTab(tabA);
+    useShared();
     const a = pageTransport("http://127.0.0.1:1", "session", fetchImpl);
     try {
       await a.mod.api("/api/agents");
@@ -392,19 +374,20 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
     );
 
     // Consent for another session or another Mac must not count either.
-    shared.set("toki.legacyAuth", JSON.stringify({ tab: "tab-a", host: "http://127.0.0.1:1", session: "another" }));
+    const nonce = a.mod.nonce;
+    shared.set("toki.legacyAuth", JSON.stringify({ nonce, host: "http://127.0.0.1:1", session: "another" }));
     try {
       await a.mod.api("/api/agents");
     } catch {}
     assert.equal(a.mod.legacy, false, "consent for another session must not enable the fallback");
 
-    shared.set("toki.legacyAuth", JSON.stringify({ tab: "tab-a", host: "http://127.0.0.1:2", session: "session" }));
+    shared.set("toki.legacyAuth", JSON.stringify({ nonce, host: "http://127.0.0.1:2", session: "session" }));
     try {
       await a.mod.api("/api/agents");
     } catch {}
     assert.equal(a.mod.legacy, false, "consent for another Mac must not enable the fallback");
 
-    // The tab that opts in may use the query transport.
+    // The document that opts in may use the query transport.
     shared.delete("toki.legacyAuth");
     a.mod.grantLegacyAuth();
     const agents = await a.mod.api("/api/agents");
@@ -415,23 +398,22 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
       "the opt-in should use the query token"
     );
 
-    // A second tab restores the same paired session but never opted in itself.
+    // A duplicated tab clones localStorage and sessionStorage and restores the same paired
+    // session, but it is a new document with a new nonce, so it has no consent of its own.
     const leakedBefore = requested.filter(url => url.includes("token=")).length;
-    const tabB = tabStorage("tab-b");
-    useTab(tabB);
+    useShared();
     const b = pageTransport("http://127.0.0.1:1", "session", fetchImpl);
     try {
       await b.mod.api("/api/agents");
     } catch {}
-    assert.equal(b.mod.legacy, false, "a second tab must not inherit the opt-in");
+    assert.equal(b.mod.legacy, false, "a duplicated tab must not inherit the opt-in");
     assert.equal(
       requested.filter(url => url.includes("token=")).length,
       leakedBefore,
-      "a second tab must not send the session token in a URL"
+      "a duplicated tab must not send the session token in a URL"
     );
 
     // Revoking the opt-in must stop the query transport at once, even though it is cached.
-    useTab(tabA);
     shared.delete("toki.legacyAuth");
     try {
       await a.mod.api("/api/agents");
@@ -444,7 +426,6 @@ async function check(name, script, extraArgs, expectFallback, { hosted = false, 
     );
 
     delete globalThis.localStorage;
-    delete globalThis.sessionStorage;
     console.log("ok  a refused header waits for the explicit legacy opt-in");
   }
 

@@ -183,7 +183,6 @@ let authGeneration = 0;
 // Set when the header was refused while the server answered: consistent with a server that
 // predates Bearer, but also with a connection reset. Only the user may settle it.
 let legacyAuthRequired = false;
-const TAB_KEY = "toki.tab";
 let connectionState = "reconnecting";
 const HEARTBEAT_TIMEOUT_MS = 3000;
 const GET_TIMEOUT_MS = 8000;
@@ -273,19 +272,21 @@ function connectionIdentity() {
   }
 }
 
-// The user's explicit choice, remembered for this tab, this connection and this session only.
-// Nothing else may put the session token in a URL: a refused header is not proof, because a
-// connection reset looks the same.
+// Lives only in this document's memory. A duplicated tab, a restored session or a reload gets a
+// fresh one, so consent can never be copied into a tab the user did not grant it in.
+const LEGACY_AUTH_NONCE = Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+// The user's explicit choice, remembered for this document, this connection and this session
+// only. Nothing else may put the session token in a URL: a refused header is not proof, because
+// a connection reset looks the same.
 function legacyAuthEnabled() {
   try {
     if (typeof localStorage === "undefined") return false;
-    const tab = tabIdentity();
-    if (!tab) return false;
     const raw = localStorage.getItem(LEGACY_AUTH_KEY);
     if (!raw) return false;
     const record = JSON.parse(raw);
     return !!record
-      && record.tab === tab
+      && record.nonce === LEGACY_AUTH_NONCE
       && record.host === connectionIdentity()
       && record.session === TOKEN;
   } catch (e) {
@@ -293,28 +294,11 @@ function legacyAuthEnabled() {
   }
 }
 
-// sessionStorage is per tab, so consent granted in one tab never covers another one that
-// restored the same paired session from localStorage.
-function tabIdentity() {
-  try {
-    let id = sessionStorage.getItem(TAB_KEY);
-    if (!id) {
-      id = Math.random().toString(36).slice(2) + Date.now().toString(36);
-      sessionStorage.setItem(TAB_KEY, id);
-    }
-    return id;
-  } catch (e) {
-    return "";
-  }
-}
-
 function grantLegacyAuth() {
   try {
-    const tab = tabIdentity();
-    if (!tab) return;
     localStorage.setItem(
       LEGACY_AUTH_KEY,
-      JSON.stringify({ tab, host: connectionIdentity(), session: TOKEN })
+      JSON.stringify({ nonce: LEGACY_AUTH_NONCE, host: connectionIdentity(), session: TOKEN })
     );
   } catch (e) {}
 }
