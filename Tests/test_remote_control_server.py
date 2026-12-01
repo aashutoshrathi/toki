@@ -2531,6 +2531,16 @@ class RemoteControlHardeningTests(unittest.TestCase):
             h4, c4 = make_handler([("Host", "localhost:8765")])
             self.assertTrue(h4._gate())
 
+            # A loopback proxy that omits X-Forwarded-For but asks for a remote Host fails closed.
+            h5, c5 = make_handler([("Host", "mac.ts.net")])
+            self.assertFalse(h5._gate())
+            self.assertEqual(c5["code"], 403)
+
+            # IPv6 zone IDs are not accepted in X-Forwarded-For.
+            h6, c6 = make_handler([("Host", "mac.ts.net"), ("X-Forwarded-For", "fe80::1%en0")])
+            self.assertFalse(h6._gate())
+            self.assertEqual(c6["code"], 403)
+
     def test_handler_origin_scheme_matrix(self):
         from email.message import Message
 
@@ -2562,6 +2572,41 @@ class RemoteControlHardeningTests(unittest.TestCase):
         # Direct localhost is HTTP only.
         self.assertEqual(post_status([("Host", "localhost:8765"), ("Origin", "https://localhost:8765")]), 403)
         self.assertEqual(post_status([("Host", "localhost:8765"), ("Origin", "http://localhost:8765")]), 200)
+        # A proxy that preserves the default port in Host still matches an Origin that omits it.
+        self.assertEqual(post_status([("Host", "mac.ts.net:443"), ("X-Forwarded-Proto", "https"), ("Origin", "https://mac.ts.net")]), 200)
+        self.assertEqual(post_status([("Host", "mac.ts.net"), ("X-Forwarded-Proto", "https"), ("Origin", "https://mac.ts.net:443")]), 200)
+        # Bracketed IPv6 literals compare by host and port.
+        self.assertEqual(post_status([("Host", "[::1]:8765"), ("Origin", "http://[::1]:8765")]), 200)
+
+    def test_terminal_runner_quotes_cwd_and_argv(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["/bin/echo", "hello world", "quote'\"", "unicode-✓", "line\nbreak"]
+            command = toki_remote.terminal_runner_command(tmp, argv)
+            self.assertIn(" -I ", command)
+            result = subprocess.run(
+                ["/bin/sh", "-c", command],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "hello world quote'\" unicode-✓ line\nbreak\n")
+
+    def test_close_session_rechecks_token_before_sigterm_fallback(self):
+        pid = 9004
+        command = "/opt/homebrew/bin/codex"
+        token = toki_remote.close_identity(pid, "codex", command)
+        agent = {"pid": pid, "provider": "codex", "tty": None, "command": command}
+        with mock.patch.object(toki_remote, "discover_agents", return_value=[agent]), \
+             mock.patch.object(toki_remote, "shell", side_effect=[command + "\n", command + " --changed\n"]), \
+             mock.patch.object(toki_remote.os, "kill") as kill_mock:
+            result, err, code = toki_remote.close_session(pid, close_token=token, require_token=True)
+        self.assertIsNone(result)
+        self.assertEqual(code, 410)
+        kill_mock.assert_not_called()
 
 
 if __name__ == "__main__":

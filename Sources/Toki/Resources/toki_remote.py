@@ -3123,6 +3123,24 @@ def merge_spawned_agents(agents, ps_rows=None):
     return _apply_spawned_session_guards(agents + additions, ps_rows=ps_rows, now=now)
 
 
+TERMINAL_RUNNER_SCRIPT = (
+    "import base64,json,os,sys;"
+    "d,a=json.loads(base64.b64decode(sys.argv[1]));"
+    "os.chdir(d);os.execvp(a[0],a)"
+)
+
+
+def terminal_runner_command(cwd, argv, python=None):
+    """A shell command that decodes [cwd, argv] and execs it without shell interpolation.
+
+    `-I` keeps Python from importing a module out of whatever directory Terminal.app happens
+    to start in, which would otherwise let a checkout shadow `base64` or `json`.
+    """
+    py = python or sys.executable or "/usr/bin/python3"
+    payload = base64.b64encode(json.dumps([cwd, argv]).encode("utf-8")).decode("ascii")
+    return f"exec {shlex.quote(py)} -I -c {shlex.quote(TERMINAL_RUNNER_SCRIPT)} {shlex.quote(payload)}"
+
+
 def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     """Launch an allowlisted coding agent session in a validated directory.
 
@@ -3327,8 +3345,8 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
         py = sys.executable or "/usr/bin/python3"
         payload = base64.b64encode(json.dumps([resolved_cwd, argv]).encode("utf-8")).decode("ascii")
         runner = (
-            f'exec {shlex.quote(py)} -c '
-            '"import base64,json,os,sys;d,a=json.loads(base64.b64decode(sys.argv[1]));os.chdir(d);os.execvp(a[0],a)" '
+            f'exec {shlex.quote(py)} -I -c '
+            f'{shlex.quote(TERMINAL_RUNNER_SCRIPT)} '
             '"$1"'
         )
         shell_cmd = shlex.join([sh, "-ilc", runner, "_", payload])
@@ -3347,10 +3365,7 @@ def spawn_session(provider, cwd, model=None, prompt=None, host=None):
     elif chosen_host == "terminal":
         # Terminal.app `do script` writes text straight into an interactive PTY, so encode
         # [cwd, argv] as pure ASCII base64 rather than typing raw prompt bytes into the shell.
-        py = sys.executable or "/usr/bin/python3"
-        payload = base64.b64encode(json.dumps([resolved_cwd, argv]).encode("utf-8")).decode("ascii")
-        py_script = "import base64,json,os,sys;d,a=json.loads(base64.b64decode(sys.argv[1]));os.chdir(d);os.execvp(a[0],a)"
-        shell_cmd = f"exec {shlex.quote(py)} -c {shlex.quote(py_script)} {shlex.quote(payload)}"
+        shell_cmd = terminal_runner_command(resolved_cwd, argv)
         ok = osascript(
             f'tell application id "{TERMINAL_BUNDLE_ID}"\n'
             f'  do script {applescript_str(shell_cmd)}\n'
@@ -3757,6 +3772,10 @@ def close_session(pid, close_token=None, require_token=False):
         current_argv = _matching_process_argv(pid, current_cmd)
         if not current_cmd or _is_app_managed_backend(current_cmd, argv=current_argv) or provider_of(current_cmd) != agent.get("provider"):
             return None, "agent process already changed or exited", 410
+        if close_token is not None:
+            expected_current = close_identity(pid, agent.get("provider"), current_cmd)
+            if not secrets.compare_digest(expected_current, close_token):
+                return None, "agent process already changed or exited", 410
         try:
             os.kill(pid, signal.SIGTERM)
             closed = True
@@ -4015,7 +4034,7 @@ def parse_forwarded_for(forwarded_for):
     hops = []
     for part in raw.split(","):
         token = part.strip()
-        if not token:
+        if not token or "%" in token:
             return None, False
         try:
             addr = ipaddress.ip_address(token)
@@ -4202,21 +4221,47 @@ def host_allowed(host_header, extra=None):
     return host in (ALLOWED_HOSTS if extra is None else extra)
 
 
-def _normalized_authority(raw):
+def _authority_parts(raw, default_port):
+    """(host, port) for an authority, with the scheme's default port filled in.
+
+    Comparing text would treat `mac.ts.net` and `mac.ts.net:443` as different even though a
+    browser sends the same origin for both. Parsing the port makes the comparison semantic.
+    """
     text = (raw or "").strip().lower()
     if not text:
-        return ""
+        return None
     if text.startswith("["):
         end = text.find("]")
         if end == -1:
-            return text.rstrip(".")
-        host = text[:end + 1]
+            return None
+        host = text[1:end].rstrip(".")
         rest = text[end + 1:]
-        return host + rest
-    if ":" in text and text.count(":") == 1:
-        host, port = text.rsplit(":", 1)
-        return f"{host.rstrip('.')}:{port}"
-    return text.rstrip(".")
+        if rest.startswith(":"):
+            port_text = rest[1:]
+        elif rest:
+            return None
+        else:
+            port_text = ""
+    else:
+        host = text
+        port_text = ""
+        if text.count(":") == 1:
+            host, port_text = text.rsplit(":", 1)
+        elif text.count(":") > 1:
+            # A bare IPv6 literal is ambiguous in a Host header; require brackets.
+            return None
+        host = host.rstrip(".")
+    if not host:
+        return None
+    if port_text:
+        if not port_text.isdigit():
+            return None
+        port = int(port_text)
+        if not 0 < port <= 65535:
+            return None
+    else:
+        port = default_port
+    return host, port
 
 
 def origin_allowed(origin, host_header, expected_scheme=None):
@@ -4242,9 +4287,10 @@ def origin_allowed(origin, host_header, expected_scheme=None):
         return False
     if parsed.path not in ("", "/"):
         return False
-    origin_auth = _normalized_authority(parsed.netloc)
-    host_auth = _normalized_authority(host_header)
-    return bool(host_auth) and origin_auth == host_auth
+    default_port = 443 if scheme == "https" else 80
+    origin_parts = _authority_parts(parsed.netloc, default_port)
+    host_parts = _authority_parts(host_header, default_port)
+    return origin_parts is not None and origin_parts == host_parts
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 WEBUI_DIR = os.path.join(_SCRIPT_DIR, "webui")
@@ -4354,6 +4400,26 @@ class Handler(BaseHTTPRequestHandler):
             for name in ("X-Forwarded-Proto", "X-Forwarded-Host", "Forwarded", "CF-Connecting-IP", "Via")
         )
 
+    def _loopback_peer(self):
+        try:
+            addr = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        if getattr(addr, "ipv4_mapped", None):
+            addr = addr.ipv4_mapped
+        return addr.is_loopback
+
+    def _loopback_host(self):
+        host = split_host(self.headers.get("Host")).lower().rstrip(".")
+        if not host:
+            return False
+        if host in ("localhost", "localhost.localdomain"):
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
     def _gate(self):
         """Reject the request unless the peer and the Host it asked for are both permitted."""
         xff = self._forwarded_for_values()
@@ -4364,6 +4430,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"error": "not reachable from this network"}, 403)
                     return False
             elif self._has_proxy_headers():
+                self._json({"error": "not reachable from this network"}, 403)
+                return False
+            elif self._loopback_peer() and not self._loopback_host():
+                # A loopback peer asking for a remote Host is a proxy that did not identify
+                # the client. Direct localhost access still arrives with a loopback Host.
                 self._json({"error": "not reachable from this network"}, 403)
                 return False
         if not request_allowed(self.client_address[0], xff):
