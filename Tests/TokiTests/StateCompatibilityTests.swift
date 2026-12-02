@@ -163,32 +163,53 @@ final class StateCompatibilityTests: XCTestCase {
         XCTAssertEqual(state.preferences.menuBarPinnedProviders, [.codex])
     }
 
-    func testRetiredProviderHistoryEntriesAreSkippedWithoutLosingValidHistory() throws {
+    func testLegacyCursorHistoryEntriesMigrateToGrokBuildAcrossRoundTrip() throws {
         let json = """
         {
           "preferences": {"dndEnabled": true, "menuBarPinnedProviders": ["cursor", "grok"]},
           "history": [
             {"id":"6C7E4C8E-0000-0000-0000-000000000001","timestamp":"2026-07-01T10:00:00Z","accountID":"claude","accountName":"Claude","provider":"claudeCode","remainingRatio":0.5,"primary":"50% left"},
-            {"id":"6C7E4C8E-0000-0000-0000-000000000002","timestamp":"2026-07-01T10:05:00Z","accountID":"cursor","accountName":"Cursor","provider":"cursor","remainingRatio":0.8,"primary":"80% left"},
-            {"id":"6C7E4C8E-0000-0000-0000-000000000003","timestamp":"2026-07-01T10:10:00Z","accountID":"grok","accountName":"Grok Build","provider":"grok","remainingRatio":0.95,"primary":"95% left"}
+            {"id":"6C7E4C8E-0000-0000-0000-000000000002","timestamp":"2026-07-01T10:05:00Z","accountID":"cursor-auto","accountName":"Cursor","provider":"cursor","remainingRatio":0.8,"primary":"80% left"},
+            {"id":"6C7E4C8E-0000-0000-0000-000000000003","timestamp":"2026-07-01T10:06:00Z","accountID":"cursor","accountName":"Cursor & Grok","provider":"cursor","remainingRatio":0.75,"primary":"75% left"},
+            {"id":"6C7E4C8E-0000-0000-0000-000000000004","timestamp":"2026-07-01T10:07:00Z","accountID":"cursor-work","accountName":"Work Plan","provider":"cursor","remainingRatio":0.7,"primary":"70% left"},
+            {"id":"6C7E4C8E-0000-0000-0000-000000000005","timestamp":"2026-07-01T10:08:00Z","accountID":"gemini","accountName":"Gemini","provider":"gemini","remainingRatio":0.6,"primary":"60% left"},
+            {"id":"6C7E4C8E-0000-0000-0000-000000000006","timestamp":"2026-07-01T10:10:00Z","accountID":"grok","accountName":"Grok Build","provider":"grok","remainingRatio":0.95,"primary":"95% left"}
           ]
         }
         """
         let state = try decodeState(json)
         XCTAssertTrue(state.preferences.dndEnabled)
         XCTAssertEqual(state.preferences.menuBarPinnedProviders, [.grok])
-        XCTAssertEqual(state.history.map(\.provider), [.claudeCode, .grok])
+        XCTAssertEqual(state.history.map(\.provider), [.claudeCode, .grok, .grok, .grok, .grok])
+        XCTAssertEqual(state.history.map(\.accountID), ["claude", "grok", "grok", "cursor-work", "grok"])
+        XCTAssertEqual(state.history.map(\.accountName), ["Claude", "Grok Build", "Grok Build", "Work Plan", "Grok Build"])
+        XCTAssertEqual(state.history[1].remainingRatio, 0.8)
+        XCTAssertEqual(state.history[1].primary, "80% left")
+
+        // Round-trip save and reload must preserve all migrated Cursor/Grok quota rows.
+        let saved = try JSONEncoder.toki.encode(state)
+        let reloaded = try JSONDecoder.toki.decode(UsageState.self, from: saved)
+        XCTAssertEqual(reloaded.history, state.history)
     }
 
-    func testMalformedHistoryEntryForSupportedProviderStillThrows() {
-        let json = """
+    func testMalformedHistoryEntryForSupportedOrMigratedProviderStillThrows() {
+        let supported = """
         {
           "history": [
             {"id":"6C7E4C8E-0000-0000-0000-000000000001","provider":"grok"}
           ]
         }
         """
-        XCTAssertThrowsError(try decodeState(json))
+        XCTAssertThrowsError(try decodeState(supported))
+
+        let migratedCursor = """
+        {
+          "history": [
+            {"id":"6C7E4C8E-0000-0000-0000-000000000001","provider":"cursor"}
+          ]
+        }
+        """
+        XCTAssertThrowsError(try decodeState(migratedCursor))
     }
 
     // A state file written before the key existed adopts the current default, which is Stacked:

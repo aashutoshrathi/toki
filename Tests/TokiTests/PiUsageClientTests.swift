@@ -342,10 +342,75 @@ final class PiUsageClientTests: XCTestCase {
         ]
         for command in nonMatches {
             XCTAssertNil(
-                ActiveAgentScanner.providerForCommand(command, verifiedGrokPaths: verifiedGrok),
+                ActiveAgentScanner.providerForCommand(
+                    command,
+                    verifiedGrokPaths: verifiedGrok,
+                    resolvePIDPath: { _ in nil }
+                ),
                 command
             )
         }
+    }
+
+    func testGrokAgentClassificationResolvesPIDAndRejectsUnverifiedPaths() {
+        let verifiedGrok: Set<String> = ["/Users/x/.local/bin/agent", "/Users/x/.grok/bin/agent-host"]
+
+        // Shell-launched PATH symlinks often appear in `ps` as bare `agent`.
+        XCTAssertEqual(
+            ActiveAgentScanner.providerForCommand(
+                "agent --continue",
+                pid: 4242,
+                verifiedGrokPaths: verifiedGrok,
+                resolvePIDPath: { pid in pid == 4242 ? "/Users/x/.grok/bin/agent-host" : nil }
+            ),
+            .grok
+        )
+
+        // Probe subcommands stay excluded even when the PID resolves to the verified binary.
+        XCTAssertNil(
+            ActiveAgentScanner.providerForCommand(
+                "agent usage --json",
+                pid: 4242,
+                verifiedGrokPaths: verifiedGrok,
+                resolvePIDPath: { _ in "/Users/x/.grok/bin/agent-host" }
+            )
+        )
+
+        // Bare `agent` pointing to an unrelated executable must not be classified as Grok.
+        XCTAssertNil(
+            ActiveAgentScanner.providerForCommand(
+                "agent",
+                pid: 4243,
+                verifiedGrokPaths: verifiedGrok,
+                resolvePIDPath: { _ in "/usr/local/bin/other-agent" }
+            )
+        )
+
+        // Paths under `/.grok/bin/` must NOT match when no unified CLI was verified.
+        XCTAssertNil(
+            ActiveAgentScanner.providerForCommand(
+                "/Users/x/.grok/bin/agent",
+                pid: 4244,
+                verifiedGrokPaths: [],
+                resolvePIDPath: { _ in "/Users/x/.grok/bin/agent" }
+            )
+        )
+        XCTAssertNil(
+            ActiveAgentScanner.providerForCommand(
+                "/Users/x/.grok/bin/agent-host",
+                pid: 4245,
+                verifiedGrokPaths: [],
+                resolvePIDPath: { _ in "/Users/x/.grok/bin/agent-host" }
+            )
+        )
+        XCTAssertNil(
+            ActiveAgentScanner.providerForCommand(
+                "/Users/x/.grok/bin/unrelated-agent",
+                pid: 4246,
+                verifiedGrokPaths: verifiedGrok,
+                resolvePIDPath: { _ in "/Users/x/.grok/bin/unrelated-agent" }
+            )
+        )
     }
 
     func testLatestSessionUsesExplicitSessionInfoAndMatchingCWD() throws {

@@ -157,7 +157,8 @@ enum UsageFetcher {
     }
 
     private static func grokAutoDetectedAccount() -> AccountConfig? {
-        guard GrokUsageClient.resolvedCLI() != nil else { return nil }
+        guard let cli = GrokUsageClient.resolvedCLI(),
+              GrokUsageClient.checkAuthentication(for: cli)?.isAuthenticated == true else { return nil }
         return AccountConfig(id: "grok-auto", name: "Grok Build", provider: .grok)
     }
 

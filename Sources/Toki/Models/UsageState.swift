@@ -63,9 +63,11 @@ struct UsageState: Codable {
         autoRedeemedGrantIDs = try container.decodeIfPresent([String: String].self, forKey: .autoRedeemedGrantIDs) ?? [:]
     }
 
-    // Decodes history one entry at a time so entries recorded by a retired or future provider
-    // (e.g. "cursor", "gemini") are dropped cleanly without failing the whole state file.
-    // Malformed entries for supported providers still throw so genuine corruption isn't hidden.
+    // Decodes history one entry at a time:
+    // - Legacy "cursor" entries held the shared Cursor & Grok weekly allowance in prior releases,
+    //   so migrate them to `.grok` (Grok Build) instead of erasing saved history on the next save.
+    // - Other retired or unknown providers (e.g. "gemini", future releases) are skipped cleanly.
+    // - Malformed entries for supported or migrated providers still throw so corruption isn't hidden.
     private static func decodeHistory(from container: KeyedDecodingContainer<CodingKeys>) throws -> [UsageHistoryEntry] {
         guard container.contains(.history), !(try container.decodeNil(forKey: .history)) else {
             return []
@@ -75,13 +77,44 @@ struct UsageState: Codable {
         while !entries.isAtEnd {
             let entryDecoder = try entries.superDecoder()
             let probe = try entryDecoder.container(keyedBy: UsageHistoryEntry.ProviderProbeKeys.self)
-            if let rawProvider = try probe.decodeIfPresent(String.self, forKey: .provider),
-               Provider(rawValue: rawProvider) == nil {
-                continue
+            if let rawProvider = try probe.decodeIfPresent(String.self, forKey: .provider) {
+                if rawProvider == "cursor" {
+                    let legacy = try LegacyCursorHistoryEntry(from: entryDecoder)
+                    decoded.append(legacy.migratedToGrokBuild())
+                    continue
+                }
+                if Provider(rawValue: rawProvider) == nil {
+                    continue
+                }
             }
             decoded.append(try UsageHistoryEntry(from: entryDecoder))
         }
         return decoded
+    }
+}
+
+private struct LegacyCursorHistoryEntry: Decodable {
+    let id: UUID
+    let timestamp: Date
+    let accountID: String
+    let accountName: String
+    let remainingRatio: Double?
+    let primary: String
+
+    func migratedToGrokBuild() -> UsageHistoryEntry {
+        let migratedID = (accountID == "cursor" || accountID == "cursor-auto") ? "grok" : accountID
+        let migratedName = (accountName == "Cursor" || accountName == "Cursor & Grok")
+            ? Provider.grok.displayName
+            : accountName
+        return UsageHistoryEntry(
+            id: id,
+            timestamp: timestamp,
+            accountID: migratedID,
+            accountName: migratedName,
+            provider: .grok,
+            remainingRatio: remainingRatio,
+            primary: primary
+        )
     }
 }
 

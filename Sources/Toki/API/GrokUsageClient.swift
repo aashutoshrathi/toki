@@ -22,6 +22,17 @@ enum GrokUsageClient {
         case missing
     }
 
+    struct AuthenticationStatus: Equatable, Sendable {
+        let isAuthenticated: Bool
+        let email: String?
+    }
+
+    struct AuthFileFingerprint: Equatable, Sendable {
+        let modified: Date?
+        let size: UInt64?
+        let inode: UInt64?
+    }
+
     private struct UsageReport: Decodable {
         struct PayAsYouGo: Decodable {
             let mode: String?
@@ -53,18 +64,18 @@ enum GrokUsageClient {
         let executableMtime: Date?
     }
 
-    private struct CachedIdentity {
+    private struct CachedAuthentication {
         let resolvedPath: String
-        let authMtime: Date?
-        let email: String?
+        let authFingerprint: AuthFileFingerprint?
+        let status: AuthenticationStatus
         let expiresAt: Date
     }
 
     private static let cacheLock = NSLock()
     private nonisolated(unsafe) static var resolutionCache: CachedResolution?
-    private nonisolated(unsafe) static var identityCache: CachedIdentity?
+    private nonisolated(unsafe) static var authCache: CachedAuthentication?
     private static let resolutionCacheTTL: TimeInterval = 30
-    private static let identityCacheTTL: TimeInterval = 5 * 60
+    private static let authCacheTTL: TimeInterval = 30
 
     static func parseVersion(_ raw: String) -> ParsedVersion? {
         guard let firstLine = raw
@@ -89,14 +100,47 @@ enum GrokUsageClient {
             && UpdateChecker.compareVersions(parsed.version, minimumUnifiedVersion) != .orderedAscending
     }
 
-    static func parseWhoAmIEmail(_ data: Data) -> String? {
+    static func parseWhoAmI(_ data: Data) -> AuthenticationStatus? {
         guard let report = try? JSONDecoder().decode(WhoAmIReport.self, from: data),
-              report.isAuthenticated == true,
-              let email = report.userInfo?.email?.trimmingCharacters(in: .whitespacesAndNewlines),
-              email.contains("@") else {
+              let isAuthenticated = report.isAuthenticated else {
             return nil
         }
-        return email
+        guard isAuthenticated else {
+            return AuthenticationStatus(isAuthenticated: false, email: nil)
+        }
+        let email = report.userInfo?.email?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validEmail = email.flatMap { $0.contains("@") ? $0 : nil }
+        return AuthenticationStatus(isAuthenticated: true, email: validEmail)
+    }
+
+    static func parseWhoAmIEmail(_ data: Data) -> String? {
+        parseWhoAmI(data)?.email
+    }
+
+    /// Drops the resolved email if the auth file changed between `usage` and `whoami`,
+    /// preventing one account's quota from being labelled with another account's email.
+    static func verifiedIdentityEmail(
+        _ email: String?,
+        before: AuthFileFingerprint?,
+        after: AuthFileFingerprint?
+    ) -> String? {
+        before == after ? email : nil
+    }
+
+    static func checkAuthentication(
+        for cli: ResolvedCLI,
+        cancellation: CLIJSONProcess.Cancellation? = nil,
+        now: Date = Date()
+    ) -> AuthenticationStatus? {
+        guard let (workspace, environment) = try? CLIJSONProcess.makeWorkspace() else { return nil }
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        return cachedAuthentication(
+            for: cli,
+            workspace: workspace,
+            environment: environment,
+            cancellation: cancellation ?? CLIJSONProcess.Cancellation(),
+            now: now
+        )
     }
 
     static func isUnauthenticatedError(_ stderr: String) -> Bool {
@@ -206,6 +250,7 @@ enum GrokUsageClient {
         let (workspace, environment) = try CLIJSONProcess.makeWorkspace()
         defer { try? FileManager.default.removeItem(at: workspace) }
 
+        let authBefore = authFileFingerprint(environment: environment)
         let socketPath = workspace.appendingPathComponent("grok.sock").path
         let usageData: Data
         do {
@@ -221,18 +266,23 @@ enum GrokUsageClient {
             )
         } catch let error as CLICommandError {
             if isUnauthenticatedError(error.standardError) {
-                clearIdentityCache()
+                clearAuthCache()
                 throw LocalizedErrorMessage("Sign in to Grok Build (`\(cli.commandName) login`) to read its usage.")
             }
             throw error
         }
 
-        let email = resolvedEmail(
+        let authStatus = cachedAuthentication(
             for: cli,
             workspace: workspace,
             environment: environment,
             cancellation: cancellation
         )
+        let authAfter = authFileFingerprint(environment: environment)
+        if authBefore != authAfter {
+            clearAuthCache()
+        }
+        let email = verifiedIdentityEmail(authStatus?.email, before: authBefore, after: authAfter)
 
         guard let snapshot = Self.snapshot(for: account, data: usageData, email: email) else {
             throw LocalizedErrorMessage("Grok Build did not report a weekly allowance. Check `\(cli.commandName) usage`.")
@@ -323,22 +373,22 @@ enum GrokUsageClient {
         }
     }
 
-    private static func resolvedEmail(
+    private static func cachedAuthentication(
         for cli: ResolvedCLI,
         workspace: URL,
         environment: [String: String],
         cancellation: CLIJSONProcess.Cancellation,
         now: Date = Date()
-    ) -> String? {
-        let authMtime = grokAuthModificationDate(environment: environment)
+    ) -> AuthenticationStatus? {
+        let fingerprint = authFileFingerprint(environment: environment)
         cacheLock.lock()
-        let cached = identityCache
+        let cached = authCache
         cacheLock.unlock()
         if let cached,
            cached.resolvedPath == cli.resolvedPath,
-           cached.authMtime == authMtime,
+           cached.authFingerprint == fingerprint,
            cached.expiresAt > now {
-            return cached.email
+            return cached.status
         }
 
         let data = try? runCLI(
@@ -351,16 +401,19 @@ enum GrokUsageClient {
             captureStandardError: false,
             cancellation: cancellation
         )
-        let email = data.flatMap(parseWhoAmIEmail)
-        cacheLock.lock()
-        identityCache = CachedIdentity(
-            resolvedPath: cli.resolvedPath,
-            authMtime: authMtime,
-            email: email,
-            expiresAt: now.addingTimeInterval(identityCacheTTL)
-        )
-        cacheLock.unlock()
-        return email
+        guard let status = data.flatMap(parseWhoAmI) else { return nil }
+        let afterFingerprint = authFileFingerprint(environment: environment)
+        if fingerprint == afterFingerprint {
+            cacheLock.lock()
+            authCache = CachedAuthentication(
+                resolvedPath: cli.resolvedPath,
+                authFingerprint: afterFingerprint,
+                status: status,
+                expiresAt: now.addingTimeInterval(authCacheTTL)
+            )
+            cacheLock.unlock()
+        }
+        return status
     }
 
     private static func defaultProbeVersion(
@@ -426,15 +479,23 @@ enum GrokUsageClient {
         cacheLock.unlock()
     }
 
-    private static func clearIdentityCache() {
+    private static func clearAuthCache() {
         cacheLock.lock()
-        identityCache = nil
+        authCache = nil
         cacheLock.unlock()
     }
 
-    private static func grokAuthModificationDate(environment: [String: String]) -> Date? {
+    private static func authFileFingerprint(environment: [String: String]) -> AuthFileFingerprint? {
         let home = environment["GROK_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? "~/.grok"
-        return modificationDate(of: expandedPath("\(home)/auth.json"))
+        let path = expandedPath("\(home)/auth.json")
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path) else {
+            return nil
+        }
+        return AuthFileFingerprint(
+            modified: attributes[.modificationDate] as? Date,
+            size: (attributes[.size] as? NSNumber)?.uint64Value,
+            inode: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+        )
     }
 
     private static func modificationDate(of path: String) -> Date? {

@@ -215,11 +215,13 @@ enum ProviderDetection {
     }
 
     private static func detectGrok() -> DetectedProvider? {
-        guard let cli = GrokUsageClient.resolvedCLI() else { return nil }
+        guard let cli = GrokUsageClient.resolvedCLI(),
+              let auth = GrokUsageClient.checkAuthentication(for: cli),
+              auth.isAuthenticated else { return nil }
         return DetectedProvider(
             provider: .grok,
             title: "Grok Build",
-            detail: "\(cli.commandName) CLI detected",
+            detail: auth.email.map { "Signed in as \($0)" } ?? "Signed in via \(cli.commandName)",
             makeAccount: {
                 AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
             }

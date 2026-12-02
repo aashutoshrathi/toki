@@ -120,14 +120,59 @@ final class ProviderQuotaTests: XCTestCase {
           "userInfo": {"email": "dev@example.com", "userId": 123}
         }
         """#.utf8)
+        XCTAssertEqual(
+            GrokUsageClient.parseWhoAmI(authenticated),
+            .init(isAuthenticated: true, email: "dev@example.com")
+        )
         XCTAssertEqual(GrokUsageClient.parseWhoAmIEmail(authenticated), "dev@example.com")
 
+        let authenticatedNoEmail = Data(#"{"status":"authenticated","isAuthenticated":true}"#.utf8)
+        XCTAssertEqual(
+            GrokUsageClient.parseWhoAmI(authenticatedNoEmail),
+            .init(isAuthenticated: true, email: nil)
+        )
+
         let unauthenticated = Data(#"{"status":"unauthenticated","isAuthenticated":false,"message":"Not logged in"}"#.utf8)
+        XCTAssertEqual(
+            GrokUsageClient.parseWhoAmI(unauthenticated),
+            .init(isAuthenticated: false, email: nil)
+        )
         XCTAssertNil(GrokUsageClient.parseWhoAmIEmail(unauthenticated))
+        XCTAssertNil(GrokUsageClient.parseWhoAmI(Data(#"{"status":"unknown"}"#.utf8)))
 
         XCTAssertTrue(GrokUsageClient.isUnauthenticatedError("Error: Not signed in. Run `grok login` to authenticate."))
         XCTAssertTrue(GrokUsageClient.isUnauthenticatedError("Not logged in"))
         XCTAssertFalse(GrokUsageClient.isUnauthenticatedError("network timeout"))
+    }
+
+    func testGrokOmitsEmailWhenAuthFileChangesBetweenUsageAndWhoAmI() {
+        let before = GrokUsageClient.AuthFileFingerprint(
+            modified: Date(timeIntervalSince1970: 1_800_000_000),
+            size: 512,
+            inode: 1001
+        )
+        XCTAssertEqual(
+            GrokUsageClient.verifiedIdentityEmail("alice@example.com", before: before, after: before),
+            "alice@example.com"
+        )
+        XCTAssertEqual(
+            GrokUsageClient.verifiedIdentityEmail("alice@example.com", before: nil, after: nil),
+            "alice@example.com"
+        )
+
+        let movedMtime = GrokUsageClient.AuthFileFingerprint(
+            modified: Date(timeIntervalSince1970: 1_800_000_005),
+            size: 512,
+            inode: 1001
+        )
+        let replacedInode = GrokUsageClient.AuthFileFingerprint(
+            modified: before.modified,
+            size: 512,
+            inode: 1002
+        )
+        XCTAssertNil(GrokUsageClient.verifiedIdentityEmail("bob@example.com", before: before, after: movedMtime))
+        XCTAssertNil(GrokUsageClient.verifiedIdentityEmail("bob@example.com", before: before, after: replacedInode))
+        XCTAssertNil(GrokUsageClient.verifiedIdentityEmail("bob@example.com", before: nil, after: before))
     }
 
     func testCLIJSONProcessCapturesStandardErrorOnNonZeroExit() throws {

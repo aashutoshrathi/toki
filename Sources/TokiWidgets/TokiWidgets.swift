@@ -43,7 +43,7 @@ private struct TokiTimelineProvider: TimelineProvider {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if var snapshot = try? decoder.decode(WidgetDataSnapshot.self, from: data) {
-                snapshot.entries.removeAll { $0.provider == "gemini" }
+                snapshot.entries.removeAll { $0.provider == "gemini" || $0.provider == "cursor" }
                 return snapshot
             }
         }

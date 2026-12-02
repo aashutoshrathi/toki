@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 
 struct AgentSessionUsage: Hashable, Sendable {
@@ -266,8 +267,13 @@ enum ActiveAgentScanner {
         }.value
     }
 
-    // I/O-free; enrichment happens later and only for root agents.
-    private static func parse(line: Substring, verifiedGrokPaths: Set<String>) -> Candidate? {
+    // I/O-free except for proc_pidpath on ambiguous `agent`/`agent-host` basenames; enrichment
+    // happens later and only for root agents.
+    private static func parse(
+        line: Substring,
+        verifiedGrokPaths: Set<String>,
+        resolvePIDPath: (Int32) -> String? = executablePath(ofPID:)
+    ) -> Candidate? {
         let parts = line.split(maxSplits: 5, whereSeparator: { $0.isWhitespace })
         guard parts.count == 6, let pid = Int32(parts[0]), let parentPID = Int32(parts[1]) else { return nil }
         let memoryKB = Int(parts[4]) ?? 0
@@ -282,9 +288,11 @@ enum ActiveAgentScanner {
         guard let provider = providerForProcess(
             executable: executable,
             executablePath: executablePathString,
+            pid: pid,
             entrypoint: entrypoint,
             command: command,
-            verifiedGrokPaths: verifiedGrokPaths
+            verifiedGrokPaths: verifiedGrokPaths,
+            resolvePIDPath: resolvePIDPath
         ) else {
             return nil
         }
@@ -300,9 +308,19 @@ enum ActiveAgentScanner {
         return Candidate(pid: pid, parentPID: parentPID, provider: provider, command: command, runtime: String(parts[3]), tty: tty, memoryKB: memoryKB)
     }
 
+    static func executablePath(ofPID pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
     static func providerForCommand(
         _ command: String,
-        verifiedGrokPaths: Set<String> = GrokUsageClient.verifiedExecutablePaths()
+        pid: Int32? = nil,
+        verifiedGrokPaths: Set<String> = GrokUsageClient.verifiedExecutablePaths(),
+        resolvePIDPath: (Int32) -> String? = executablePath(ofPID:)
     ) -> Provider? {
         let parts = command.split(whereSeparator: { $0.isWhitespace })
         guard let first = parts.first else { return nil }
@@ -311,9 +329,11 @@ enum ActiveAgentScanner {
         return providerForProcess(
             executable: executable,
             executablePath: executablePath,
+            pid: pid,
             entrypoint: parts.dropFirst().first.map { String($0).lowercased() },
             command: command,
-            verifiedGrokPaths: verifiedGrokPaths
+            verifiedGrokPaths: verifiedGrokPaths,
+            resolvePIDPath: resolvePIDPath
         )
     }
 
@@ -330,20 +350,35 @@ enum ActiveAgentScanner {
         }
     }
 
-    private static func isVerifiedGrokExecutable(_ executablePath: String, verifiedGrokPaths: Set<String>) -> Bool {
-        if verifiedGrokPaths.contains(executablePath) { return true }
-        if executablePath.lowercased().contains("/.grok/bin/") { return true }
-        guard executablePath.hasPrefix("/") else { return false }
-        let resolved = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().path
-        return verifiedGrokPaths.contains(resolved) || resolved.lowercased().contains("/.grok/bin/")
+    private static func isVerifiedGrokExecutable(
+        _ executablePath: String,
+        pid: Int32?,
+        verifiedGrokPaths: Set<String>,
+        resolvePIDPath: (Int32) -> String?
+    ) -> Bool {
+        guard !verifiedGrokPaths.isEmpty else { return false }
+        let normalizedVerified = Set(verifiedGrokPaths.flatMap { path -> [String] in
+            [path, URL(fileURLWithPath: path).resolvingSymlinksInPath().path]
+        })
+        func matches(_ path: String) -> Bool {
+            if normalizedVerified.contains(path) { return true }
+            guard path.hasPrefix("/") else { return false }
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            return normalizedVerified.contains(resolved)
+        }
+        if matches(executablePath) { return true }
+        if let pid, let pidPath = resolvePIDPath(pid), matches(pidPath) { return true }
+        return false
     }
 
     private static func providerForProcess(
         executable: String,
         executablePath: String,
+        pid: Int32?,
         entrypoint: String?,
         command: String,
-        verifiedGrokPaths: Set<String>
+        verifiedGrokPaths: Set<String>,
+        resolvePIDPath: (Int32) -> String?
     ) -> Provider? {
         // Ahead of every other match: an agent server Zed downloaded is Zed's session, whatever
         // CLI is inside it, and Zed is the only place it can be answered. The whole command is
@@ -368,7 +403,12 @@ enum ActiveAgentScanner {
             return isGrokNonSessionSubcommand(entrypoint) ? nil : .grok
         }
         if (executable == "agent" || executable == "agent-host"),
-           isVerifiedGrokExecutable(executablePath, verifiedGrokPaths: verifiedGrokPaths) {
+           isVerifiedGrokExecutable(
+               executablePath,
+               pid: pid,
+               verifiedGrokPaths: verifiedGrokPaths,
+               resolvePIDPath: resolvePIDPath
+           ) {
             return isGrokNonSessionSubcommand(entrypoint) ? nil : .grok
         }
         if executable == "sarvam-code" { return .sarvamCode }
