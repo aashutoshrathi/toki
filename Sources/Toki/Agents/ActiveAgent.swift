@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 
 struct AgentSessionUsage: Hashable, Sendable {
@@ -214,7 +215,8 @@ enum ActiveAgentScanner {
                 DiagnosticLogger.shared.record(.warning, component: "agents", code: "scan_failed")
                 return []
             }
-            let candidates = output.split(separator: "\n").compactMap(parse(line:))
+            let verifiedGrokPaths = GrokUsageClient.verifiedExecutablePaths()
+            let candidates = output.split(separator: "\n").compactMap { parse(line: $0, verifiedGrokPaths: verifiedGrokPaths) }
             let roots = candidates.filter { candidate in
                 if candidate.parentPID == ProcessInfo.processInfo.processIdentifier,
                    candidate.provider == .grok || candidate.provider == .antigravity { return false }
@@ -265,19 +267,33 @@ enum ActiveAgentScanner {
         }.value
     }
 
-    // I/O-free; enrichment happens later and only for root agents.
-    private static func parse(line: Substring) -> Candidate? {
+    // I/O-free except for proc_pidpath on ambiguous `agent`/`agent-host` basenames; enrichment
+    // happens later and only for root agents.
+    private static func parse(
+        line: Substring,
+        verifiedGrokPaths: Set<String>,
+        resolvePIDPath: (Int32) -> String? = executablePath(ofPID:)
+    ) -> Candidate? {
         let parts = line.split(maxSplits: 5, whereSeparator: { $0.isWhitespace })
         guard parts.count == 6, let pid = Int32(parts[0]), let parentPID = Int32(parts[1]) else { return nil }
         let memoryKB = Int(parts[4]) ?? 0
         let command = String(parts[5])
         let commandParts = command.split(whereSeparator: { $0.isWhitespace })
         guard let executablePath = commandParts.first else { return nil }
-        let executable = URL(fileURLWithPath: String(executablePath)).lastPathComponent.lowercased()
+        let executablePathString = String(executablePath)
+        let executable = URL(fileURLWithPath: executablePathString).lastPathComponent.lowercased()
         let entrypoint = commandParts.dropFirst().first.map { String($0).lowercased() }
 
         // Classify by executable first.
-        guard let provider = providerForProcess(executable: executable, entrypoint: entrypoint, command: command) else {
+        guard let provider = providerForProcess(
+            executable: executable,
+            executablePath: executablePathString,
+            pid: pid,
+            entrypoint: entrypoint,
+            command: command,
+            verifiedGrokPaths: verifiedGrokPaths,
+            resolvePIDPath: resolvePIDPath
+        ) else {
             return nil
         }
 
@@ -292,14 +308,32 @@ enum ActiveAgentScanner {
         return Candidate(pid: pid, parentPID: parentPID, provider: provider, command: command, runtime: String(parts[3]), tty: tty, memoryKB: memoryKB)
     }
 
-    static func providerForCommand(_ command: String) -> Provider? {
+    static func executablePath(ofPID pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    static func providerForCommand(
+        _ command: String,
+        pid: Int32? = nil,
+        verifiedGrokPaths: Set<String> = GrokUsageClient.verifiedExecutablePaths(),
+        resolvePIDPath: (Int32) -> String? = executablePath(ofPID:)
+    ) -> Provider? {
         let parts = command.split(whereSeparator: { $0.isWhitespace })
         guard let first = parts.first else { return nil }
-        let executable = URL(fileURLWithPath: String(first)).lastPathComponent.lowercased()
+        let executablePath = String(first)
+        let executable = URL(fileURLWithPath: executablePath).lastPathComponent.lowercased()
         return providerForProcess(
             executable: executable,
+            executablePath: executablePath,
+            pid: pid,
             entrypoint: parts.dropFirst().first.map { String($0).lowercased() },
-            command: command
+            command: command,
+            verifiedGrokPaths: verifiedGrokPaths,
+            resolvePIDPath: resolvePIDPath
         )
     }
 
@@ -307,12 +341,52 @@ enum ActiveAgentScanner {
         subcommand == "serve" || subcommand == "web"
     }
 
-    private static func providerForProcess(executable: String, entrypoint: String?, command: String) -> Provider? {
+    private static func isGrokNonSessionSubcommand(_ subcommand: String?) -> Bool {
+        switch subcommand {
+        case "usage", "whoami", "--version", "-v", "version", "leader":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isVerifiedGrokExecutable(
+        _ executablePath: String,
+        pid: Int32?,
+        verifiedGrokPaths: Set<String>,
+        resolvePIDPath: (Int32) -> String?
+    ) -> Bool {
+        guard !verifiedGrokPaths.isEmpty else { return false }
+        let normalizedVerified = Set(verifiedGrokPaths.flatMap { path -> [String] in
+            [path, URL(fileURLWithPath: path).resolvingSymlinksInPath().path]
+        })
+        func matches(_ path: String) -> Bool {
+            if normalizedVerified.contains(path) { return true }
+            guard path.hasPrefix("/") else { return false }
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            return normalizedVerified.contains(resolved)
+        }
+        if matches(executablePath) { return true }
+        if let pid, let pidPath = resolvePIDPath(pid), matches(pidPath) { return true }
+        return false
+    }
+
+    private static func providerForProcess(
+        executable: String,
+        executablePath: String,
+        pid: Int32?,
+        entrypoint: String?,
+        command: String,
+        verifiedGrokPaths: Set<String>,
+        resolvePIDPath: (Int32) -> String?
+    ) -> Provider? {
         // Ahead of every other match: an agent server Zed downloaded is Zed's session, whatever
         // CLI is inside it, and Zed is the only place it can be answered. The whole command is
         // matched rather than the entrypoint argument because the install path runs through
         // "Application Support", whose space splits that argument in two.
         if isZedAgentServer(command: command) { return .zed }
+        // Never treat Toki's own ephemeral CLI usage/version probes as active user sessions.
+        if command.contains("/toki-usage-") { return nil }
         if executable == "pi" { return .pi }
         if (executable == "node" || executable == "bun"), let entrypoint,
            entrypoint.contains("/@earendil-works/pi-coding-agent/")
@@ -323,10 +397,20 @@ enum ActiveAgentScanner {
         if executable == "copilot" || (executable == "node" && entrypoint?.contains("/@github/copilot/") == true) { return .copilot }
         if executable == "codex" || executable.hasPrefix("codex-") || (executable == "node" && entrypoint?.contains("/@openai/codex/") == true) { return .codex }
         if executable == "claude" { return .claudeCode }
-        if executable == "cursor-agent" { return .cursor }
         if executable == "agy" { return .antigravity }
         if executable == "fx" { return .fx }
-        if executable == "grok" { return .grok }
+        if executable == "grok" {
+            return isGrokNonSessionSubcommand(entrypoint) ? nil : .grok
+        }
+        if (executable == "agent" || executable == "agent-host"),
+           isVerifiedGrokExecutable(
+               executablePath,
+               pid: pid,
+               verifiedGrokPaths: verifiedGrokPaths,
+               resolvePIDPath: resolvePIDPath
+           ) {
+            return isGrokNonSessionSubcommand(entrypoint) ? nil : .grok
+        }
         if executable == "sarvam-code" { return .sarvamCode }
         return nil
     }
@@ -479,8 +563,6 @@ enum ActiveAgentScanner {
             return .claudeCode
         case "codex":
             return .codex
-        case "cursor":
-            return .cursor
         case "opencode":
             return .openCode
         default:

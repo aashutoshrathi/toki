@@ -30,7 +30,7 @@ func menuBarPinState(
     )
 }
 
-/// "Claude Code, Codex and Cursor" - for naming dropped pins inside a sentence.
+/// "Claude Code, Codex and Grok Build" - for naming dropped pins inside a sentence.
 func listedNames(_ providers: [Provider]) -> String {
     let names = providers.map(\.displayName)
     guard names.count > 1 else { return names.first ?? "" }

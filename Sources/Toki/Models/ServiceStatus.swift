@@ -125,7 +125,7 @@ struct ServiceStatusSource: Sendable {
         pageURL.appendingPathComponent("api/v2/summary.json")
     }
 
-    static let all: [ServiceStatusSource] = [claude, openai, github, cursor]
+    static let all: [ServiceStatusSource] = [claude, openai, github]
 
     static let claude = ServiceStatusSource(
         id: "claude",
@@ -154,14 +154,6 @@ struct ServiceStatusSource: Sendable {
         pageURL: URL(string: "https://www.githubstatus.com")!,
         componentPrefixes: [
             .copilot: ["copilot"]
-        ]
-    )
-
-    static let cursor = ServiceStatusSource(
-        id: "cursor",
-        pageURL: URL(string: "https://status.cursor.com")!,
-        componentPrefixes: [
-            .cursor: ["cli", "ide", "cloud agents"]
         ]
     )
 

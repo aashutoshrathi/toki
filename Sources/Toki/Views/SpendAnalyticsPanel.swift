@@ -372,42 +372,67 @@ struct SpendAnalyticsPanel: View {
                     emptyState(icon: "chart.line.flattrend.xyaxis", text: "Not enough history yet")
                 }
             } else {
-                Chart {
-                    ForEach(points) { point in
-                        LineMark(
-                            x: .value("Time", point.timestamp),
-                            y: .value("Remaining", point.remainingRatio)
-                        )
-                        // Keyed on the display name, not the account id. The id is the registry's
-                        // internal key ("claude-1-user@example.com"), and Charts puts the series
-                        // value straight into the legend - so the legend was showing the raw key.
-                        .foregroundStyle(by: .value("Account", point.accountName))
-                        .lineStyle(StrokeStyle(lineWidth: 2))
+                let series = quotaLegendSeries(from: points)
+                VStack(alignment: .leading, spacing: 8) {
+                    Chart {
+                        ForEach(points) { point in
+                            LineMark(
+                                x: .value("Time", point.timestamp),
+                                y: .value("Remaining", point.remainingRatio)
+                            )
+                            // Keyed on the display name, not the account id. The id is the registry's
+                            // internal key ("claude-1-user@example.com"), and Charts puts the series
+                            // value straight into the legend - so the legend was showing the raw key.
+                            .foregroundStyle(by: .value("Account", point.accountName))
+                            .lineStyle(StrokeStyle(lineWidth: 2))
+                        }
                     }
-                }
-                .chartYAxis {
-                    AxisMarks(values: [0, 0.25, 0.5, 0.75, 1]) { _ in
-                        AxisGridLine()
-                        AxisValueLabel(format: PercentFormat())
+                    .chartForegroundStyleScale(
+                        domain: series.map(\.name),
+                        range: series.map(\.color)
+                    )
+                    .chartYAxis {
+                        AxisMarks(values: [0, 0.25, 0.5, 0.75, 1]) { _ in
+                            AxisGridLine()
+                            AxisValueLabel(format: PercentFormat())
+                        }
                     }
-                }
-                .chartXAxis {
-                    // Explicit marks and a range-appropriate format. The default produced labels
-                    // like "Jul 20 at 10 PM" - long enough that they collided and truncated to
-                    // "Jul 21 at 1…", which reads as a broken label rather than a time.
-                    AxisMarks(values: .automatic(desiredCount: 4)) { value in
-                        AxisGridLine()
-                        if let date = value.as(Date.self) {
-                            AxisValueLabel {
-                                Text(date, format: axisDateFormat)
-                                    .font(.system(size: 9))
+                    .chartXAxis {
+                        // Explicit marks and a range-appropriate format. The default produced labels
+                        // like "Jul 20 at 10 PM" - long enough that they collided and truncated to
+                        // "Jul 21 at 1…", which reads as a broken label rather than a time.
+                        AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                            AxisGridLine()
+                            if let date = value.as(Date.self) {
+                                AxisValueLabel {
+                                    Text(date, format: axisDateFormat)
+                                        .font(.system(size: 9))
+                                }
+                            }
+                        }
+                    }
+                    .chartYScale(domain: 0...1)
+                    // SwiftUI Charts lays out bottom legends as an equal-width column grid, so one
+                    // long account name stretches every column and leaves a wide gap after short
+                    // names. Render a compact wrapping flow legend instead.
+                    .chartLegend(.hidden)
+                    .frame(height: 150)
+
+                    WrappingLegendLayout(horizontalSpacing: 12, verticalSpacing: 6) {
+                        ForEach(series) { item in
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(item.color)
+                                    .frame(width: 7, height: 7)
+                                Text(item.name)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
                         }
                     }
                 }
-                .chartYScale(domain: 0...1)
-                .chartLegend(position: .bottom, spacing: 8)
-                .frame(height: 180)
             }
         }
     }
@@ -455,6 +480,30 @@ struct SpendAnalyticsPanel: View {
                 )
             }
             .sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private struct QuotaLegendSeries: Identifiable {
+        let name: String
+        let color: Color
+        var id: String { name }
+    }
+
+    private static let quotaSeriesPalette: [Color] = [
+        .blue, .green, .orange, .purple, .pink, .teal, .indigo, .mint
+    ]
+
+    private func quotaLegendSeries(from points: [QuotaPoint]) -> [QuotaLegendSeries] {
+        var seen = Set<String>()
+        var names: [String] = []
+        for point in points where seen.insert(point.accountName).inserted {
+            names.append(point.accountName)
+        }
+        return names.enumerated().map { index, name in
+            QuotaLegendSeries(
+                name: name,
+                color: Self.quotaSeriesPalette[index % Self.quotaSeriesPalette.count]
+            )
+        }
     }
 
     private struct QuotaPoint: Identifiable {
@@ -600,5 +649,55 @@ private struct PercentFormat: FormatStyle {
 
     func format(_ value: Double) -> String {
         "\(Int(value * 100))%"
+    }
+}
+
+private struct WrappingLegendLayout: Layout {
+    var horizontalSpacing: CGFloat = 12
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            if x > 0, x + horizontalSpacing + size.width > maxWidth {
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > 0 { x += horizontalSpacing }
+            x += size.width
+            usedWidth = max(usedWidth, x)
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            if x > bounds.minX, x + horizontalSpacing + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > bounds.minX { x += horizontalSpacing }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                proposal: ProposedViewSize(width: min(size.width, maxWidth), height: size.height)
+            )
+            x += size.width
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

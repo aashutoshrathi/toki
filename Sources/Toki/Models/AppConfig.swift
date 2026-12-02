@@ -17,9 +17,9 @@ extension AppConfig {
             let keys = try entry.container(keyedBy: AccountConfig.CodingKeys.self)
             let type = try keys.decodeIfPresent(String.self, forKey: .type)
                 ?? keys.decodeIfPresent(String.self, forKey: .provider)
-            // Onboarding persisted Gemini CLI accounts. Skip those entries so they
-            // cannot block access to other accounts in the same config.
-            guard type != "gemini" else { continue }
+            // Onboarding previously persisted Gemini CLI and Cursor accounts. Skip retired
+            // entries so they cannot block access to other accounts in the same config.
+            guard type != "gemini", type != "cursor" else { continue }
             accounts.append(try AccountConfig(from: entry))
         }
         self.init(
@@ -96,6 +96,11 @@ struct AccountConfig: Codable, Identifiable, Sendable {
         provider = type
         // id is optional now; derive a stable slug from label + type when absent.
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? AccountConfig.slug(label: label, provider: type)
+        // Earlier releases persisted onboarding Grok accounts with the default label "Grok".
+        // Upgrade that legacy default to "Grok Build" while preserving custom nicknames.
+        if type == .grok, name == "Grok" {
+            name = Provider.grok.displayName
+        }
 
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey)
         apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv)
