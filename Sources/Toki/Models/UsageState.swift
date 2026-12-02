@@ -87,7 +87,11 @@ struct UsageState: Codable {
                     continue
                 }
             }
-            decoded.append(try UsageHistoryEntry(from: entryDecoder))
+            var entry = try UsageHistoryEntry(from: entryDecoder)
+            if entry.provider == .grok, entry.accountName == "Grok" {
+                entry.accountName = Provider.grok.displayName
+            }
+            decoded.append(entry)
         }
         return decoded
     }

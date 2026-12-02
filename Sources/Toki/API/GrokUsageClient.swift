@@ -163,7 +163,9 @@ enum GrokUsageClient {
             cacheLock.unlock()
             if let cached, cached.expiresAt > now {
                 if case .unified(let cli) = cached.resolution {
-                    if modificationDate(of: cli.resolvedPath) == cached.executableMtime {
+                    let currentTarget = cli.executableURL.resolvingSymlinksInPath().path
+                    if currentTarget == cli.resolvedPath,
+                       modificationDate(of: cli.resolvedPath) == cached.executableMtime {
                         return cached.resolution
                     }
                 } else {

@@ -173,7 +173,7 @@ final class StateCompatibilityTests: XCTestCase {
             {"id":"6C7E4C8E-0000-0000-0000-000000000003","timestamp":"2026-07-01T10:06:00Z","accountID":"cursor","accountName":"Cursor & Grok","provider":"cursor","remainingRatio":0.75,"primary":"75% left"},
             {"id":"6C7E4C8E-0000-0000-0000-000000000004","timestamp":"2026-07-01T10:07:00Z","accountID":"cursor-work","accountName":"Work Plan","provider":"cursor","remainingRatio":0.7,"primary":"70% left"},
             {"id":"6C7E4C8E-0000-0000-0000-000000000005","timestamp":"2026-07-01T10:08:00Z","accountID":"gemini","accountName":"Gemini","provider":"gemini","remainingRatio":0.6,"primary":"60% left"},
-            {"id":"6C7E4C8E-0000-0000-0000-000000000006","timestamp":"2026-07-01T10:10:00Z","accountID":"grok","accountName":"Grok Build","provider":"grok","remainingRatio":0.95,"primary":"95% left"}
+            {"id":"6C7E4C8E-0000-0000-0000-000000000006","timestamp":"2026-07-01T10:10:00Z","accountID":"grok","accountName":"Grok","provider":"grok","remainingRatio":0.95,"primary":"95% left"}
           ]
         }
         """
