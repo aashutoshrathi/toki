@@ -274,7 +274,8 @@ final class CLISafetyAndConfigTests: XCTestCase {
         XCTAssertEqual(UpdateOperationStore.record(id: "op-crashed", at: opsURL)?.status, "failed")
 
         // Live helper (dead ownerPID, alive handoffPID) stays in_progress during standalone polling;
-        // once handoffPID exits without updating version, standalone polling marks it failed.
+        // once handoffPID exits after replacing the bundle on disk, an old-build poll must NOT mark it
+        // failed while waiting for the new app to start; only when on-disk bundle is still old does it fail.
         let liveHandoff = UpdateOperationRecord(
             id: "op-live-helper",
             kind: "install",
@@ -286,22 +287,60 @@ final class CLISafetyAndConfigTests: XCTestCase {
             createdAt: "2026-12-03T00:00:00Z",
             updatedAt: "2026-12-03T00:00:00Z",
             ownerPID: 999_991,
-            handoffPID: 999_992
+            handoffPID: 999_992,
+            targetAppPath: "/Applications/Toki.app"
         )
         UpdateOperationStore.save(liveHandoff, at: opsURL)
         UpdateOperationStore.reconcilePending(
             currentVersion: "3.4.9",
             isProcessAlive: { pid in pid == 999_992 },
+            installedBundleVersion: { _ in "3.4.9" },
             at: opsURL
         )
         XCTAssertEqual(UpdateOperationStore.record(id: "op-live-helper", at: opsURL)?.status, "in_progress")
 
+        // Helper exited after replacing bundle on disk with 3.5.2; poll from old 3.4.9 build waits for new app.
         UpdateOperationStore.reconcilePending(
             currentVersion: "3.4.9",
             isProcessAlive: { _ in false },
+            installedBundleVersion: { _ in "3.5.2" },
             at: opsURL
         )
-        XCTAssertEqual(UpdateOperationStore.record(id: "op-live-helper", at: opsURL)?.status, "failed")
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-live-helper", at: opsURL)?.status, "in_progress")
+
+        // New 3.5.2 app starts and confirms completion.
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.5.2",
+            isAppStartup: true,
+            isProcessAlive: { _ in false },
+            installedBundleVersion: { _ in "3.5.2" },
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-live-helper", at: opsURL)?.status, "completed")
+
+        // Helper exited while bundle on disk is still 3.4.9 -> dead handoff fails immediately.
+        let failedHandoff = UpdateOperationRecord(
+            id: "op-dead-helper",
+            kind: "install",
+            fromVersion: "3.4.9",
+            targetVersion: "3.5.2",
+            targetChannel: "stable",
+            status: "in_progress",
+            message: "Handed off",
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: "2026-12-03T00:00:00Z",
+            ownerPID: 999_991,
+            handoffPID: 999_992,
+            targetAppPath: "/Applications/Toki.app"
+        )
+        UpdateOperationStore.save(failedHandoff, at: opsURL)
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.4.9",
+            isProcessAlive: { _ in false },
+            installedBundleVersion: { _ in "3.4.9" },
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-dead-helper", at: opsURL)?.status, "failed")
 
         // Explicit helper failure persistence records the exact failure message.
         let helperFail = UpdateOperationRecord(

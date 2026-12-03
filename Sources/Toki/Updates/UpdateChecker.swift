@@ -191,9 +191,19 @@ final class UpdateChecker: ObservableObject {
         )
     }
 
-    private func markActiveOperationInProgress(message: String, handoffPID: Int32? = nil) {
+    private func markActiveOperationInProgress(
+        message: String,
+        handoffPID: Int32? = nil,
+        targetAppPath: String? = nil
+    ) {
         guard let opID = activeOperationID, let url = activeOperationsURL else { return }
-        UpdateOperationStore.markInProgress(id: opID, message: message, handoffPID: handoffPID, at: url)
+        UpdateOperationStore.markInProgress(
+            id: opID,
+            message: message,
+            handoffPID: handoffPID,
+            targetAppPath: targetAppPath,
+            at: url
+        )
     }
 
     func startInstallFromCLI(expectedVersion: String?, operationsURL: URL) async -> Result<UpdateOperationRecord, CLICommandFailure> {
@@ -648,7 +658,8 @@ final class UpdateChecker: ObservableObject {
                 let helperPID = try UpdateInstaller.launchHelper(for: prepared)
                 markActiveOperationInProgress(
                     message: "Handed off Toki \(update.version) to updater; restarting.",
-                    handoffPID: helperPID
+                    handoffPID: helperPID,
+                    targetAppPath: prepared.targetAppURL.path
                 )
                 NSApp.terminate(nil)
             } catch {
@@ -735,7 +746,8 @@ final class UpdateChecker: ObservableObject {
         }
         markActiveOperationInProgress(
             message: "Upgraded Homebrew cask to \(update.version); relaunching Toki.",
-            handoffPID: relaunchPID
+            handoffPID: relaunchPID,
+            targetAppPath: UpdateInstaller.installedAppURL().path
         )
         NSApp.terminate(nil)
     }

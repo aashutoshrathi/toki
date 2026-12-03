@@ -434,6 +434,21 @@ enum UpdateInstaller {
             .appendingPathComponent("Applications/Toki.app", isDirectory: true)
     }
 
+    static func bundleVersion(at appURL: URL) -> String? {
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let plistData = try? Data(contentsOf: plistURL),
+              let info = (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any] else {
+            return nil
+        }
+        if let release = info["TokiReleaseVersion"] as? String, !release.isEmpty {
+            return release
+        }
+        if let marketing = info["CFBundleShortVersionString"] as? String, !marketing.isEmpty {
+            return marketing
+        }
+        return nil
+    }
+
     private static func verify(app: URL, expectedVersion: String) throws {
         // Read Info.plist directly off disk rather than through `Bundle(url:)`, which caches
         // per path and can return stale metadata if a retry mounts another image at the same

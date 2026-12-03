@@ -166,6 +166,7 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
     var updatedAt: String
     let ownerPID: Int32?
     var handoffPID: Int32?
+    var targetAppPath: String?
 
     init(
         id: String,
@@ -178,7 +179,8 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
         createdAt: String,
         updatedAt: String,
         ownerPID: Int32? = nil,
-        handoffPID: Int32? = nil
+        handoffPID: Int32? = nil,
+        targetAppPath: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -191,6 +193,7 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
         self.updatedAt = updatedAt
         self.ownerPID = ownerPID
         self.handoffPID = handoffPID
+        self.targetAppPath = targetAppPath
     }
 
     enum CodingKeys: String, CodingKey {
@@ -205,6 +208,7 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
         case updatedAt = "updated_at"
         case ownerPID = "owner_pid"
         case handoffPID = "handoff_pid"
+        case targetAppPath = "target_app_path"
     }
 }
 
@@ -262,7 +266,13 @@ enum UpdateOperationStore {
         loadAll(at: url).first { $0.id == id }
     }
 
-    static func markInProgress(id: String, message: String, handoffPID: Int32? = nil, at url: URL) {
+    static func markInProgress(
+        id: String,
+        message: String,
+        handoffPID: Int32? = nil,
+        targetAppPath: String? = nil,
+        at url: URL
+    ) {
         _ = withFileLock(for: url, exclusive: true) {
             var records = loadAllUnlocked(at: url)
             guard let index = records.firstIndex(where: { $0.id == id }),
@@ -271,6 +281,9 @@ enum UpdateOperationStore {
             records[index].message = message
             if let handoffPID {
                 records[index].handoffPID = handoffPID
+            }
+            if let targetAppPath {
+                records[index].targetAppPath = targetAppPath
             }
             records[index].updatedAt = CLIDateFormatter.iso8601UTC(Date())
             let data = try JSONEncoder().encode(records)
@@ -335,6 +348,10 @@ enum UpdateOperationStore {
         activeOperationID: String? = nil,
         isAppStartup: Bool = false,
         isProcessAlive: (Int32) -> Bool = { pid in kill(pid, 0) == 0 || errno == EPERM },
+        installedBundleVersion: (String?) -> String? = { path in
+            let appURL = path.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? UpdateInstaller.installedAppURL()
+            return UpdateInstaller.bundleVersion(at: appURL)
+        },
         at url: URL
     ) {
         _ = withFileLock(for: url, exclusive: true) {
@@ -397,6 +414,11 @@ enum UpdateOperationStore {
                         records[index].updatedAt = now
                         changed = true
                     } else if isOrphanedOwner && (isAppStartup || handoffEnded) {
+                        if !isAppStartup,
+                           let onDisk = installedBundleVersion(records[index].targetAppPath),
+                           UpdateChecker.normalizedVersion(onDisk) == normalizedTarget {
+                            continue
+                        }
                         records[index].status = "failed"
                         records[index].message = isAppStartup
                             ? "Toki restarted without completing the update to \(normalizedTarget)."
