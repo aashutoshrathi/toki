@@ -443,8 +443,13 @@ def read_control_messages():
             continue
         revoke = payload.get("revoke")
         if isinstance(revoke, str) and revoke:
-            if revoke_device(revoke):
+            revoked = revoke_device(revoke)
+            if revoked:
                 publish_devices()
+            req_id = payload.get("request_id")
+            if isinstance(req_id, str) and req_id:
+                ack = json.dumps({"request_id": req_id, "id": revoke, "revoked": bool(revoked)})
+                print(f"revoke_result={ack}", flush=True)
             continue
         usage = payload.get("usage")
         if isinstance(usage, list):
@@ -5072,7 +5077,9 @@ def main():
     for u in urls:
         print("   " + u)
     print(f"   http://localhost:{args.port}/?token={TOKEN}\n")
-    print(f"pairing_code={PAIRING_CODE}")
+    print(f"pairing_code={PAIRING_CODE}", flush=True)
+    listening_info = json.dumps({"bind": args.bind, "port": server.server_address[1], "access": ACCESS_POLICY})
+    print(f"listening={listening_info}", flush=True)
     threading.Thread(target=rotate_pairing_code, daemon=True).start()
     warm_agy_models_async()
     if urls and not args.no_qr:

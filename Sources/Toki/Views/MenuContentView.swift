@@ -3,47 +3,25 @@ import SwiftUI
 struct MenuContentView: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var updateChecker: UpdateChecker
-    /// Opens the standalone setup window. The app delegate owns the window, so the menu only
-    /// has to ask for it.
+    @ObservedObject var navigation: MenuNavigation
     var onShowOnboarding: () -> Void = {}
     @ObservedObject private var remoteServer = RemoteControlServer.shared
-    @State private var selectedTab: TokiTab = .accounts
-    @State private var showConfig = false
-    @State private var focusRemoteControlSettings = false
-    @State private var showChangelog = false
     @State private var showMoreActions = false
     @State private var hoveredMoreAction: String?
 
-    private enum TokiTab: String, CaseIterable, Identifiable {
-        case accounts = "Accounts"
-        case agents = "Agents"
-        case analytics = "Analytics"
-        case events = "Events"
-
-        var id: String { rawValue }
-
-        var systemImage: String {
-            switch self {
-            case .accounts: return "person.crop.circle"
-            case .events: return "bell.badge"
-            case .agents: return "terminal"
-            case .analytics: return "chart.bar.xaxis"
-            }
-        }
-    }
-
     var body: some View {
         Group {
-            if showConfig {
+            if navigation.showConfig {
                 ConfigPage(
                     store: store,
                     updateChecker: updateChecker,
-                    focusRemoteControl: focusRemoteControlSettings
+                    focusSection: navigation.focusSettingsSection,
+                    focusToken: navigation.settingsFocusToken
                 ) {
-                    showConfig = false
+                    navigation.showConfig = false
                 }
-            } else if showChangelog {
-                ChangelogPage { showChangelog = false }
+            } else if navigation.showChangelog {
+                ChangelogPage { navigation.showChangelog = false }
             } else {
                 mainContent
             }
@@ -86,7 +64,7 @@ struct MenuContentView: View {
                 // Nothing else is on screen during onboarding, so this is the one place the body
                 // itself can scroll without nesting inside a tab's own scroll view.
                 ScrollView(.vertical) {
-                    OnboardingView(store: store) { showConfig = true }
+                    OnboardingView(store: store) { navigation.navigate(to: .settings(nil)) }
                 }
                 .scrollBounceBehavior(.basedOnSize)
             } else {
@@ -182,8 +160,7 @@ struct MenuContentView: View {
         HStack(spacing: 8) {
             if remoteServer.isRunning {
                 Button {
-                    focusRemoteControlSettings = true
-                    showConfig = true
+                    navigation.navigate(to: .settings(.remote))
                 } label: {
                     Image(systemName: "arcade.stick")
                         .frame(width: 13, height: 13)
@@ -241,8 +218,7 @@ struct MenuContentView: View {
 
             HStack(spacing: 5) {
                 Button {
-                    focusRemoteControlSettings = false
-                    showConfig = true
+                    navigation.navigate(to: .settings(nil))
                 } label: {
                     Image(systemName: "gearshape")
                         .frame(width: 13, height: 13)
@@ -273,7 +249,7 @@ struct MenuContentView: View {
                             onShowOnboarding()
                         }
                         moreActionRow(title: "What's New", icon: "doc.text") {
-                            showChangelog = true
+                            navigation.navigate(to: .changelog)
                         }
                         Divider()
                             .padding(.horizontal, 6)
@@ -329,7 +305,7 @@ struct MenuContentView: View {
         HStack(spacing: 2) {
             ForEach(TokiTab.allCases) { tab in
                 Button {
-                    selectedTab = tab
+                    navigation.selectedTab = tab
                 } label: {
                     Image(systemName: tab.systemImage)
                     .overlay(alignment: .topTrailing) {
@@ -348,14 +324,14 @@ struct MenuContentView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(selectedTab == tab ? Color.primary : Color.secondary)
+                .foregroundStyle(navigation.selectedTab == tab ? Color.primary : Color.secondary)
                 .background(
-                    selectedTab == tab ? Color.accentColor.opacity(0.16) : Color.clear,
+                    navigation.selectedTab == tab ? Color.accentColor.opacity(0.16) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
                 .help(tab.rawValue)
                 .accessibilityLabel(tab.rawValue)
-                .accessibilityValue(selectedTab == tab ? "Selected" : "")
+                .accessibilityValue(navigation.selectedTab == tab ? "Selected" : "")
                 .pointerOnHover()
             }
         }
@@ -367,7 +343,7 @@ struct MenuContentView: View {
 
     private var tabContent: some View {
         Group {
-            switch selectedTab {
+            switch navigation.selectedTab {
             case .accounts:
                 accountsContent
             case .agents:
@@ -478,7 +454,7 @@ struct MenuContentView: View {
 
     private var showsQuotaRings: Bool {
         store.preferences.quotaRingsEnabled
-            && selectedTab == .accounts
+            && navigation.selectedTab == .accounts
             && store.snapshots.contains(where: { !$0.isError && $0.remainingRatio != nil })
     }
 

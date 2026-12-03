@@ -4,6 +4,7 @@ import SwiftUI
 
 private enum SettingsAnchor: Hashable {
     case remoteControl
+    case updates
 }
 
 // Top-level "where can my phone reach this Mac" choice, mapped onto the underlying host/app modes.
@@ -55,7 +56,8 @@ final class TailscaleStatusPollingController: ObservableObject {
 struct ConfigPage: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var updateChecker: UpdateChecker
-    var focusRemoteControl = false
+    var focusSection: SettingsFocusSection? = nil
+    var focusToken: UUID = UUID()
     var onClose: () -> Void
     @State private var isVisible = false
     @StateObject private var tailscalePolling = TailscaleStatusPollingController(
@@ -90,7 +92,8 @@ struct ConfigPage: View {
             SettingsPanel(
                 store: store,
                 updateChecker: updateChecker,
-                focusRemoteControl: focusRemoteControl,
+                focusSection: focusSection,
+                focusToken: focusToken,
                 isVisible: isVisible,
                 tailscalePolling: tailscalePolling
             )
@@ -123,7 +126,8 @@ struct ConfigPage: View {
 struct SettingsPanel: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var updateChecker: UpdateChecker
-    var focusRemoteControl = false
+    var focusSection: SettingsFocusSection? = nil
+    var focusToken: UUID = UUID()
     var isVisible = true
     var tailscalePolling: TailscaleStatusPollingController
 
@@ -393,6 +397,7 @@ struct SettingsPanel: View {
                 autoResetCard
 
                 sectionHeader("Updates")
+                    .id(SettingsAnchor.updates)
 
                 HStack(spacing: 8) {
                     cardLabel(
@@ -491,10 +496,10 @@ struct SettingsPanel: View {
         }
         .frame(maxHeight: .infinity)
         .onAppear {
-            guard focusRemoteControl else { return }
-            withAnimation(.easeOut(duration: 0.2)) {
-                proxy.scrollTo(SettingsAnchor.remoteControl, anchor: .top)
-            }
+            scrollToFocusedSection(proxy: proxy)
+        }
+        .onChange(of: focusToken) { _, _ in
+            scrollToFocusedSection(proxy: proxy)
         }
         .onAppear(perform: resyncLaunchAtLoginFromSystem)
         // SMAppService's status can change out from under this view - e.g. the user
@@ -505,6 +510,18 @@ struct SettingsPanel: View {
             resyncLaunchAtLoginFromSystem()
         }
     }
+    }
+
+    private func scrollToFocusedSection(proxy: ScrollViewProxy) {
+        guard let focusSection else { return }
+        let anchor: SettingsAnchor
+        switch focusSection {
+        case .remote: anchor = .remoteControl
+        case .updates: anchor = .updates
+        }
+        withAnimation(.easeOut(duration: 0.2)) {
+            proxy.scrollTo(anchor, anchor: .top)
+        }
     }
 
     // Status line shown as the App updates card's subtitle.
