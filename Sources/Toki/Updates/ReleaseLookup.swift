@@ -165,6 +165,7 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
     let createdAt: String
     var updatedAt: String
     let ownerPID: Int32?
+    var handoffPID: Int32?
 
     init(
         id: String,
@@ -176,7 +177,8 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
         message: String,
         createdAt: String,
         updatedAt: String,
-        ownerPID: Int32? = nil
+        ownerPID: Int32? = nil,
+        handoffPID: Int32? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -188,6 +190,7 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.ownerPID = ownerPID
+        self.handoffPID = handoffPID
     }
 
     enum CodingKeys: String, CodingKey {
@@ -201,6 +204,7 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
         case createdAt = "created_at"
         case updatedAt = "updated_at"
         case ownerPID = "owner_pid"
+        case handoffPID = "handoff_pid"
     }
 }
 
@@ -258,16 +262,42 @@ enum UpdateOperationStore {
         loadAll(at: url).first { $0.id == id }
     }
 
-    static func markInProgress(id: String, message: String, at url: URL) {
+    static func markInProgress(id: String, message: String, handoffPID: Int32? = nil, at url: URL) {
         _ = withFileLock(for: url, exclusive: true) {
             var records = loadAllUnlocked(at: url)
             guard let index = records.firstIndex(where: { $0.id == id }),
-                  records[index].status == "accepted" else { return }
+                  records[index].status == "accepted" || records[index].status == "in_progress" else { return }
             records[index].status = "in_progress"
             records[index].message = message
+            if let handoffPID {
+                records[index].handoffPID = handoffPID
+            }
             records[index].updatedAt = CLIDateFormatter.iso8601UTC(Date())
             let data = try JSONEncoder().encode(records)
             try SecureStore.write(data: data, to: url)
+        }
+    }
+
+    static func markFailedForHandoff(parentPID: Int32, targetVersion: String, message: String, at url: URL) {
+        _ = withFileLock(for: url, exclusive: true) {
+            var records = loadAllUnlocked(at: url)
+            let normalizedTarget = UpdateChecker.normalizedVersion(targetVersion)
+            let now = CLIDateFormatter.iso8601UTC(Date())
+            var changed = false
+            for index in records.indices where records[index].status == "accepted" || records[index].status == "in_progress" {
+                guard records[index].kind == "install",
+                      records[index].ownerPID == parentPID,
+                      let target = records[index].targetVersion,
+                      UpdateChecker.normalizedVersion(target) == normalizedTarget else { continue }
+                records[index].status = "failed"
+                records[index].message = message
+                records[index].updatedAt = now
+                changed = true
+            }
+            if changed {
+                let data = try JSONEncoder().encode(records)
+                try SecureStore.write(data: data, to: url)
+            }
         }
     }
 
@@ -323,6 +353,13 @@ enum UpdateOperationStore {
                     isOrphanedOwner = isAppStartup
                 }
 
+                let handoffEnded: Bool
+                if let handoffPID = records[index].handoffPID {
+                    handoffEnded = !isProcessAlive(handoffPID)
+                } else {
+                    handoffEnded = true
+                }
+
                 if records[index].kind == "cask_switch",
                    let targetChannelRaw = records[index].targetChannel,
                    let targetChannel = UpdateChannel(rawValue: targetChannelRaw) {
@@ -332,7 +369,7 @@ enum UpdateOperationStore {
                         records[index].message = "Switched to \(targetChannel.rawValue) channel."
                         records[index].updatedAt = now
                         changed = true
-                    } else if isOrphanedOwner && (records[index].status == "accepted" || isAppStartup) {
+                    } else if isOrphanedOwner && (records[index].status == "accepted" || isAppStartup || handoffEnded) {
                         records[index].status = "failed"
                         records[index].message = "Toki exited before completing the Homebrew cask switch to \(expectedCask)."
                         records[index].updatedAt = now
@@ -359,9 +396,11 @@ enum UpdateOperationStore {
                         records[index].message = "Toki exited before handing off the update to \(normalizedTarget)."
                         records[index].updatedAt = now
                         changed = true
-                    } else if isOrphanedOwner && isAppStartup {
+                    } else if isOrphanedOwner && (isAppStartup || handoffEnded) {
                         records[index].status = "failed"
-                        records[index].message = "Toki restarted without completing the update to \(normalizedTarget)."
+                        records[index].message = isAppStartup
+                            ? "Toki restarted without completing the update to \(normalizedTarget)."
+                            : "Update helper exited without completing the update to \(normalizedTarget)."
                         records[index].updatedAt = now
                         changed = true
                     }

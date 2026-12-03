@@ -272,6 +272,61 @@ final class CLISafetyAndConfigTests: XCTestCase {
             at: opsURL
         )
         XCTAssertEqual(UpdateOperationStore.record(id: "op-crashed", at: opsURL)?.status, "failed")
+
+        // Live helper (dead ownerPID, alive handoffPID) stays in_progress during standalone polling;
+        // once handoffPID exits without updating version, standalone polling marks it failed.
+        let liveHandoff = UpdateOperationRecord(
+            id: "op-live-helper",
+            kind: "install",
+            fromVersion: "3.4.9",
+            targetVersion: "3.5.2",
+            targetChannel: "stable",
+            status: "in_progress",
+            message: "Handed off",
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: "2026-12-03T00:00:00Z",
+            ownerPID: 999_991,
+            handoffPID: 999_992
+        )
+        UpdateOperationStore.save(liveHandoff, at: opsURL)
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.4.9",
+            isProcessAlive: { pid in pid == 999_992 },
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-live-helper", at: opsURL)?.status, "in_progress")
+
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.4.9",
+            isProcessAlive: { _ in false },
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-live-helper", at: opsURL)?.status, "failed")
+
+        // Explicit helper failure persistence records the exact failure message.
+        let helperFail = UpdateOperationRecord(
+            id: "op-helper-fail",
+            kind: "install",
+            fromVersion: "3.4.9",
+            targetVersion: "3.5.3",
+            targetChannel: "stable",
+            status: "in_progress",
+            message: "Handed off",
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: "2026-12-03T00:00:00Z",
+            ownerPID: 999_993,
+            handoffPID: 999_994
+        )
+        UpdateOperationStore.save(helperFail, at: opsURL)
+        UpdateOperationStore.markFailedForHandoff(
+            parentPID: 999_993,
+            targetVersion: "3.5.3",
+            message: "staged verification failed",
+            at: opsURL
+        )
+        let failedRec = UpdateOperationStore.record(id: "op-helper-fail", at: opsURL)
+        XCTAssertEqual(failedRec?.status, "failed")
+        XCTAssertEqual(failedRec?.message, "staged verification failed")
     }
 
     func testClaudeCodeBlocksAPIKeyCommandWhenDisabled() {
@@ -507,5 +562,29 @@ final class CLISafetyAndConfigTests: XCTestCase {
         XCTAssertTrue(CLITerminalStatus.sequences(for: .working, environment: rexGhosttyEnv, globals: plain, stderrIsTTY: false).isEmpty)
         var noColorEnv = rexGhosttyEnv; noColorEnv["NO_COLOR"] = "1"
         XCTAssertTrue(CLITerminalStatus.sequences(for: .working, environment: noColorEnv, globals: plain, stderrIsTTY: true).isEmpty)
+
+        // Signal-handler clear writes exact literal byte counts including the trailing OSC ST backslash.
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&fds), 0)
+        CLITerminalStatus.writeSignalClear(to: fds[1], mask: 3)
+        _ = close(fds[1])
+        var buf = [UInt8](repeating: 0, count: 64)
+        let readCount = read(fds[0], &buf, buf.count)
+        _ = close(fds[0])
+        XCTAssertEqual(readCount, 29)
+        XCTAssertEqual(
+            String(decoding: buf.prefix(max(0, readCount)), as: UTF8.self),
+            CLITerminalStatus.rexClearLiteral + CLITerminalStatus.ghosttyClearLiteral
+        )
+    }
+
+    func testOutputWriterHandlesClosedPipeWithoutAborting() {
+        _ = signal(SIGPIPE, SIG_IGN)
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&fds), 0)
+        _ = close(fds[0])
+        defer { _ = close(fds[1]) }
+        let wrote = CLIOutputRenderer.writeAll(fd: fds[1], data: Data(repeating: 0x41, count: 4096))
+        XCTAssertFalse(wrote)
     }
 }

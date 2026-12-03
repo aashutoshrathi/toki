@@ -173,17 +173,38 @@ enum CLIOutputRenderer {
         return "Error (\(failure.code)): \(failure.message)"
     }
 
+    @discardableResult
+    static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return true }
+            var remaining = rawBuffer.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written > 0 {
+                    offset += written
+                    remaining -= written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
     static func writeStdout(_ text: String) {
         let output = text.hasSuffix("\n") ? text : text + "\n"
         if let data = output.data(using: .utf8) {
-            FileHandle.standardOutput.write(data)
+            _ = writeAll(fd: STDOUT_FILENO, data: data)
         }
     }
 
     static func writeStderr(_ text: String) {
         let output = text.hasSuffix("\n") ? text : text + "\n"
         if let data = output.data(using: .utf8) {
-            FileHandle.standardError.write(data)
+            _ = writeAll(fd: STDERR_FILENO, data: data)
         }
     }
 }
@@ -235,6 +256,10 @@ enum CLITerminalStatus {
         return out
     }
 
+    static let rexClearLiteral = "\u{1B}]7501;state=clear\u{1B}\\"
+    static let ghosttyClearLiteral = "\u{1B}]9;4;0\u{1B}\\"
+    private static let rexClearBytes: [UInt8] = Array(rexClearLiteral.utf8)
+    private static let ghosttyClearBytes: [UInt8] = Array(ghosttyClearLiteral.utf8)
     private nonisolated(unsafe) static var signalClearMask: UInt8 = 0
 
     static func emit(_ state: State, globals: CLIGlobalOptions) {
@@ -242,6 +267,8 @@ enum CLITerminalStatus {
         if state == .clear {
             signalClearMask = 0
         } else if !seqs.isEmpty {
+            _ = rexClearBytes.count
+            _ = ghosttyClearBytes.count
             var mask: UInt8 = 0
             if seqs.contains(where: { $0.contains("]7501;") }) { mask |= 1 }
             if seqs.contains(where: { $0.contains("]9;4;") }) { mask |= 2 }
@@ -249,17 +276,29 @@ enum CLITerminalStatus {
         }
         let joined = seqs.joined()
         guard !joined.isEmpty, let data = joined.data(using: .utf8) else { return }
-        FileHandle.standardError.write(data)
+        _ = CLIOutputRenderer.writeAll(fd: STDERR_FILENO, data: data)
+    }
+
+    static func writeSignalClear(to fd: Int32, mask: UInt8) {
+        if (mask & 1) != 0 {
+            rexClearBytes.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    _ = Darwin.write(fd, base, buf.count)
+                }
+            }
+        }
+        if (mask & 2) != 0 {
+            ghosttyClearBytes.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    _ = Darwin.write(fd, base, buf.count)
+                }
+            }
+        }
     }
 
     static func clearFromSignalHandler() {
         let mask = signalClearMask
         signalClearMask = 0
-        if (mask & 1) != 0 {
-            _ = "\u{1B}]7501;state=clear\u{1B}\\".withCString { Darwin.write(STDERR_FILENO, $0, 19) }
-        }
-        if (mask & 2) != 0 {
-            _ = "\u{1B}]9;4;0\u{1B}\\".withCString { Darwin.write(STDERR_FILENO, $0, 9) }
-        }
+        writeSignalClear(to: STDERR_FILENO, mask: mask)
     }
 }

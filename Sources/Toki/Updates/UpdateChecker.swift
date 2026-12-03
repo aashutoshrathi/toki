@@ -191,9 +191,9 @@ final class UpdateChecker: ObservableObject {
         )
     }
 
-    private func markActiveOperationInProgress(message: String) {
+    private func markActiveOperationInProgress(message: String, handoffPID: Int32? = nil) {
         guard let opID = activeOperationID, let url = activeOperationsURL else { return }
-        UpdateOperationStore.markInProgress(id: opID, message: message, at: url)
+        UpdateOperationStore.markInProgress(id: opID, message: message, handoffPID: handoffPID, at: url)
     }
 
     func startInstallFromCLI(expectedVersion: String?, operationsURL: URL) async -> Result<UpdateOperationRecord, CLICommandFailure> {
@@ -493,12 +493,12 @@ final class UpdateChecker: ObservableObject {
             }
         }
         isSwitchingCask = false
-        markActiveOperationInProgress(message: "Switched to the \(target) cask; relaunching Toki.")
         // The bundle on disk is a different build now, so the running process is stale.
-        if !relaunchAfterBrewChange() {
+        guard let relaunchPID = relaunchAfterBrewChange() else {
             caskSwitchError = "Switched to the \(target) cask. Reopen Toki to finish."
             return
         }
+        markActiveOperationInProgress(message: "Switched to the \(target) cask; relaunching Toki.", handoffPID: relaunchPID)
         NSApp.terminate(nil)
     }
 
@@ -645,8 +645,11 @@ final class UpdateChecker: ObservableObject {
                     expectedDigest: update.digest
                 )
                 persistPendingUpdate(target: update.version)
-                markActiveOperationInProgress(message: "Handed off Toki \(update.version) to updater; restarting.")
-                try UpdateInstaller.launchHelper(for: prepared)
+                let helperPID = try UpdateInstaller.launchHelper(for: prepared)
+                markActiveOperationInProgress(
+                    message: "Handed off Toki \(update.version) to updater; restarting.",
+                    handoffPID: helperPID
+                )
                 NSApp.terminate(nil)
             } catch {
                 clearPendingUpdate()
@@ -723,14 +726,17 @@ final class UpdateChecker: ObservableObject {
         }
 
         persistPendingUpdate(target: update.version)
-        markActiveOperationInProgress(message: "Upgraded Homebrew cask to \(update.version); relaunching Toki.")
-        guard relaunchAfterBrewChange() else {
+        guard let relaunchPID = relaunchAfterBrewChange() else {
             // The upgrade landed but relaunching failed; keep the app up rather than
             // close it, and tell the user how to get the new build running.
             installError = "Toki was updated but couldn't relaunch. Reopen Toki to finish."
             isInstalling = false
             return
         }
+        markActiveOperationInProgress(
+            message: "Upgraded Homebrew cask to \(update.version); relaunching Toki.",
+            handoffPID: relaunchPID
+        )
         NSApp.terminate(nil)
     }
 
@@ -762,7 +768,7 @@ final class UpdateChecker: ObservableObject {
     /// `/bin/sh`, not Toki's own binary, because a channel switch can install an older
     /// build that need not understand a private flag. It has to outlive this process:
     /// `open` fired any earlier is routed back to the running instance.
-    private func relaunchAfterBrewChange() -> Bool {
+    private func relaunchAfterBrewChange() -> Int32? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [
@@ -774,10 +780,10 @@ final class UpdateChecker: ObservableObject {
         ]
         do {
             try process.run()
-            return true
+            return process.processIdentifier
         } catch {
             DiagnosticLogger.shared.record(.error, component: "updater", code: "brew_relaunch_failed", detail: diagnosticErrorDetail(error))
-            return false
+            return nil
         }
     }
 
