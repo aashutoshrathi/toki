@@ -4,6 +4,28 @@ import os
 
 enum CLIRunner {
     static func runSync(_ invocation: CLIInvocation) -> Int32 {
+        _ = signal(SIGPIPE, SIG_IGN)
+        _ = signal(SIGINT) { _ in
+            CLITerminalStatus.clearFromSignalHandler()
+            Darwin._exit(CLIExitCode.interrupted.rawValue)
+        }
+        if Thread.isMainThread {
+            let done = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let exitCodeBox = OSAllocatedUnfairLock<Int32>(initialState: CLIExitCode.operationFailed.rawValue)
+            let mainRunLoop = CFRunLoopGetMain()
+            Task.detached(priority: .userInitiated) {
+                let code = await run(invocation)
+                exitCodeBox.withLock { $0 = code }
+                done.withLock { $0 = true }
+                if let mainRunLoop {
+                    CFRunLoopStop(mainRunLoop)
+                }
+            }
+            while !done.withLock({ $0 }) {
+                CFRunLoopRunInMode(.defaultMode, 0.05, true)
+            }
+            return exitCodeBox.withLock { $0 }
+        }
         let semaphore = DispatchSemaphore(value: 0)
         let exitCodeBox = OSAllocatedUnfairLock<Int32>(initialState: CLIExitCode.operationFailed.rawValue)
         Task.detached(priority: .userInitiated) {
@@ -41,7 +63,9 @@ enum CLIRunner {
             return await runVersion(globals: parsed.globals)
         }
 
+        CLITerminalStatus.emit(.working, globals: parsed.globals)
         let result = await execute(parsed)
+        CLITerminalStatus.emit(.clear, globals: parsed.globals)
         switch result {
         case .success(let output):
             if let rendered = CLIOutputRenderer.renderSuccess(output, globals: parsed.globals) {
@@ -105,6 +129,23 @@ enum CLIRunner {
             ))
         }
 
+        guard let spec = CLICommandRegistry.spec(for: req.commandPath) else {
+            return .failure(CLICommandFailure(
+                command: req.commandName,
+                code: "invalid_arguments",
+                message: "Unknown command `\(req.commandName)`.",
+                exitCode: .invalidArguments
+            ))
+        }
+
+        let confirmed: Bool
+        switch resolveConfirmation(req: req, paths: paths) {
+        case .success(let value):
+            confirmed = value
+        case .failure(let guardFailure):
+            return .failure(guardFailure)
+        }
+
         // Local-only commands never need IPC.
         switch req.commandPath {
         case ["config", "path"]:
@@ -131,22 +172,9 @@ enum CLIRunner {
             break
         }
 
-        guard let spec = CLICommandRegistry.spec(for: req.commandPath) else {
-            return .failure(CLICommandFailure(
-                command: req.commandName,
-                code: "invalid_arguments",
-                message: "Unknown command `\(req.commandName)`.",
-                exitCode: .invalidArguments
-            ))
-        }
-
-        if let guardFailure = checkConfirmationGate(req: req) {
-            return .failure(guardFailure)
-        }
-
         let useIPC = !req.globals.standalone
         if useIPC {
-            switch await tryRouteViaApp(req: req, spec: spec, paths: paths) {
+            switch await tryRouteViaApp(req: req, spec: spec, confirmed: confirmed, paths: paths) {
             case .handled(let result):
                 return result
             case .appNotRunning:
@@ -181,7 +209,7 @@ enum CLIRunner {
                     exitCode: .unavailable
                 ))
             }
-            return await launchAppAndDispatch(req: req, background: false, paths: paths)
+            return await launchAppAndDispatch(req: req, background: false, confirmed: confirmed, paths: paths)
 
         case .appOnly:
             if req.commandPath == ["remote", "stop"] {
@@ -192,8 +220,16 @@ enum CLIRunner {
                     text: "Remote Control is stopped (Toki is not running)."
                 ))
             }
+            if req.hasFlag("dry-run") {
+                return .failure(CLICommandFailure(
+                    command: req.commandName,
+                    code: "app_required",
+                    message: "`toki \(req.commandName) --dry-run` requires the running Toki app to preview live state; `--dry-run` never launches Toki.app.",
+                    exitCode: .unavailable
+                ))
+            }
             if req.hasFlag("launch") && !req.globals.standalone {
-                return await launchAppAndDispatch(req: req, background: true, paths: paths)
+                return await launchAppAndDispatch(req: req, background: true, confirmed: confirmed, paths: paths)
             }
             let hint = spec.boolFlags.contains("launch")
                 ? " Start Toki or pass `--launch`."
@@ -206,7 +242,7 @@ enum CLIRunner {
             ))
 
         case .appOrStandalone, .localOnly:
-            return await executeStandalone(req: req, paths: paths)
+            return await executeStandalone(req: req, confirmed: confirmed, paths: paths)
         }
     }
 
@@ -218,6 +254,7 @@ enum CLIRunner {
     private static func tryRouteViaApp(
         req: ParsedCLIRequest,
         spec: CLICommandSpec,
+        confirmed: Bool,
         paths: RuntimePaths
     ) async -> IPCRouteAttempt {
         let handshake: IPCResponse
@@ -266,25 +303,65 @@ enum CLIRunner {
             )))
         }
 
-        // Detect caller config/state override mismatch vs running app.
-        let env = ProcessInfo.processInfo.environment
-        if let appConfigPath = hData["config_path"]?.stringValue,
-           (env["TOKI_CONFIG"] != nil || env["TOKENBAR_CONFIG"] != nil),
-           URL(fileURLWithPath: appConfigPath).standardized.path != URL(fileURLWithPath: ConfigLoader.path).standardized.path {
-            return .handled(.failure(CLICommandFailure(
-                command: req.commandName,
-                code: "config_path_mismatch",
-                message: "TOKI_CONFIG (`\(ConfigLoader.path)`) differs from the running Toki app (`\(appConfigPath)`). Pass `--standalone` to operate on the custom file.",
-                exitCode: .preconditionFailed
-            )))
+        if let mismatch = validateEnvironmentOverrides(handshakeData: hData, req: req) {
+            return .handled(.failure(mismatch))
         }
 
-        return .handled(dispatchIPCCommand(req: req, isMutation: spec.isMutation, paths: paths))
+        return .handled(dispatchIPCCommand(req: req, isMutation: spec.isMutation, confirmed: confirmed, paths: paths))
+    }
+
+    private static func validateEnvironmentOverrides(
+        handshakeData: JSONValue,
+        req: ParsedCLIRequest
+    ) -> CLICommandFailure? {
+        let env = ProcessInfo.processInfo.environment
+        if env["TOKI_CONFIG"] != nil || env["TOKENBAR_CONFIG"] != nil {
+            guard let appConfigPath = handshakeData["config_path"]?.stringValue, !appConfigPath.isEmpty else {
+                return CLICommandFailure(
+                    command: req.commandName,
+                    code: "config_path_mismatch",
+                    message: "TOKI_CONFIG is set, but the running Toki app did not report its config path. Pass `--standalone` to operate on the custom file.",
+                    exitCode: .preconditionFailed
+                )
+            }
+            let expectedConfig = URL(fileURLWithPath: ConfigLoader.path).standardizedFileURL.path
+            let reportedConfig = URL(fileURLWithPath: appConfigPath).standardizedFileURL.path
+            if reportedConfig != expectedConfig {
+                return CLICommandFailure(
+                    command: req.commandName,
+                    code: "config_path_mismatch",
+                    message: "TOKI_CONFIG (`\(expectedConfig)`) differs from the running Toki app (`\(reportedConfig)`). Pass `--standalone` to operate on the custom file.",
+                    exitCode: .preconditionFailed
+                )
+            }
+        }
+        if env["TOKI_STATE"] != nil || env["TOKENBAR_STATE"] != nil {
+            guard let appStatePath = handshakeData["state_path"]?.stringValue, !appStatePath.isEmpty else {
+                return CLICommandFailure(
+                    command: req.commandName,
+                    code: "state_path_mismatch",
+                    message: "TOKI_STATE is set, but the running Toki app did not report its state path. Pass `--standalone` to operate on the custom state file.",
+                    exitCode: .preconditionFailed
+                )
+            }
+            let expectedState = URL(fileURLWithPath: StateLoader.path).standardizedFileURL.path
+            let reportedState = URL(fileURLWithPath: appStatePath).standardizedFileURL.path
+            if reportedState != expectedState {
+                return CLICommandFailure(
+                    command: req.commandName,
+                    code: "state_path_mismatch",
+                    message: "TOKI_STATE (`\(expectedState)`) differs from the running Toki app (`\(reportedState)`). Pass `--standalone` to operate on the custom state file.",
+                    exitCode: .preconditionFailed
+                )
+            }
+        }
+        return nil
     }
 
     private static func launchAppAndDispatch(
         req: ParsedCLIRequest,
         background: Bool,
+        confirmed: Bool,
         paths: RuntimePaths
     ) async -> Result<CLICommandOutput, CLICommandFailure> {
         let appURL = UpdateInstaller.installedAppURL()
@@ -326,8 +403,19 @@ enum CLIRunner {
         let deadline = Date().addingTimeInterval(min(req.globals.timeout, 10))
         while Date() < deadline {
             if let resp = try? sendIPC(IPCRequest(method: "handshake"), paths: paths, timeout: 1), resp.ok {
+                guard let hData = resp.data else {
+                    return .failure(CLICommandFailure(
+                        command: req.commandName,
+                        code: "protocol_mismatch",
+                        message: "Toki IPC handshake returned no payload.",
+                        exitCode: .unavailable
+                    ))
+                }
+                if let mismatch = validateEnvironmentOverrides(handshakeData: hData, req: req) {
+                    return .failure(mismatch)
+                }
                 let spec = CLICommandRegistry.spec(for: req.commandPath)
-                return dispatchIPCCommand(req: req, isMutation: spec?.isMutation ?? false, paths: paths)
+                return dispatchIPCCommand(req: req, isMutation: spec?.isMutation ?? false, confirmed: confirmed, paths: paths)
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -343,10 +431,11 @@ enum CLIRunner {
     private static func dispatchIPCCommand(
         req: ParsedCLIRequest,
         isMutation: Bool,
+        confirmed: Bool,
         paths: RuntimePaths
     ) -> Result<CLICommandOutput, CLICommandFailure> {
         let built: IPCRequest
-        switch buildIPCRequest(for: req) {
+        switch buildIPCRequest(for: req, confirmed: confirmed) {
         case .success(let ipcReq): built = ipcReq
         case .failure(let err): return .failure(err)
         }
@@ -445,7 +534,7 @@ enum CLIRunner {
         return try JSONDecoder().decode(IPCResponse.self, from: replyData)
     }
 
-    private static func buildIPCRequest(for req: ParsedCLIRequest) -> Result<IPCRequest, CLICommandFailure> {
+    private static func buildIPCRequest(for req: ParsedCLIRequest, confirmed: Bool = false) -> Result<IPCRequest, CLICommandFailure> {
         var params: [String: JSONValue] = [:]
         if req.hasFlag("dry-run") { params["dry_run"] = .bool(true) }
         if req.hasFlag("refresh") { params["refresh"] = .bool(true) }
@@ -504,7 +593,11 @@ enum CLIRunner {
             }
         case ["resets", "redeem"]: method = "resets.redeem"
         case ["resets", "rules", "get"]: method = "resets.rules.get"
-        case ["resets", "rules", "set"]: method = "resets.rules.set"
+        case ["resets", "rules", "set"]:
+            method = "resets.rules.set"
+            if !req.hasFlag("dry-run") {
+                params["confirmed"] = .bool(confirmed)
+            }
         case ["agents", "list"]: method = "agents.list"
         case ["agents", "attention"]: method = "agents.attention"
         case ["agents", "open"], ["agents", "terminate"]:
@@ -653,9 +746,34 @@ enum CLIRunner {
         return .success(text)
     }
 
-    private static func checkConfirmationGate(req: ParsedCLIRequest) -> CLICommandFailure? {
-        if req.hasFlag("dry-run") || req.hasFlag("yes") {
-            return nil
+    private static func loadEffectivePreferencesForGate(req: ParsedCLIRequest, paths: RuntimePaths) -> AppPreferences? {
+        if !req.globals.standalone,
+           let resp = try? sendIPC(IPCRequest(method: "resets.rules.get"), paths: paths, timeout: 1.5),
+           resp.ok,
+           let data = resp.data {
+            var prefs = AppPreferences()
+            prefs.autoResetEnabled = data["enabled"]?.boolValue ?? false
+            prefs.autoResetWeeklyPercentLeft = data["weekly_percent_left"]?.intValue
+            prefs.autoResetWeeklyMinHoursRemaining = data["weekly_min_hours_remaining"]?.intValue ?? prefs.autoResetWeeklyMinHoursRemaining
+            prefs.autoResetMinutesBeforeExpiry = data["expiry_within_minutes"]?.intValue
+            return prefs
+        }
+        return (try? StateLoader.loadReadOnly())?.preferences
+    }
+
+    static func checkConfirmationGate(req: ParsedCLIRequest, paths: RuntimePaths? = nil) -> CLICommandFailure? {
+        if case .failure(let failure) = resolveConfirmation(req: req, paths: paths) {
+            return failure
+        }
+        return nil
+    }
+
+    private static func resolveConfirmation(req: ParsedCLIRequest, paths: RuntimePaths? = nil) -> Result<Bool, CLICommandFailure> {
+        if req.hasFlag("yes") {
+            return .success(true)
+        }
+        if req.hasFlag("dry-run") {
+            return .success(false)
         }
         let needsConfirm: Bool
         let description: String
@@ -664,10 +782,29 @@ enum CLIRunner {
             needsConfirm = true
             description = "redeem a banked reset credit for account `\(req.flagValue("account") ?? "")`"
         case ["resets", "rules", "set"]:
-            let enabling = ["on", "true", "yes", "1"].contains(req.flagValue("enabled")?.lowercased() ?? "")
-            let changingRule = req.flagValue("weekly-left") != nil || req.flagValue("expiry-within-minutes") != nil
-            needsConfirm = enabling || changingRule
-            description = "enable or update automatic reset redemption rules"
+            let currentPrefs = paths.flatMap { loadEffectivePreferencesForGate(req: req, paths: $0) }
+                ?? (try? StateLoader.loadReadOnly())?.preferences
+            if let currentPrefs {
+                switch CLIPrefsHelper.applyAutoResetRules(
+                    enabledRaw: req.flagValue("enabled"),
+                    weeklyLeftRaw: req.flagValue("weekly-left"),
+                    weeklyMinHoursRaw: req.flagValue("weekly-min-hours"),
+                    expiryMinutesRaw: req.flagValue("expiry-within-minutes"),
+                    to: currentPrefs
+                ) {
+                case .failure:
+                    return .success(false)
+                case .success(let (_, expands)):
+                    needsConfirm = expands
+                }
+            } else {
+                let enabling = ["on", "true", "yes", "1"].contains(req.flagValue("enabled")?.lowercased() ?? "")
+                let changingRule = req.flagValue("weekly-left") != nil
+                    || req.flagValue("weekly-min-hours") != nil
+                    || req.flagValue("expiry-within-minutes") != nil
+                needsConfirm = enabling || changingRule
+            }
+            description = "enable or broaden automatic reset redemption rules"
         case ["agents", "terminate"]:
             needsConfirm = true
             description = "send SIGTERM to active agent `\(req.positionals.first ?? "")`"
@@ -680,6 +817,9 @@ enum CLIRunner {
         case ["remote", "restart"]:
             needsConfirm = true
             description = "restart the active Remote Control server"
+        case ["remote", "tailscale", "enable-serve"]:
+            needsConfirm = true
+            description = "configure `tailscale serve` HTTPS forwarding for Remote Control"
         case ["remote", "config", "set"]:
             let host = req.flagValue("host")?.lowercased()
             let broad = host == "tunnel" || host == "custom" || host == "local-network" || req.hasFlag("restart")
@@ -715,34 +855,36 @@ enum CLIRunner {
             description = ""
         }
 
-        guard needsConfirm else { return nil }
+        guard needsConfirm else { return .success(false) }
 
         if req.globals.json || isatty(STDIN_FILENO) != 1 || isatty(STDOUT_FILENO) != 1 {
-            return CLICommandFailure(
+            return .failure(CLICommandFailure(
                 command: req.commandName,
                 code: "confirmation_required",
                 message: "Refusing to \(description) without `--yes` in non-interactive or JSON mode (preview with `--dry-run`).",
                 exitCode: .permissionOrConfirmation
-            )
+            ))
         }
 
+        CLITerminalStatus.emit(.blockedPermission, globals: req.globals)
+        defer { CLITerminalStatus.emit(.clear, globals: req.globals) }
         fputs("Confirm: \(description)? [y/N] ", stderr)
         fflush(stderr)
         guard let line = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               line == "y" || line == "yes" else {
-            return CLICommandFailure(
+            return .failure(CLICommandFailure(
                 command: req.commandName,
                 code: "confirmation_required",
                 message: "Cancelled by user.",
                 exitCode: .permissionOrConfirmation
-            )
+            ))
         }
-        return nil
+        return .success(true)
     }
 
     // MARK: - Standalone Execution
 
-    private static func executeStandalone(req: ParsedCLIRequest, paths: RuntimePaths) async -> Result<CLICommandOutput, CLICommandFailure> {
+    private static func executeStandalone(req: ParsedCLIRequest, confirmed: Bool, paths: RuntimePaths) async -> Result<CLICommandOutput, CLICommandFailure> {
         switch req.commandPath {
         case ["status"]:
             return executeStandaloneStatus(req)
@@ -783,6 +925,15 @@ enum CLIRunner {
                             "rules": CLISerializers.autoResetRulesJSON(next)
                         ])))
                     }
+                    if expands && !confirmed {
+                        return .failure(CLICommandFailure(
+                            command: req.commandName,
+                            source: "standalone",
+                            code: "confirmation_required",
+                            message: "Broadening or enabling auto-reset rules requires confirmation (--yes).",
+                            exitCode: .permissionOrConfirmation
+                        ))
+                    }
                     state.preferences = next
                     return .success((shouldSave: true, data: CLISerializers.autoResetRulesJSON(next)))
                 }
@@ -810,7 +961,7 @@ enum CLIRunner {
             ])
             return .success(CLICommandOutput(command: req.commandName, source: "standalone", data: data, text: "Remote Control: stopped (Toki app not running)"))
         case ["remote", "config", "get"]:
-            let defaults = UserDefaults.standard
+            let defaults = updateDefaults()
             let savedPort = defaults.integer(forKey: "toki.remoteControl.tailscaleHTTPSPort")
             let port = RemoteControlServer.validatedTailscaleHTTPSPort(savedPort)
             let manualHost = defaults.string(forKey: "toki.remoteControl.manualTailscaleHost") ?? ""
@@ -828,7 +979,7 @@ enum CLIRunner {
             ])
             return .success(CLICommandOutput(command: req.commandName, source: "standalone", data: data, text: formatOutputText(for: req, data: data)))
         case ["remote", "tailscale", "status"]:
-            let defaults = UserDefaults.standard
+            let defaults = updateDefaults()
             let port = RemoteControlServer.validatedTailscaleHTTPSPort(defaults.integer(forKey: "toki.remoteControl.tailscaleHTTPSPort"))
             let status = RemoteControlServer.readTailscaleStatus()
             let serve = RemoteControlServer.readTailscaleServe(port: port)
@@ -905,7 +1056,7 @@ enum CLIRunner {
             }
         case ["update", "status"], ["update", "check"], ["update", "channel", "get"], ["update", "channel", "set"],
              ["update", "automatic", "get"], ["update", "automatic", "set"], ["update", "operation"]:
-            return await executeStandaloneUpdates(req: req, paths: paths)
+            return await executeStandaloneUpdates(req: req, confirmed: confirmed, paths: paths)
         case ["doctor"]:
             return executeStandaloneDoctor(req)
         default:
@@ -1030,14 +1181,27 @@ enum CLIRunner {
             CLISerializers.accountSnapshotJSON($0, observedAt: response.fetchedAt, freshness: "fresh", windowFilter: windowFilter, now: now)
         }
         let warnings: [JSONValue] = filtered.filter(\.isError).map { snap in
-            let restricted = snap.subtitle.contains("standalone mode") || (!allowsKeychain && snap.provider == .claudeCode)
+            let combinedText = ([snap.subtitle] + snap.metrics.map(\.value)).joined(separator: " ")
+            let isRestricted = combinedText.contains("standalone mode")
+                || (!allowsKeychain && (
+                    combinedText.contains("Keychain (not approved yet")
+                    || combinedText.contains("Keychain reads are not approved")
+                ))
+            let message: String
+            if snap.subtitle.contains("standalone mode") {
+                message = snap.subtitle
+            } else if isRestricted && snap.provider == .claudeCode {
+                message = "Claude Code Keychain access is disabled in standalone mode; open Toki.app or pass --allow-keychain."
+            } else if isRestricted && snap.provider == .codex {
+                message = "Codex Keychain access is disabled in standalone mode; open Toki.app or pass --allow-keychain."
+            } else {
+                message = snap.subtitle
+            }
             return .object([
                 "account_id": .string(snap.id),
                 "provider": .string(CLIProviderSlug.slug(for: snap.provider)),
-                "code": .string(restricted ? "credential_access_restricted" : "provider_unavailable"),
-                "message": .string(restricted && !allowsKeychain && snap.provider == .claudeCode
-                    ? "Claude Code Keychain access is disabled in standalone mode; open Toki.app or pass --allow-keychain."
-                    : snap.subtitle)
+                "code": .string(isRestricted ? "credential_access_restricted" : "provider_unavailable"),
+                "message": .string(message)
             ])
         }
         let data: JSONValue = .object(["accounts": .array(rows)])
@@ -1441,13 +1605,20 @@ enum CLIRunner {
         }
     }
 
-    private static func executeStandaloneUpdates(req: ParsedCLIRequest, paths: RuntimePaths) async -> Result<CLICommandOutput, CLICommandFailure> {
-        let defaults = UserDefaults(suiteName: "local.toki") ?? .standard
-        let currentChannel = UpdateChannel(rawValue: defaults.string(forKey: "toki.updateChannel") ?? "") ?? .stable
-        let automaticEnabled = defaults.object(forKey: "toki.automaticUpdatesEnabled") as? Bool ?? true
+    private static func updateDefaults() -> UserDefaults {
+        if Bundle.main.bundleIdentifier == "local.toki" {
+            return .standard
+        }
+        return UserDefaults(suiteName: "local.toki") ?? .standard
+    }
+
+    private static func executeStandaloneUpdates(req: ParsedCLIRequest, confirmed: Bool, paths: RuntimePaths) async -> Result<CLICommandOutput, CLICommandFailure> {
+        let defaults = updateDefaults()
+        let currentChannel = UpdateChannel(rawValue: defaults.string(forKey: UpdateChecker.updateChannelDefaultsKey) ?? "") ?? .stable
+        let automaticEnabled = defaults.object(forKey: UpdateChecker.automaticUpdatesDefaultsKey) as? Bool ?? true
         let brewInstall = BrewCask.installedCask(
             bundleURL: UpdateInstaller.installedAppURL(),
-            caskroomBases: [URL(fileURLWithPath: "/opt/homebrew/Caskroom"), URL(fileURLWithPath: "/usr/local/Caskroom")]
+            caskroomBases: CLILinkManager.defaultCaskroomBases
         )
 
         switch req.commandPath {
@@ -1499,20 +1670,32 @@ enum CLIRunner {
             guard let target = UpdateChannel(rawValue: req.positionals[0].lowercased()) else {
                 return .failure(CLICommandFailure(command: req.commandName, code: "invalid_arguments", message: "Channel must be stable or beta.", exitCode: .invalidArguments))
             }
+            if req.hasFlag("dry-run") {
+                return .success(CLICommandOutput(
+                    command: req.commandName,
+                    source: "standalone",
+                    data: .object([
+                        "dry_run": .bool(true),
+                        "current_channel": .string(currentChannel.rawValue),
+                        "target_channel": .string(target.rawValue),
+                        "brew_managed": .bool(brewInstall != nil),
+                        "current_cask": brewInstall.map { .string($0.cask) } ?? .null,
+                        "target_cask": brewInstall != nil ? .string(BrewCask.cask(for: target)) : .null
+                    ]),
+                    text: "Would set update channel to \(target.rawValue)."
+                ))
+            }
             if let brewInstall, brewInstall.cask != BrewCask.cask(for: target) {
                 if req.hasFlag("launch") && !req.globals.standalone {
-                    return await launchAppAndDispatch(req: req, background: true, paths: paths)
+                    return await launchAppAndDispatch(req: req, background: true, confirmed: confirmed, paths: paths)
                 }
                 return .failure(CLICommandFailure(command: req.commandName, source: "standalone", code: "app_required", message: "Switching a Homebrew cask install requires Toki.app. Start Toki or pass `--launch`.", exitCode: .unavailable))
-            }
-            if req.hasFlag("dry-run") {
-                return .success(CLICommandOutput(command: req.commandName, source: "standalone", data: .object(["dry_run": .bool(true), "channel": .string(target.rawValue)]), text: "Would set update channel to \(target.rawValue)."))
             }
             guard let lock = try? InstanceLock.acquire(at: paths.lockURL, timeout: 3) else {
                 return .failure(CLICommandFailure(command: req.commandName, code: "busy", message: "Could not acquire Toki lock.", exitCode: .preconditionFailed))
             }
             defer { lock.release() }
-            defaults.set(target.rawValue, forKey: "toki.updateChannel")
+            defaults.set(target.rawValue, forKey: UpdateChecker.updateChannelDefaultsKey)
             return .success(CLICommandOutput(command: req.commandName, source: "standalone", data: .object(["channel": .string(target.rawValue)]), text: "Update channel set to \(target.rawValue)."))
         case ["update", "automatic", "get"]:
             let data: JSONValue = .object(["automatic_updates": .bool(automaticEnabled), "channel": .string(currentChannel.rawValue)])
@@ -1530,11 +1713,16 @@ enum CLIRunner {
                 return .failure(CLICommandFailure(command: req.commandName, code: "busy", message: "Could not acquire Toki lock.", exitCode: .preconditionFailed))
             }
             defer { lock.release() }
-            defaults.set(enabled, forKey: "toki.automaticUpdatesEnabled")
+            defaults.set(enabled, forKey: UpdateChecker.automaticUpdatesDefaultsKey)
             return .success(CLICommandOutput(command: req.commandName, source: "standalone", data: .object(["automatic_updates": .bool(enabled)]), text: "Automatic updates set to \(enabled ? "on" : "off")."))
         case ["update", "operation"]:
             let opID = req.positionals[0]
-            UpdateOperationStore.reconcilePending(currentVersion: UpdateChecker.installedVersion, at: paths.operationsURL)
+            UpdateOperationStore.reconcilePending(
+                currentVersion: UpdateChecker.installedVersion,
+                installedCask: brewInstall?.cask,
+                currentChannel: currentChannel,
+                at: paths.operationsURL
+            )
             guard let rec = UpdateOperationStore.record(id: opID, at: paths.operationsURL) else {
                 return .failure(CLICommandFailure(command: req.commandName, source: "standalone", code: "not_found", message: "Update operation `\(opID)` not found.", exitCode: .notFound))
             }

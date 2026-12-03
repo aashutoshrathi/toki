@@ -221,7 +221,8 @@ enum UsageFetcher {
                 snapshots = try await ClaudeCodeUsageClient(
                     account: account,
                     labels: config.accountLabels ?? [],
-                    allowsKeychain: allowsKeychain
+                    allowsKeychain: allowsKeychain,
+                    allowsKeyCommands: allowsKeyCommands
                 ).snapshots()
             case .chatgpt, .claude, .manual:
                 snapshots = [consumerSnapshot(for: account, state: state)]
@@ -251,7 +252,7 @@ enum UsageFetcher {
             case .openai:
                 snapshots = [try await OpenAIUsageClient(account: account, allowsKeyCommands: allowsKeyCommands).snapshot()]
             case .codex:
-                snapshots = [try await CodexUsageClient(account: account).snapshot()]
+                snapshots = [try await CodexUsageClient(account: account, allowsKeychain: allowsKeychain, allowsKeyCommands: allowsKeyCommands).snapshot()]
             case .anthropic:
                 snapshots = [try await AnthropicUsageClient(account: account, allowsKeyCommands: allowsKeyCommands).snapshot()]
             }
@@ -283,6 +284,8 @@ enum UsageFetcher {
         } catch is ClaudeSignInExpiredError {
             recordFetchFailure(account, code: "sign_in_expired", detail: "")
             return AccountFetchResult(snapshots: [expiredSnapshot(for: account)], apiCallKeys: [])
+        } catch let error as CredentialAccessRestrictedError {
+            return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: [])
         } catch let error as HTTPStatusError where error.statusCode == 429 {
             recordFetchFailure(account, code: "rate_limited", detail: diagnosticErrorDetail(error))
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {

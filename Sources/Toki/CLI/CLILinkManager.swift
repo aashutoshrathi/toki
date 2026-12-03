@@ -26,7 +26,16 @@ enum CLILinkManager {
         expandedPath("~/.local/bin")
     }
 
-    static func inspect(linkPath: String, currentExecutable: String) -> CLILinkInspection {
+    static let defaultCaskroomBases: [URL] = [
+        URL(fileURLWithPath: "/opt/homebrew/Caskroom", isDirectory: true),
+        URL(fileURLWithPath: "/usr/local/Caskroom", isDirectory: true)
+    ]
+
+    static func inspect(
+        linkPath: String,
+        currentExecutable: String,
+        caskroomBases: [URL] = defaultCaskroomBases
+    ) -> CLILinkInspection {
         var info = stat()
         guard lstat(linkPath, &info) == 0 else {
             return CLILinkInspection(
@@ -53,9 +62,12 @@ enum CLILinkManager {
         let pointsToToki = (resolvedTarget ?? "").contains("Toki.app/Contents/MacOS/Toki")
             || (resolvedTarget ?? "").contains("/Caskroom/toki")
             || pointsToCurrent
-        let brewOwned = (resolvedTarget ?? "").contains("/Caskroom/toki")
-            || linkPath == "/opt/homebrew/bin/toki" && pointsToToki
-            || (linkPath == "/usr/local/bin/toki" && (resolvedTarget ?? "").contains("/Caskroom/"))
+        let brewOwned = isHomebrewOwnedLink(
+            linkPath: linkPath,
+            resolvedTarget: resolvedTarget,
+            pointsToToki: pointsToToki,
+            caskroomBases: caskroomBases
+        )
 
         return CLILinkInspection(
             linkPath: linkPath,
@@ -69,15 +81,60 @@ enum CLILinkManager {
         )
     }
 
+    private static func canonicalLinkPath(_ path: String) -> String {
+        let url = URL(fileURLWithPath: path)
+        let resolvedParent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        return resolvedParent.appendingPathComponent(url.lastPathComponent).path
+    }
+
+    private static func isHomebrewOwnedLink(
+        linkPath: String,
+        resolvedTarget: String?,
+        pointsToToki: Bool,
+        caskroomBases: [URL]
+    ) -> Bool {
+        guard pointsToToki else { return false }
+        if (resolvedTarget ?? "").contains("/Caskroom/toki") {
+            return true
+        }
+        let canonicalLink = canonicalLinkPath(linkPath)
+        let appleSiliconBinLink = canonicalLinkPath("/opt/homebrew/bin/toki")
+        if canonicalLink == appleSiliconBinLink,
+           caskroomBases.contains(where: { $0.standardizedFileURL.path == "/opt/homebrew/Caskroom" }) {
+            return true
+        }
+        if let bundleURL = appBundleURL(fromExecutablePath: resolvedTarget),
+           let install = BrewCask.installedCask(bundleURL: bundleURL, caskroomBases: caskroomBases) {
+            let brewBinLink = canonicalLinkPath(
+                URL(fileURLWithPath: install.brewPrefix, isDirectory: true)
+                    .appendingPathComponent("bin/toki")
+                    .path
+            )
+            if canonicalLink == brewBinLink {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func appBundleURL(fromExecutablePath path: String?) -> URL? {
+        guard let path else { return nil }
+        let marker = ".app/Contents/MacOS/"
+        guard let range = path.range(of: marker) else { return nil }
+        let appPath = String(path[..<range.lowerBound]) + ".app"
+        return URL(fileURLWithPath: appPath, isDirectory: true)
+    }
+
     static func install(
         binDir: String? = nil,
         executablePath: String = Bundle.main.executableURL?.path ?? ProcessInfo.processInfo.arguments[0],
+        caskroomBases: [URL] = defaultCaskroomBases,
         dryRun: Bool = false
     ) throws -> (linkPath: String, targetPath: String, status: String, pathHint: String?) {
         let dirPath = expandedPath(binDir ?? defaultBinDir)
         let linkPath = URL(fileURLWithPath: dirPath, isDirectory: true).appendingPathComponent("toki").path
         let targetPath = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().path
-        let existing = inspect(linkPath: linkPath, currentExecutable: targetPath)
+        let existing = inspect(linkPath: linkPath, currentExecutable: targetPath, caskroomBases: caskroomBases)
 
         if existing.exists {
             if existing.pointsToCurrentExecutable {
@@ -106,7 +163,7 @@ enum CLILinkManager {
             throw LocalizedErrorMessage("Failed to install symlink at `\(linkPath)`: \(String(cString: strerror(err)))")
         }
 
-        let verified = inspect(linkPath: linkPath, currentExecutable: targetPath)
+        let verified = inspect(linkPath: linkPath, currentExecutable: targetPath, caskroomBases: caskroomBases)
         guard verified.pointsToCurrentExecutable else {
             throw LocalizedErrorMessage("Symlink verification failed at `\(linkPath)`.")
         }
@@ -116,11 +173,12 @@ enum CLILinkManager {
     static func uninstall(
         binDir: String? = nil,
         executablePath: String = Bundle.main.executableURL?.path ?? ProcessInfo.processInfo.arguments[0],
+        caskroomBases: [URL] = defaultCaskroomBases,
         dryRun: Bool = false
     ) throws -> (linkPath: String, status: String) {
         let dirPath = expandedPath(binDir ?? defaultBinDir)
         let linkPath = URL(fileURLWithPath: dirPath, isDirectory: true).appendingPathComponent("toki").path
-        let existing = inspect(linkPath: linkPath, currentExecutable: executablePath)
+        let existing = inspect(linkPath: linkPath, currentExecutable: executablePath, caskroomBases: caskroomBases)
         guard existing.exists else {
             return (linkPath, "not_present")
         }

@@ -17,7 +17,7 @@ case .cli(let invocation):
 case .gui(let background):
     do {
         let paths = try RuntimeDirectory.resolve()
-        switch try InstanceLock.tryAcquire(at: paths.lockURL) {
+        switch GUIInstanceHandoff.acquireOrHandoff(paths: paths, background: background) {
         case .acquired(let lock):
             let app = NSApplication.shared
             let delegate = AppDelegate(
@@ -27,14 +27,11 @@ case .gui(let background):
             )
             app.delegate = delegate
             app.run()
-        case .alreadyLocked:
-            if !background {
-                let req = IPCRequest(method: "ui.open")
-                if let payload = try? JSONEncoder().encode(req) {
-                    _ = try? UnixSocketClient.send(payload: payload, to: paths.socketURL, timeout: 3)
-                }
-            }
+        case .handedOff:
             exit(EXIT_SUCCESS)
+        case .failed(let message):
+            fputs("Toki could not start: \(message)\n", stderr)
+            exit(EXIT_FAILURE)
         }
     } catch {
         fputs("Toki could not start: \(error.localizedDescription)\n", stderr)

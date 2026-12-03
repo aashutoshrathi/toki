@@ -170,4 +170,342 @@ final class CLISafetyAndConfigTests: XCTestCase {
         UpdateOperationStore.reconcilePending(currentVersion: "3.5.0", at: opsURL)
         XCTAssertEqual(UpdateOperationStore.record(id: "op-1", at: opsURL)?.status, "completed")
     }
+
+    func testUpdateOperationReconcilesCaskSwitchAndFailures() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let opsURL = dir.appendingPathComponent("ops.json")
+
+        let switchRec = UpdateOperationRecord(
+            id: "op-switch",
+            kind: "cask_switch",
+            fromVersion: "3.4.9",
+            targetVersion: nil,
+            targetChannel: "beta",
+            status: "accepted",
+            message: "Switching",
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: "2026-12-03T00:00:00Z"
+        )
+        UpdateOperationStore.save(switchRec, at: opsURL)
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.4.9",
+            installedCask: BrewCask.betaCask,
+            currentChannel: .beta,
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-switch", at: opsURL)?.status, "completed")
+
+        let failedInstall = UpdateOperationRecord(
+            id: "op-fail",
+            kind: "install",
+            fromVersion: "3.4.9",
+            targetVersion: "3.5.0",
+            targetChannel: "stable",
+            status: "accepted",
+            message: "Installing",
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: "2026-12-03T00:00:00Z"
+        )
+        let unrelatedInstall = UpdateOperationRecord(
+            id: "op-other",
+            kind: "install",
+            fromVersion: "3.4.9",
+            targetVersion: "3.6.0",
+            targetChannel: "stable",
+            status: "accepted",
+            message: "Other",
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: "2026-12-03T00:00:00Z"
+        )
+        UpdateOperationStore.save(failedInstall, at: opsURL)
+        UpdateOperationStore.save(unrelatedInstall, at: opsURL)
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.4.9",
+            installFailureMessage: "Toki did not start the expected update.",
+            failedOperationID: "op-fail",
+            failedTargetVersion: "3.5.0",
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-fail", at: opsURL)?.status, "failed")
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-other", at: opsURL)?.status, "accepted")
+
+        // Cask switch must NOT complete during Brew's uninstall-then-install gap (installedCask == nil).
+        let midSwitch = UpdateOperationRecord(
+            id: "op-switch-gap",
+            kind: "cask_switch",
+            fromVersion: "3.4.9",
+            targetVersion: nil,
+            targetChannel: "beta",
+            status: "accepted",
+            message: "Switching",
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: "2026-12-03T00:00:00Z",
+            ownerPID: ProcessInfo.processInfo.processIdentifier
+        )
+        UpdateOperationStore.save(midSwitch, at: opsURL)
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.4.9",
+            installedCask: nil,
+            currentChannel: .beta,
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-switch-gap", at: opsURL)?.status, "accepted")
+
+        // Crash before handoff (dead owner PID while still accepted) must reconcile to failed.
+        let crashedPreHandoff = UpdateOperationRecord(
+            id: "op-crashed",
+            kind: "install",
+            fromVersion: "3.4.9",
+            targetVersion: "3.5.1",
+            targetChannel: "stable",
+            status: "accepted",
+            message: "Installing",
+            createdAt: "2026-12-03T00:00:00Z",
+            updatedAt: "2026-12-03T00:00:00Z",
+            ownerPID: 999_999
+        )
+        UpdateOperationStore.save(crashedPreHandoff, at: opsURL)
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.4.9",
+            isProcessAlive: { _ in false },
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-crashed", at: opsURL)?.status, "failed")
+    }
+
+    func testClaudeCodeBlocksAPIKeyCommandWhenDisabled() {
+        var account = AccountConfig(id: "claude-1", name: "Claude", provider: .claudeCode)
+        account.apiKeyCommand = "echo should-not-run"
+        XCTAssertThrowsError(
+            try ClaudeCodeCredentialReader.readCredentials(account: account, allowsKeychain: false, allowsKeyCommands: false)
+        ) { error in
+            XCTAssertTrue(error is CredentialAccessRestrictedError)
+        }
+    }
+
+    func testCodexStandaloneKeychainGuard() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let emptyHome = dir.appendingPathComponent("codex-empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyHome, withIntermediateDirectories: true)
+        var emptyAccount = AccountConfig(id: "codex-empty", name: "Codex Empty", provider: .codex)
+        emptyAccount.codexAuthPath = emptyHome.appendingPathComponent("auth.json").path
+        XCTAssertFalse(CodexAppServerClient.hasFileOnlyAuth(for: emptyAccount))
+
+        do {
+            _ = try await CodexAppServerClient.fetch(account: emptyAccount, allowsKeychain: false)
+            XCTFail("Expected CredentialAccessRestrictedError when auth.json is absent and allowsKeychain is false")
+        } catch is CredentialAccessRestrictedError {
+            // Expected
+        }
+
+        let fileHome = dir.appendingPathComponent("codex-file", isDirectory: true)
+        try FileManager.default.createDirectory(at: fileHome, withIntermediateDirectories: true)
+        try Data(#"{"tokens":{"access_token":"x"}}"#.utf8).write(to: fileHome.appendingPathComponent("auth.json"))
+        var fileAccount = AccountConfig(id: "codex-file", name: "Codex File", provider: .codex)
+        fileAccount.codexAuthPath = fileHome.appendingPathComponent("auth.json").path
+        XCTAssertTrue(CodexAppServerClient.hasFileOnlyAuth(for: fileAccount))
+
+        try Data("cli_auth_credentials_store = \"file\" # not \"keyring\"\n".utf8).write(to: fileHome.appendingPathComponent("config.toml"))
+        XCTAssertTrue(CodexAppServerClient.hasFileOnlyAuth(for: fileAccount, managedConfigPaths: []))
+
+        try Data("[profiles.work]\ncli_auth_credentials_store = \"keyring\"\n".utf8).write(to: fileHome.appendingPathComponent("config.toml"))
+        XCTAssertTrue(CodexAppServerClient.hasFileOnlyAuth(for: fileAccount, managedConfigPaths: []))
+
+        try Data("cli_auth_credentials_store = \"keyring\"\n".utf8).write(to: fileHome.appendingPathComponent("config.toml"))
+        XCTAssertFalse(CodexAppServerClient.hasFileOnlyAuth(for: fileAccount, managedConfigPaths: []))
+
+        // Quoted TOML key must still be parsed.
+        try Data("\"cli_auth_credentials_store\" = \"keyring\"\n".utf8).write(to: fileHome.appendingPathComponent("config.toml"))
+        XCTAssertFalse(CodexAppServerClient.hasFileOnlyAuth(for: fileAccount, managedConfigPaths: []))
+
+        try Data("cli_auth_credentials_store = \"file\"\n".utf8).write(to: fileHome.appendingPathComponent("config.toml"))
+        let managed = dir.appendingPathComponent("requirements.toml")
+        try Data("cli_auth_credentials_store_mode = \"keyring\"\n".utf8).write(to: managed)
+        XCTAssertFalse(CodexAppServerClient.hasFileOnlyAuth(for: fileAccount, managedConfigPaths: [managed.path]))
+
+        // Metadata-only tokens dict without real token fields must not pass.
+        try Data(#"{"tokens":{"account_id":"acct_123"}}"#.utf8).write(to: fileHome.appendingPathComponent("auth.json"))
+        XCTAssertFalse(CodexAppServerClient.hasFileOnlyAuth(for: fileAccount, managedConfigPaths: []))
+
+        // Non-JSON or empty auth.json must not pass.
+        try Data("not-json".utf8).write(to: fileHome.appendingPathComponent("auth.json"))
+        XCTAssertFalse(CodexAppServerClient.hasFileOnlyAuth(for: fileAccount, managedConfigPaths: []))
+
+        // Custom filename outside $CODEX_HOME/auth.json must not satisfy hasFileOnlyAuth.
+        let customHome = dir.appendingPathComponent("codex-custom", isDirectory: true)
+        try FileManager.default.createDirectory(at: customHome, withIntermediateDirectories: true)
+        let altFile = customHome.appendingPathComponent("other.json")
+        try Data(#"{"OPENAI_API_KEY":"sk-test"}"#.utf8).write(to: altFile)
+        var customAccount = AccountConfig(id: "codex-custom", name: "Codex Custom", provider: .codex)
+        customAccount.codexAuthPath = altFile.path
+        XCTAssertFalse(CodexAppServerClient.hasFileOnlyAuth(for: customAccount, managedConfigPaths: []))
+    }
+
+    func testDryRunLaunchDoesNotLaunchApp() async throws {
+        let req = try CLICommandParser.parse(arguments: [
+            "resets", "redeem", "--account", "codex-1", "--next", "--dry-run", "--launch", "--json"
+        ]).get()
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        setenv("TOKI_RUNTIME_DIR", dir.path, 1)
+        defer { unsetenv("TOKI_RUNTIME_DIR") }
+
+        let result = await CLIRunner.execute(req)
+        guard case .failure(let failure) = result else {
+            return XCTFail("Expected app_required failure without launching app")
+        }
+        XCTAssertEqual(failure.code, "app_required")
+        XCTAssertEqual(failure.exitCode, .unavailable)
+        XCTAssertTrue(failure.message.contains("never launches"))
+    }
+
+    func testConfirmationGatesCoverWeeklyMinHoursEnableServeAndCLIUninstall() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let stateURL = dir.appendingPathComponent("state.json")
+        var state = UsageState()
+        state.preferences.autoResetEnabled = true
+        state.preferences.autoResetWeeklyPercentLeft = 10
+        state.preferences.autoResetWeeklyMinHoursRemaining = 24
+        try JSONEncoder.toki.encode(state).write(to: stateURL)
+        setenv("TOKI_STATE", stateURL.path, 1)
+        defer { unsetenv("TOKI_STATE") }
+
+        let broadenHours = try CLICommandParser.parse(arguments: [
+            "resets", "rules", "set", "--weekly-min-hours", "12", "--json"
+        ]).get()
+        XCTAssertEqual(CLIRunner.checkConfirmationGate(req: broadenHours)?.code, "confirmation_required")
+
+        let tightenHours = try CLICommandParser.parse(arguments: [
+            "resets", "rules", "set", "--weekly-min-hours", "48", "--json"
+        ]).get()
+        XCTAssertNil(CLIRunner.checkConfirmationGate(req: tightenHours))
+
+        let enableServe = try CLICommandParser.parse(arguments: [
+            "remote", "tailscale", "enable-serve", "--json"
+        ]).get()
+        XCTAssertEqual(CLIRunner.checkConfirmationGate(req: enableServe)?.code, "confirmation_required")
+
+        let cliUninstall = try CLICommandParser.parse(arguments: [
+            "cli", "uninstall", "--json"
+        ]).get()
+        XCTAssertEqual(CLIRunner.checkConfirmationGate(req: cliUninstall)?.code, "confirmation_required")
+    }
+
+    func testCLILinkManagerProtectsIntelHomebrewLink() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakePrefix = dir.appendingPathComponent("usr-local", isDirectory: true)
+        let fakeBin = fakePrefix.appendingPathComponent("bin", isDirectory: true)
+        let fakeCaskroom = fakePrefix.appendingPathComponent("Caskroom", isDirectory: true)
+        let fakeCaskVersion = fakeCaskroom.appendingPathComponent("toki/3.4.9", isDirectory: true)
+        let fakeApp = dir.appendingPathComponent("Applications/Toki.app", isDirectory: true)
+        let fakeExec = fakeApp.appendingPathComponent("Contents/MacOS/Toki")
+
+        try FileManager.default.createDirectory(at: fakeBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeCaskVersion, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeExec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: fakeExec.path, contents: Data())
+
+        try FileManager.default.createSymbolicLink(
+            at: fakeCaskVersion.appendingPathComponent("Toki.app"),
+            withDestinationURL: fakeApp
+        )
+        let brewLink = fakeBin.appendingPathComponent("toki")
+        try FileManager.default.createSymbolicLink(at: brewLink, withDestinationURL: fakeExec)
+
+        let inspected = CLILinkManager.inspect(
+            linkPath: brewLink.path,
+            currentExecutable: fakeExec.path,
+            caskroomBases: [fakeCaskroom]
+        )
+        XCTAssertTrue(inspected.brewOwned)
+        XCTAssertThrowsError(try CLILinkManager.uninstall(
+            binDir: fakeBin.path,
+            executablePath: fakeExec.path,
+            caskroomBases: [fakeCaskroom]
+        ))
+
+        // Symlinked --bin-dir aliasing the Homebrew bin directory must also be protected.
+        let aliasBin = dir.appendingPathComponent("bin-alias")
+        try FileManager.default.createSymbolicLink(at: aliasBin, withDestinationURL: fakeBin)
+        XCTAssertThrowsError(try CLILinkManager.uninstall(
+            binDir: aliasBin.path,
+            executablePath: fakeExec.path,
+            caskroomBases: [fakeCaskroom]
+        ))
+
+        // A separately installed app linked in another bin with an unrelated Caskroom/toki dir must not be brewOwned.
+        let otherPrefix = dir.appendingPathComponent("other-prefix", isDirectory: true)
+        let otherBin = otherPrefix.appendingPathComponent("bin", isDirectory: true)
+        let otherCaskroom = otherPrefix.appendingPathComponent("Caskroom", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: otherCaskroom.appendingPathComponent("toki"), withIntermediateDirectories: true)
+        let standaloneExec = dir.appendingPathComponent("Standalone/Toki.app/Contents/MacOS/Toki")
+        try FileManager.default.createDirectory(at: standaloneExec.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: standaloneExec.path, contents: Data())
+        let manualLink = otherBin.appendingPathComponent("toki")
+        try FileManager.default.createSymbolicLink(at: manualLink, withDestinationURL: standaloneExec)
+        let manualInspected = CLILinkManager.inspect(
+            linkPath: manualLink.path,
+            currentExecutable: standaloneExec.path,
+            caskroomBases: [otherCaskroom]
+        )
+        XCTAssertFalse(manualInspected.brewOwned)
+    }
+
+    func testUpdateDefaultsKeysMatchGUIKeys() {
+        XCTAssertEqual(UpdateChecker.updateChannelDefaultsKey, "updateChannel")
+        XCTAssertEqual(UpdateChecker.automaticUpdatesDefaultsKey, "automaticUpdatesEnabled")
+    }
+
+    @MainActor
+    func testUpdateCheckerRejectsConcurrentInstallAcceptance() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let opsURL = dir.appendingPathComponent("ops.json")
+        let defaults = UserDefaults(suiteName: "toki.test.concurrent.\(UUID().uuidString)")!
+        let checker = UpdateChecker(
+            currentVersion: "3.4.9",
+            defaults: defaults,
+            mockVersion: "3.5.0",
+            installHandler: { _ in
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+        )
+
+        let first = await checker.startInstallFromCLI(expectedVersion: "3.5.0", operationsURL: opsURL)
+        guard case .success = first else {
+            return XCTFail("Expected first install acceptance to succeed")
+        }
+        let second = await checker.startInstallFromCLI(expectedVersion: "3.5.0", operationsURL: opsURL)
+        guard case .failure(let err) = second else {
+            return XCTFail("Expected second concurrent install acceptance to be rejected as busy")
+        }
+        XCTAssertEqual(err.code, "busy")
+    }
+
+    func testTerminalStatusEmitsRexAndGhosttySequencesOnlyForInteractiveHumanStderr() {
+        let plain = CLIGlobalOptions()
+        let rexGhosttyEnv = ["REX_BLOCK": "blk-1", "TERM_PROGRAM": "ghostty", "TERM": "xterm-ghostty"]
+        let working = CLITerminalStatus.sequences(for: .working, environment: rexGhosttyEnv, globals: plain, stderrIsTTY: true)
+        XCTAssertEqual(working, ["\u{1B}]7501;state=working:app=toki\u{1B}\\", "\u{1B}]9;4;3\u{1B}\\"])
+
+        let blocked = CLITerminalStatus.sequences(for: .blockedPermission, environment: rexGhosttyEnv, globals: plain, stderrIsTTY: true)
+        XCTAssertEqual(blocked, ["\u{1B}]7501;state=blocked:kind=permission:app=toki\u{1B}\\", "\u{1B}]9;4;4\u{1B}\\"])
+
+        let cleared = CLITerminalStatus.sequences(for: .clear, environment: rexGhosttyEnv, globals: plain, stderrIsTTY: true)
+        XCTAssertEqual(cleared, ["\u{1B}]7501;state=clear\u{1B}\\", "\u{1B}]9;4;0\u{1B}\\"])
+
+        // Suppressed in JSON, quiet, no-color, NO_COLOR, TERM=dumb, or non-TTY.
+        var jsonOpts = CLIGlobalOptions(); jsonOpts.json = true
+        XCTAssertTrue(CLITerminalStatus.sequences(for: .working, environment: rexGhosttyEnv, globals: jsonOpts, stderrIsTTY: true).isEmpty)
+        XCTAssertTrue(CLITerminalStatus.sequences(for: .working, environment: rexGhosttyEnv, globals: plain, stderrIsTTY: false).isEmpty)
+        var noColorEnv = rexGhosttyEnv; noColorEnv["NO_COLOR"] = "1"
+        XCTAssertTrue(CLITerminalStatus.sequences(for: .working, environment: noColorEnv, globals: plain, stderrIsTTY: true).isEmpty)
+    }
 }

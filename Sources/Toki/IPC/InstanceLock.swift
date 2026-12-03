@@ -116,3 +116,57 @@ final class InstanceLock: @unchecked Sendable {
         return pid
     }
 }
+
+enum GUIInstanceHandoffResult {
+    case acquired(InstanceLock)
+    case handedOff
+    case failed(String)
+}
+
+enum GUIInstanceHandoff {
+    static func acquireOrHandoff(
+        paths: RuntimePaths,
+        background: Bool,
+        timeout: TimeInterval = 5,
+        retryInterval: TimeInterval = 0.05
+    ) -> GUIInstanceHandoffResult {
+        let deadline = Date().addingTimeInterval(max(0.1, timeout))
+        var lastError: String?
+
+        while true {
+            do {
+                switch try InstanceLock.tryAcquire(at: paths.lockURL) {
+                case .acquired(let lock):
+                    return .acquired(lock)
+                case .alreadyLocked:
+                    break
+                }
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+
+            let method = background ? "handshake" : "ui.open"
+            let remaining = max(0.2, min(2.0, deadline.timeIntervalSinceNow))
+            do {
+                let payload = try JSONEncoder().encode(IPCRequest(method: method))
+                let replyData = try UnixSocketClient.send(payload: payload, to: paths.socketURL, timeout: remaining)
+                let response = try JSONDecoder().decode(IPCResponse.self, from: replyData)
+                if response.ok {
+                    if background || response.data?["opened"]?.boolValue == true {
+                        return .handedOff
+                    }
+                    lastError = "Running Toki instance could not open the menu-bar UI (`opened=false`)."
+                } else {
+                    lastError = response.error?.message ?? "Running Toki instance rejected `\(method)`."
+                }
+            } catch {
+                lastError = error.localizedDescription
+            }
+
+            if Date() >= deadline {
+                return .failed("Another Toki instance is running, but IPC handoff (`\(method)`) could not be confirmed: \(lastError ?? "timeout").")
+            }
+            Thread.sleep(forTimeInterval: retryInterval)
+        }
+    }
+}

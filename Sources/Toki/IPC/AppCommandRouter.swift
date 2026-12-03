@@ -118,8 +118,8 @@ final class AppCommandRouter {
                 "marketing_version": .string(appVersion),
                 "pid": .int(Int(ProcessInfo.processInfo.processIdentifier)),
                 "capabilities": .array(IPCProtocol.supportedCapabilities.map { .string($0) }),
-                "config_path": .string(ConfigLoader.path),
-                "state_path": .string(StateLoader.path)
+                "config_path": .string(URL(fileURLWithPath: ConfigLoader.path).standardizedFileURL.path),
+                "state_path": .string(URL(fileURLWithPath: StateLoader.path).standardizedFileURL.path)
             ]))
 
         case "status":
@@ -281,6 +281,14 @@ final class AppCommandRouter {
                         "rules": CLISerializers.autoResetRulesJSON(next)
                     ]))
                 }
+                if expands && p["confirmed"]?.boolValue != true {
+                    return .failure(
+                        requestID: id,
+                        code: "confirmation_required",
+                        message: "Broadening or enabling auto-reset rules requires confirmation (--yes).",
+                        exitCode: Int(CLIExitCode.permissionOrConfirmation.rawValue)
+                    )
+                }
                 do {
                     try store.updatePreferencesThrowing(next)
                     return .success(requestID: id, data: CLISerializers.autoResetRulesJSON(store.preferences))
@@ -355,9 +363,12 @@ final class AppCommandRouter {
 
         case "remote.start":
             let ready = await remoteServer.startAndWait(timeout: 8)
-            if !ready, let err = remoteServer.lastError {
-                let code = err.lowercased().contains("in use") ? "port_in_use" : "operation_failed"
-                return .failure(requestID: id, code: code, message: err, exitCode: Int(CLIExitCode.operationFailed.rawValue))
+            guard ready else {
+                if let err = remoteServer.lastError {
+                    let code = err.lowercased().contains("in use") ? "port_in_use" : "operation_failed"
+                    return .failure(requestID: id, code: code, message: err, exitCode: Int(CLIExitCode.operationFailed.rawValue))
+                }
+                return .failure(requestID: id, code: "timeout", message: "Remote Control did not finish starting before the readiness deadline.", exitCode: Int(CLIExitCode.timeoutOrUnknown.rawValue))
             }
             return .success(requestID: id, data: remoteStatusJSON())
 
@@ -373,8 +384,12 @@ final class AppCommandRouter {
                 return .success(requestID: id, data: .object(["dry_run": .bool(true), "running": .bool(remoteServer.isRunning)]))
             }
             let ready = await remoteServer.restartAndWait(timeout: 10)
-            if !ready, let err = remoteServer.lastError {
-                return .failure(requestID: id, code: "operation_failed", message: err, exitCode: Int(CLIExitCode.operationFailed.rawValue))
+            guard ready else {
+                if let err = remoteServer.lastError {
+                    let code = err.lowercased().contains("in use") ? "port_in_use" : "operation_failed"
+                    return .failure(requestID: id, code: code, message: err, exitCode: Int(CLIExitCode.operationFailed.rawValue))
+                }
+                return .failure(requestID: id, code: "timeout", message: "Remote Control did not finish restarting before the readiness deadline.", exitCode: Int(CLIExitCode.timeoutOrUnknown.rawValue))
             }
             return .success(requestID: id, data: remoteStatusJSON())
 
@@ -403,6 +418,9 @@ final class AppCommandRouter {
             }
             if let failure = remoteServer.serveSetupFailure {
                 return .failure(requestID: id, code: "operation_failed", message: failure.message, exitCode: Int(CLIExitCode.operationFailed.rawValue))
+            }
+            if remoteServer.isEnablingServe {
+                return .failure(requestID: id, code: "timeout", message: "Enabling Tailscale Serve did not finish before the deadline.", exitCode: Int(CLIExitCode.timeoutOrUnknown.rawValue))
             }
             return .success(requestID: id, data: tailscaleStatusJSON())
 
@@ -735,6 +753,7 @@ final class AppCommandRouter {
             guard let opID = p["id"]?.stringValue else {
                 return .failure(requestID: id, code: "invalid_arguments", message: "Missing operation ID.", exitCode: Int(CLIExitCode.invalidArguments.rawValue))
             }
+            updateChecker.reconcileUpdateOperations(at: operationsURL)
             guard let record = UpdateOperationStore.record(id: opID, at: operationsURL) else {
                 return .failure(requestID: id, code: "not_found", message: "Update operation `\(opID)` not found.", exitCode: Int(CLIExitCode.notFound.rawValue))
             }

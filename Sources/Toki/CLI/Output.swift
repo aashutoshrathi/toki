@@ -187,3 +187,79 @@ enum CLIOutputRenderer {
         }
     }
 }
+
+enum CLITerminalStatus {
+    enum State: Equatable, Sendable {
+        case working
+        case blockedPermission
+        case clear
+    }
+
+    static func sequences(
+        for state: State,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        globals: CLIGlobalOptions,
+        stderrIsTTY: Bool = isatty(STDERR_FILENO) == 1
+    ) -> [String] {
+        guard stderrIsTTY,
+              !globals.json,
+              !globals.quiet,
+              !globals.noColor,
+              environment["NO_COLOR"] == nil,
+              environment["TERM"]?.lowercased() != "dumb" else {
+            return []
+        }
+        var out: [String] = []
+        if let rexBlock = environment["REX_BLOCK"], !rexBlock.isEmpty {
+            switch state {
+            case .working:
+                out.append("\u{1B}]7501;state=working:app=toki\u{1B}\\")
+            case .blockedPermission:
+                out.append("\u{1B}]7501;state=blocked:kind=permission:app=toki\u{1B}\\")
+            case .clear:
+                out.append("\u{1B}]7501;state=clear\u{1B}\\")
+            }
+        }
+        let isGhostty = environment["TERM_PROGRAM"]?.lowercased() == "ghostty"
+            || (environment["GHOSTTY_RESOURCES_DIR"].map { !$0.isEmpty } ?? false)
+        if isGhostty {
+            switch state {
+            case .working:
+                out.append("\u{1B}]9;4;3\u{1B}\\")
+            case .blockedPermission:
+                out.append("\u{1B}]9;4;4\u{1B}\\")
+            case .clear:
+                out.append("\u{1B}]9;4;0\u{1B}\\")
+            }
+        }
+        return out
+    }
+
+    private nonisolated(unsafe) static var signalClearMask: UInt8 = 0
+
+    static func emit(_ state: State, globals: CLIGlobalOptions) {
+        let seqs = sequences(for: state, globals: globals)
+        if state == .clear {
+            signalClearMask = 0
+        } else if !seqs.isEmpty {
+            var mask: UInt8 = 0
+            if seqs.contains(where: { $0.contains("]7501;") }) { mask |= 1 }
+            if seqs.contains(where: { $0.contains("]9;4;") }) { mask |= 2 }
+            signalClearMask = mask
+        }
+        let joined = seqs.joined()
+        guard !joined.isEmpty, let data = joined.data(using: .utf8) else { return }
+        FileHandle.standardError.write(data)
+    }
+
+    static func clearFromSignalHandler() {
+        let mask = signalClearMask
+        signalClearMask = 0
+        if (mask & 1) != 0 {
+            _ = "\u{1B}]7501;state=clear\u{1B}\\".withCString { Darwin.write(STDERR_FILENO, $0, 19) }
+        }
+        if (mask & 2) != 0 {
+            _ = "\u{1B}]9;4;0\u{1B}\\".withCString { Darwin.write(STDERR_FILENO, $0, 9) }
+        }
+    }
+}

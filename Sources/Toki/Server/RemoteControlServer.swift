@@ -945,7 +945,7 @@ final class RemoteControlServer: ObservableObject {
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        return isRunning && (isListening || token != nil)
+        return isRunning && isListening && token != nil && pairingCode != nil
     }
 
     func stopAndWait(timeout: TimeInterval = 5) async -> Bool {
@@ -961,8 +961,8 @@ final class RemoteControlServer: ObservableObject {
     }
 
     func restartAndWait(timeout: TimeInterval = 10) async -> Bool {
-        restart()
         let startGen = companionGeneration
+        restart()
         let deadline = Date().addingTimeInterval(max(0.5, timeout))
         while Date() < deadline {
             if companionGeneration > startGen && isRunning && isListening && token != nil && pairingCode != nil {
@@ -973,7 +973,7 @@ final class RemoteControlServer: ObservableObject {
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        return isRunning && (isListening || token != nil)
+        return companionGeneration > startGen && isRunning && isListening && token != nil && pairingCode != nil
     }
 
     func revokeDeviceAndWait(id: String, timeout: TimeInterval = 5) async -> Bool? {

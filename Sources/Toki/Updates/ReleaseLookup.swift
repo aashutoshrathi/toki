@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct ObservationalUpdateCheck: Sendable, Equatable {
@@ -163,6 +164,31 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
     var message: String
     let createdAt: String
     var updatedAt: String
+    let ownerPID: Int32?
+
+    init(
+        id: String,
+        kind: String,
+        fromVersion: String,
+        targetVersion: String?,
+        targetChannel: String?,
+        status: String,
+        message: String,
+        createdAt: String,
+        updatedAt: String,
+        ownerPID: Int32? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.fromVersion = fromVersion
+        self.targetVersion = targetVersion
+        self.targetChannel = targetChannel
+        self.status = status
+        self.message = message
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.ownerPID = ownerPID
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -174,11 +200,28 @@ struct UpdateOperationRecord: Codable, Sendable, Equatable {
         case message
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case ownerPID = "owner_pid"
     }
 }
 
 enum UpdateOperationStore {
-    static func loadAll(at url: URL) -> [UpdateOperationRecord] {
+    private static func withFileLock<T>(for url: URL, exclusive: Bool, _ body: () throws -> T) -> T? {
+        let dir = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        let lockURL = url.appendingPathExtension("lock")
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        defer { _ = close(fd) }
+        guard flock(fd, exclusive ? LOCK_EX : LOCK_SH) == 0 else { return nil }
+        defer { _ = flock(fd, LOCK_UN) }
+        return try? body()
+    }
+
+    private static func loadAllUnlocked(at url: URL) -> [UpdateOperationRecord] {
         guard let data = try? Data(contentsOf: url),
               let records = try? JSONDecoder().decode([UpdateOperationRecord].self, from: data) else {
             return []
@@ -186,44 +229,148 @@ enum UpdateOperationStore {
         return records
     }
 
-    static func save(_ record: UpdateOperationRecord, at url: URL) {
-        var records = loadAll(at: url)
-        if let index = records.firstIndex(where: { $0.id == record.id }) {
-            records[index] = record
-        } else {
-            records.append(record)
-        }
-        if records.count > 20 {
-            records = Array(records.suffix(20))
-        }
-        if let data = try? JSONEncoder().encode(records) {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? SecureStore.write(data: data, to: url)
-        }
+    static func loadAll(at url: URL) -> [UpdateOperationRecord] {
+        withFileLock(for: url, exclusive: false) {
+            loadAllUnlocked(at: url)
+        } ?? []
+    }
+
+    @discardableResult
+    static func save(_ record: UpdateOperationRecord, at url: URL) -> Bool {
+        withFileLock(for: url, exclusive: true) {
+            var records = loadAllUnlocked(at: url)
+            if let index = records.firstIndex(where: { $0.id == record.id }) {
+                records[index] = record
+            } else {
+                records.append(record)
+            }
+            if records.count > 20 {
+                records = Array(records.suffix(20))
+            }
+            let data = try JSONEncoder().encode(records)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try SecureStore.write(data: data, to: url)
+            return true
+        } ?? false
     }
 
     static func record(id: String, at url: URL) -> UpdateOperationRecord? {
         loadAll(at: url).first { $0.id == id }
     }
 
-    static func reconcilePending(currentVersion: String, at url: URL) {
-        var records = loadAll(at: url)
-        var changed = false
-        let normalizedCurrent = UpdateChecker.normalizedVersion(currentVersion)
-        let now = CLIDateFormatter.iso8601UTC(Date())
-        for index in records.indices where records[index].status == "accepted" || records[index].status == "in_progress" {
-            if let target = records[index].targetVersion {
-                let normalizedTarget = UpdateChecker.normalizedVersion(target)
-                if normalizedCurrent == normalizedTarget {
-                    records[index].status = "completed"
-                    records[index].message = "Toki restarted on version \(normalizedCurrent)."
-                    records[index].updatedAt = now
-                    changed = true
+    static func markInProgress(id: String, message: String, at url: URL) {
+        _ = withFileLock(for: url, exclusive: true) {
+            var records = loadAllUnlocked(at: url)
+            guard let index = records.firstIndex(where: { $0.id == id }),
+                  records[index].status == "accepted" else { return }
+            records[index].status = "in_progress"
+            records[index].message = message
+            records[index].updatedAt = CLIDateFormatter.iso8601UTC(Date())
+            let data = try JSONEncoder().encode(records)
+            try SecureStore.write(data: data, to: url)
+        }
+    }
+
+    static func markFailed(id: String, message: String, at url: URL) {
+        _ = withFileLock(for: url, exclusive: true) {
+            var records = loadAllUnlocked(at: url)
+            guard let index = records.firstIndex(where: { $0.id == id }) else { return }
+            records[index].status = "failed"
+            records[index].message = message
+            records[index].updatedAt = CLIDateFormatter.iso8601UTC(Date())
+            let data = try JSONEncoder().encode(records)
+            try SecureStore.write(data: data, to: url)
+        }
+    }
+
+    static func markCompleted(id: String, message: String, at url: URL) {
+        _ = withFileLock(for: url, exclusive: true) {
+            var records = loadAllUnlocked(at: url)
+            guard let index = records.firstIndex(where: { $0.id == id }) else { return }
+            records[index].status = "completed"
+            records[index].message = message
+            records[index].updatedAt = CLIDateFormatter.iso8601UTC(Date())
+            let data = try JSONEncoder().encode(records)
+            try SecureStore.write(data: data, to: url)
+        }
+    }
+
+    static func reconcilePending(
+        currentVersion: String,
+        installedCask: String? = nil,
+        currentChannel: UpdateChannel? = nil,
+        installFailureMessage: String? = nil,
+        failedOperationID: String? = nil,
+        failedTargetVersion: String? = nil,
+        activeOperationID: String? = nil,
+        isAppStartup: Bool = false,
+        isProcessAlive: (Int32) -> Bool = { pid in kill(pid, 0) == 0 || errno == EPERM },
+        at url: URL
+    ) {
+        _ = withFileLock(for: url, exclusive: true) {
+            var records = loadAllUnlocked(at: url)
+            var changed = false
+            let normalizedCurrent = UpdateChecker.normalizedVersion(currentVersion)
+            let normalizedFailedTarget = failedTargetVersion.map(UpdateChecker.normalizedVersion)
+            let now = CLIDateFormatter.iso8601UTC(Date())
+            for index in records.indices where records[index].status == "accepted" || records[index].status == "in_progress" {
+                let isOrphanedOwner: Bool
+                if records[index].id == activeOperationID {
+                    isOrphanedOwner = false
+                } else if let pid = records[index].ownerPID {
+                    isOrphanedOwner = !isProcessAlive(pid)
+                } else {
+                    isOrphanedOwner = isAppStartup
+                }
+
+                if records[index].kind == "cask_switch",
+                   let targetChannelRaw = records[index].targetChannel,
+                   let targetChannel = UpdateChannel(rawValue: targetChannelRaw) {
+                    let expectedCask = BrewCask.cask(for: targetChannel)
+                    if installedCask == expectedCask {
+                        records[index].status = "completed"
+                        records[index].message = "Switched to \(targetChannel.rawValue) channel."
+                        records[index].updatedAt = now
+                        changed = true
+                    } else if isOrphanedOwner && (records[index].status == "accepted" || isAppStartup) {
+                        records[index].status = "failed"
+                        records[index].message = "Toki exited before completing the Homebrew cask switch to \(expectedCask)."
+                        records[index].updatedAt = now
+                        changed = true
+                    }
+                    continue
+                }
+                if let target = records[index].targetVersion {
+                    let normalizedTarget = UpdateChecker.normalizedVersion(target)
+                    if normalizedCurrent == normalizedTarget {
+                        records[index].status = "completed"
+                        records[index].message = "Toki restarted on version \(normalizedCurrent)."
+                        records[index].updatedAt = now
+                        changed = true
+                    } else if let installFailureMessage,
+                              (failedOperationID == records[index].id
+                                || (failedOperationID == nil && normalizedFailedTarget == normalizedTarget)) {
+                        records[index].status = "failed"
+                        records[index].message = installFailureMessage
+                        records[index].updatedAt = now
+                        changed = true
+                    } else if isOrphanedOwner && records[index].status == "accepted" {
+                        records[index].status = "failed"
+                        records[index].message = "Toki exited before handing off the update to \(normalizedTarget)."
+                        records[index].updatedAt = now
+                        changed = true
+                    } else if isOrphanedOwner && isAppStartup {
+                        records[index].status = "failed"
+                        records[index].message = "Toki restarted without completing the update to \(normalizedTarget)."
+                        records[index].updatedAt = now
+                        changed = true
+                    }
                 }
             }
-        }
-        if changed, let data = try? JSONEncoder().encode(records) {
-            try? SecureStore.write(data: data, to: url)
+            if changed {
+                let data = try JSONEncoder().encode(records)
+                try SecureStore.write(data: data, to: url)
+            }
         }
     }
 }
