@@ -105,8 +105,10 @@ Pass `--json` on any command (or `--json --version`) to receive one UTF-8 JSON o
 
 ## Agent Skill
 
-Toki ships a standard Agent Skill at `skills/toki/SKILL.md` compatible with Claude Code, Codex, Cursor, OpenCode, Antigravity, and other agents supporting the Agent Skills convention:
+Toki ships a standard Agent Skill at `skills/toki/SKILL.md` compatible with Claude Code, Codex, Cursor, OpenCode, Antigravity, and other agents supporting the Agent Skills convention. Install it via [skills.sh](https://skills.sh/):
 
 ```sh
 npx skills add aashutoshrathi/toki --skill toki
 ```
+
+You can also point your agent directly at `skills/toki/SKILL.md` or browse compatible installs at [skills.sh](https://skills.sh/).
