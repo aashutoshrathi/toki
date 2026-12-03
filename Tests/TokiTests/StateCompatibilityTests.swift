@@ -160,7 +160,7 @@ final class StateCompatibilityTests: XCTestCase {
     // only that pin, not the whole decode.
     func testUnknownPinnedProviderIsDroppedRatherThanThrown() throws {
         let state = try decodeState(#"{"preferences": {"menuBarMode": "pinned", "menuBarPinnedProviders": ["codex", "cursor", "gemini", "sentientOverlord"]}}"#)
-        XCTAssertEqual(state.preferences.menuBarPinnedProviders, [.codex])
+        XCTAssertEqual(state.preferences.menuBarPinnedProviders, [.codex, .grok])
     }
 
     func testLegacyCursorHistoryEntriesMigrateToGrokBuildAcrossRoundTrip() throws {

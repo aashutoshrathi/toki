@@ -145,14 +145,10 @@ final class SetupChecklistTests: XCTestCase {
         XCTAssertTrue(row?.detail.contains("replies only needs Ghostty Automation") ?? false)
     }
 
-    func testTerminalRemoteControlExplainsItsAccessibilityRequirement() {
+    func testRemoteControlAloneDoesNotRequireAccessibility() {
         var facts = SetupFacts()
-        facts.terminalInputAccessibilityNeeded = true
-
-        let row = step(.accessibility, in: facts)
-        XCTAssertEqual(row?.status, .pending)
-        XCTAssertTrue(row?.detail.contains("Terminal") ?? false)
-        XCTAssertTrue(row?.detail.contains("System Events") ?? false)
+        facts.remoteControlRunning = true
+        XCTAssertNil(step(.accessibility, in: facts))
     }
 
     func testRexDoesNotRequireAutomationPermission() {

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1532,7 +1533,6 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertIn(key, toki_remote.ITERM_KEYS)
             self.assertIn(key, toki_remote.GHOSTTY_RAW_KEYS)
             self.assertIn(key, toki_remote.REX_KEYS)
-            self.assertIn(key, toki_remote.SYS_EVENTS_MODIFIED_KEYS)
 
     def test_slow_rex_discovery_accepts_the_transcript_created_during_launch(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1735,7 +1735,7 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             with mock.patch.object(toki_remote.subprocess, "check_output", side_effect=fake_git):
                 self.assertEqual(toki_remote.workspace_files(d), paths)
 
-    def test_ghostty_and_terminal_send_ctrl_c_and_shift_tab(self):
+    def test_ghostty_sends_ctrl_c_and_shift_tab_to_the_session(self):
         captured = []
         with mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (captured.append(src), True)[1]):
             self.assertTrue(toki_remote.ghostty_write("ttys001", key="ctrl_c"))
@@ -1743,14 +1743,21 @@ class ExtendedMobileBackendTests(unittest.TestCase):
             self.assertTrue(toki_remote.ghostty_write("ttys001", key="shift_tab"))
             self.assertIn('"[Z") to t', captured[-1])
 
-        captured.clear()
-        with mock.patch.object(toki_remote, "focus_terminal_tab", return_value=True), \
-             mock.patch.object(toki_remote.time, "sleep"), \
-             mock.patch.object(toki_remote, "osascript", side_effect=lambda src: (captured.append(src), True)[1]):
-            self.assertTrue(toki_remote.send_terminal_input("ttys001", None, "ctrl_c", False))
-            self.assertIn("key code 8 using control down", captured[-1])
-            self.assertTrue(toki_remote.send_terminal_input("ttys001", None, "shift_tab", False))
-            self.assertIn("key code 48 using shift down", captured[-1])
+    def test_terminal_app_requires_a_targeted_tmux_route_for_replies(self):
+        tty = "ttys001"
+        host = toki_remote.TERMINAL_BUNDLE_ID
+        agent = {"tty": tty, "host": host}
+        with mock.patch.object(toki_remote, "tmux_pane_for_tty", return_value=(None, None)), \
+             mock.patch.object(toki_remote, "osascript") as script:
+            self.assertFalse(toki_remote.agent_is_writable(agent))
+            self.assertFalse(toki_remote.send_input(tty, key="enter", host=host)[0])
+            script.assert_not_called()
+
+        with mock.patch.object(toki_remote, "tmux_pane_for_tty", return_value=("tmux", "%1")), \
+             mock.patch.object(toki_remote, "send_tmux_input", return_value=True) as send:
+            self.assertTrue(toki_remote.agent_is_writable(agent))
+            self.assertEqual(toki_remote.send_input(tty, key="enter", host=host), (True, "tmux"))
+            send.assert_called_once_with("tmux", "%1", None, "enter", False)
 
     def test_claude_edit_tool_emits_capped_diff_and_timestamps(self):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
@@ -2706,6 +2713,39 @@ class BodyReadDeadlineTests(unittest.TestCase):
         with mock.patch.object(toki_remote, "BODY_READ_TIMEOUT", 5):
             body = handler._read_body()
         self.assertEqual(body, b"x" * 40)
+
+
+class ConnectionLimitTests(unittest.TestCase):
+    def test_request_reader_shares_one_deadline_until_body_reads_begin(self):
+        connection = mock.Mock()
+        connection.recv_into.return_value = 1
+        with mock.patch.object(toki_remote.time, "monotonic", side_effect=[0, 2, 7, 10]):
+            reader = toki_remote.RequestReader(connection)
+            buffer = bytearray(1)
+            self.assertEqual(reader.readinto(buffer), 1)
+            connection.settimeout.assert_called_with(8)
+            self.assertEqual(reader.readinto(buffer), 1)
+            connection.settimeout.assert_called_with(3)
+            with self.assertRaises(TimeoutError):
+                reader.readinto(buffer)
+            reader.headers_finished()
+            connection.settimeout.assert_called_with(toki_remote.BODY_READ_TIMEOUT)
+            self.assertEqual(reader.readinto(buffer), 1)
+
+    def test_worker_slot_is_reused_when_a_request_finishes(self):
+        server = object.__new__(toki_remote.RemoteControlHTTPServer)
+        server.active_connections = threading.BoundedSemaphore(1)
+        server.shutdown_request = mock.Mock()
+        peer = ("127.0.0.1", 0)
+        with mock.patch.object(toki_remote.ThreadingHTTPServer, "process_request") as start, \
+             mock.patch.object(toki_remote.ThreadingHTTPServer, "process_request_thread"):
+            server.process_request("first", peer)
+            server.process_request("over-capacity", peer)
+            server.shutdown_request.assert_called_once_with("over-capacity")
+            start.assert_called_once_with("first", peer)
+            server.process_request_thread("first", peer)
+            server.process_request("next", peer)
+            start.assert_called_with("next", peer)
 
 
 if __name__ == "__main__":

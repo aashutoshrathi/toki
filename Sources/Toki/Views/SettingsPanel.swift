@@ -1383,6 +1383,13 @@ struct SettingsPanel: View {
 
             pairedDevicesSection
 
+            if remoteServer.hostMode == .localNetwork {
+                exposureNote(
+                    "Local network links use unencrypted HTTP. Anyone who can read traffic on this network could take over a paired session. Use Tailscale with HTTPS on shared networks.",
+                    level: .warning
+                )
+            }
+
             if remoteServer.hostMode == .tunnel {
                 exposureNote(
                     "A quick tunnel puts this Mac behind an address anyone on the internet can reach. Your link and code still gate it, but Tailscale keeps it off the public internet entirely.",

@@ -479,8 +479,10 @@ enum UpdateInstaller {
         // That binds the candidate to the same signing identity and certificate chain. An
         // ad-hoc build's requirement includes its own CDHash, so applying it to the next
         // release would reject every valid update; the digest is its bound instead.
-        if teamIdentifier(of: Bundle.main.bundleURL) != nil,
-           let requirement = designatedRequirement(of: Bundle.main.bundleURL) {
+        if teamIdentifier(of: Bundle.main.bundleURL) != nil {
+            guard let requirement = designatedRequirement(of: Bundle.main.bundleURL) else {
+                throw LocalizedErrorMessage("Toki could not read this copy’s signing requirement.")
+            }
             var candidate: SecStaticCode?
             guard SecStaticCodeCreateWithPath(app as CFURL, [], &candidate) == errSecSuccess,
                   let candidate,

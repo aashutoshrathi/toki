@@ -127,7 +127,12 @@ enum ConfigLoader {
         _ = try validateRawData(data)
         let targetPath = Self.path
         if let expectedRevision {
-            let currentData = (try? Data(contentsOf: URL(fileURLWithPath: targetPath))) ?? Data()
+            let currentData: Data
+            do {
+                currentData = try Data(contentsOf: URL(fileURLWithPath: targetPath))
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                currentData = Data()
+            }
             let currentRev = ConfigDocument.revision(of: currentData)
             guard currentRev == expectedRevision else {
                 throw ConfigRevisionConflictError(expected: expectedRevision, actual: currentRev)

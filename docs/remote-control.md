@@ -13,7 +13,7 @@ only you can do it.
 
 1. Open **Settings → Remote Control Server** and turn it on.
 2. Pick a **Reach**:
-   - **On my network** — the phone must be on the same Wi-Fi. No setup.
+   - **On my network** — works over plain HTTP on the same network. Use it only on a trusted network.
    - **From anywhere** — [Tailscale](https://tailscale.com/download). This is the recommended
      path and the one the rest of this page assumes.
 3. Click **Connect**. Toki shows a QR code and a six-digit verification code.
@@ -74,6 +74,10 @@ on this Mac is relaying for someone else.
 
 The single exception is **Cloudflare Tunnel**, where relaying the public internet to your Mac is
 the thing you asked for.
+
+**Local network mode uses unencrypted HTTP.** Someone who can read the traffic can see pairing
+credentials, session tokens, and transcripts. A captured session token can control the paired
+session until it expires or you revoke it. Use Tailscale with HTTPS on shared networks.
 
 **Changing the Host restarts the server.** That is deliberate: a narrowed setting has to take
 effect immediately, and it also invalidates every paired session. You will need to reconnect your

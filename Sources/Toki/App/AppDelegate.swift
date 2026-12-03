@@ -189,8 +189,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, App
         // someone who closes it is not interrupted again on the next launch.
         Task { @MainActor in
             for await needsOnboarding in store.$needsOnboarding.values {
-                guard needsOnboarding, !hasAutoShownOnboardingWindow, !launchedInBackground else { continue }
-                hasAutoShownOnboardingWindow = true
+                guard needsOnboarding, !launchedInBackground,
+                      !UserDefaults.standard.bool(forKey: Self.hasShownOnboardingWindowKey) else { continue }
                 showOnboardingWindow()
             }
         }
@@ -264,9 +264,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, App
     private var notchController: NotchWindowController?
     private var railController: RailWindowController?
     private let onboardingWindow = OnboardingWindowController.make()
-    private var hasAutoShownOnboardingWindow = false
+    private static let hasShownOnboardingWindowKey = "hasShownOnboardingWindow"
 
     private func showOnboardingWindow() {
+        UserDefaults.standard.set(true, forKey: Self.hasShownOnboardingWindowKey)
         onboardingWindow.show(store: store)
     }
 

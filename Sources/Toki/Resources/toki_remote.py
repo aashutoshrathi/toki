@@ -12,6 +12,7 @@ import binascii
 import ctypes
 import ctypes.util
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -1824,11 +1825,6 @@ def chat_title(provider, path, cwd):
     return title or fallback
 
 
-SYS_EVENTS_KEYCODES = {"enter": 36, "esc": 53, "up": 126, "down": 125, "tab": 48}
-SYS_EVENTS_MODIFIED_KEYS = {
-    "ctrl_c": "key code 8 using control down",
-    "shift_tab": "key code 48 using shift down",
-}
 TMUX_KEYS = {
     "enter": "Enter", "esc": "Escape", "up": "Up", "down": "Down", "tab": "Tab",
     "ctrl_c": "C-c", "shift_tab": "BTab",
@@ -1856,7 +1852,7 @@ GHOSTTY_BUNDLE_ID = "com.mitchellh.ghostty"
 GHOSTTY_PROCESS_NAME = "Ghostty"
 REX_BUNDLE_ID = "com.superlogical.rex"
 TERMINAL_BUNDLE_ID = "com.apple.Terminal"
-SCRIPTED_TERMINAL_HOSTS = {ITERM_BUNDLE_ID, GHOSTTY_BUNDLE_ID, REX_BUNDLE_ID, TERMINAL_BUNDLE_ID}
+SCRIPTED_TERMINAL_HOSTS = {ITERM_BUNDLE_ID, GHOSTTY_BUNDLE_ID, REX_BUNDLE_ID}
 NO_TERMINAL_ROUTE = "no route to tty (not tmux/iTerm/Ghostty/Rex/Terminal?)"
 
 
@@ -2176,26 +2172,6 @@ def ghostty_write(tty, text=None, key=None):
         error "tty not found"''')
 
 
-def focus_terminal_tab(tty):
-    dev = tty if tty.startswith("/dev/") else f"/dev/{tty}"
-    return osascript(f'''
-        if application id "{TERMINAL_BUNDLE_ID}" is running then
-          tell application id "{TERMINAL_BUNDLE_ID}"
-            repeat with w in windows
-              repeat with t in tabs of w
-                if tty of t is "{dev}" then
-                  set selected of t to true
-                  set index of w to 1
-                  activate
-                  return
-                end if
-              end repeat
-            end repeat
-          end tell
-        end if
-        error "tty not found"''')
-
-
 def osascript_out(source):
     return shell(["/usr/bin/osascript", "-e", source], timeout=6)
 
@@ -2392,36 +2368,20 @@ def send_rex_input(tty, text, key, raw, target=None, pid=None, rex_block=None, r
     return bool(rex_write(tty, key="enter", target=resolved))
 
 
-def send_terminal_input(tty, text, key, raw):
-    if not focus_terminal_tab(tty):
-        return None
-    time.sleep(0.3)
-    if key:
-        if key in SYS_EVENTS_MODIFIED_KEYS:
-            return osascript(f'tell application "System Events" to {SYS_EVENTS_MODIFIED_KEYS[key]}')
-        return osascript(f'tell application "System Events" to key code {SYS_EVENTS_KEYCODES[key]}')
-    ok = osascript(f'tell application "System Events" to keystroke {applescript_str(text)}')
-    if raw:
-        return ok
-    time.sleep(SUBMIT_DELAY)
-    return ok and osascript(f'tell application "System Events" to key code {SYS_EVENTS_KEYCODES["enter"]}')
-
-
 def scripted_input_routes(host):
+    # Bare Terminal.app provides no session-addressed keystroke API. Use tmux if
+    # it owns the tty, otherwise keep the session read-only.
     if host == ITERM_BUNDLE_ID:
         return ((send_iterm_input, "iterm"),)
     if host == GHOSTTY_BUNDLE_ID:
         return ((send_ghostty_input, "ghostty"),)
     if host == REX_BUNDLE_ID:
         return ((send_rex_input, "rex"),)
-    if host == TERMINAL_BUNDLE_ID:
-        return ((send_terminal_input, "terminal+system-events"),)
     if host is None:
         return (
             (send_iterm_input, "iterm"),
             (send_ghostty_input, "ghostty"),
             (send_rex_input, "rex"),
-            (send_terminal_input, "terminal+system-events"),
         )
     return ()
 
@@ -4102,6 +4062,7 @@ SESSION_TTL_CHOICES = (60 * 60, 12 * 60 * 60, 24 * 60 * 60, 2 * 24 * 60 * 60)
 PAIRING_WINDOW = 60
 PAIRING_MAX_FAILURES = 5
 MAX_BODY_BYTES = 256 * 1024
+HEADER_READ_TIMEOUT = 10
 # A slow upload must not hold one of the two upload slots indefinitely. The socket timeout
 # catches a stalled read; this deadline catches a client that keeps trickling bytes.
 BODY_READ_TIMEOUT = 30
@@ -4389,7 +4350,42 @@ def rotate_pairing_code():
         print(f"pairing_code={code}", flush=True)
 
 
+class RequestReader(io.RawIOBase):
+    """Apply one deadline across the request line and all header reads."""
+
+    def __init__(self, connection):
+        super().__init__()
+        self.connection = connection
+        self.deadline = time.monotonic() + HEADER_READ_TIMEOUT
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request headers timed out")
+            self.connection.settimeout(remaining)
+        return self.connection.recv_into(buffer)
+
+    def headers_finished(self):
+        self.deadline = None
+        self.connection.settimeout(BODY_READ_TIMEOUT)
+
+
 class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        self.rfile = io.BufferedReader(RequestReader(self.connection))
+
+    def parse_request(self):
+        try:
+            return super().parse_request()
+        finally:
+            self.rfile.raw.headers_finished()
+
     def log_message(self, *a):
         pass
 
@@ -5017,10 +5013,35 @@ class RemoteControlHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
     request_queue_size = 32
+    max_active_connections = 32
+
+    def __init__(self, *args, **kwargs):
+        self.active_connections = threading.BoundedSemaphore(self.max_active_connections)
+        super().__init__(*args, **kwargs)
+
+    def verify_request(self, request, client_address):
+        # Proxy routes still need their HTTP headers checked inside the handler.
+        return peer_allowed(client_address[0])
+
+    def process_request(self, request, client_address):
+        if not self.active_connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.active_connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.active_connections.release()
 
     def get_request(self):
         request, client_address = super().get_request()
-        # A stalled client must not pin a handler thread (or an upload slot) forever.
+        # The handler also applies absolute header and body deadlines.
         request.settimeout(BODY_READ_TIMEOUT)
         return request, client_address
 

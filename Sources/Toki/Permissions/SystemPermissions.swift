@@ -98,11 +98,9 @@ struct SetupFacts: Equatable {
     /// Terminals installed on this Mac that Toki types replies into, with where each one stands.
     var automation: [AutomationTarget] = []
     /// Relevant while Toki must inspect or type into another app's UI: a workspace editor for
-    /// navigation, Ghostty while Remote Control is mirroring a bare terminal through its AX text
-    /// area, or Terminal.app while Remote Control sends keystrokes through System Events.
+    /// navigation, or Ghostty while Remote Control mirrors a bare terminal through its AX text area.
     var workspaceAppRunning = false
     var ghosttyScreenCaptureNeeded = false
-    var terminalInputAccessibilityNeeded = false
     var accessibilityGranted = false
     /// True when the grant arrived after this process launched. The check can see it, but the
     /// AX connection this process already opened cannot, so the row offers the restart that
@@ -212,7 +210,7 @@ enum SetupChecklist {
                     isOptional: true
                 ))
             }
-        } else if isFirstRun || facts.workspaceAppRunning || facts.ghosttyScreenCaptureNeeded || facts.terminalInputAccessibilityNeeded {
+        } else if isFirstRun || facts.workspaceAppRunning || facts.ghosttyScreenCaptureNeeded {
             steps.append(accessibilityStep(facts))
         }
 
@@ -278,17 +276,6 @@ enum SetupChecklist {
     }
 
     private static func accessibilityDetail(_ facts: SetupFacts) -> String {
-        if facts.terminalInputAccessibilityNeeded {
-            var uses: [String] = []
-            if facts.workspaceAppRunning { uses.append("raise the right VS Code window") }
-            if facts.ghosttyScreenCaptureNeeded { uses.append("mirror a bare Ghostty terminal") }
-            uses.append("type Remote Control replies into Terminal")
-            if uses.count == 1 {
-                return "Used to type Remote Control replies into Terminal via System Events."
-            }
-            let head = uses.dropLast().joined(separator: ", ")
-            return "Used to \(head), and \(uses.last!)."
-        }
         if facts.workspaceAppRunning && facts.ghosttyScreenCaptureNeeded {
             return "Used to raise the right VS Code window and to mirror a bare Ghostty terminal in Remote Control."
         }
@@ -442,8 +429,6 @@ enum SetupChecklist {
         facts.workspaceAppRunning = SystemPermissions.isRunning(anyOf: workspaceApps)
         facts.ghosttyScreenCaptureNeeded = remoteControlRunning
             && SystemPermissions.isRunning(anyOf: [HostApp.ghostty.bundleID])
-        facts.terminalInputAccessibilityNeeded = remoteControlRunning
-            && SystemPermissions.isRunning(anyOf: [HostApp.terminal.bundleID])
         facts.remoteControlRunning = remoteControlRunning
         facts.launchAtLoginEnabled = LaunchAtLogin.isEnabled
         return facts

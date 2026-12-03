@@ -1567,12 +1567,20 @@ enum CLIRunner {
         let editor = ProcessInfo.processInfo.environment["VISUAL"]
             ?? ProcessInfo.processInfo.environment["EDITOR"]
             ?? "vi"
-        let original = (try? Data(contentsOf: URL(fileURLWithPath: ConfigLoader.path))) ?? Data("{\n  \"accounts\": []\n}\n".utf8)
+        let original: Data
+        do {
+            original = try Data(contentsOf: URL(fileURLWithPath: ConfigLoader.path))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            original = Data()
+        } catch {
+            return .failure(CLICommandFailure(command: req.commandName, code: "operation_failed", message: "Could not read config: \(error.localizedDescription)", exitCode: .operationFailed))
+        }
         let originalRev = ConfigDocument.revision(of: original)
+        let editorInput = original.isEmpty ? Data("{\n  \"accounts\": []\n}\n".utf8) : original
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("toki-config-edit-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: tempURL) }
         do {
-            try SecureStore.write(data: original, to: tempURL)
+            try SecureStore.write(data: editorInput, to: tempURL)
         } catch {
             return .failure(CLICommandFailure(command: req.commandName, code: "write_failed", message: error.localizedDescription, exitCode: .operationFailed))
         }
@@ -1591,12 +1599,16 @@ enum CLIRunner {
         guard let edited = try? Data(contentsOf: tempURL) else {
             return .failure(CLICommandFailure(command: req.commandName, code: "operation_failed", message: "Could not read edited config.", exitCode: .operationFailed))
         }
-        if edited == original {
+        if edited == editorInput {
             return .success(CLICommandOutput(command: req.commandName, source: "standalone", data: .object(["changed": .bool(false)]), text: "No changes made."))
         }
         do {
             let newRev = try ConfigLoader.saveValidatedRawData(edited, expectedRevision: originalRev)
-            if let resp = try? sendIPC(IPCRequest(method: "config.reload"), paths: paths, timeout: 2), resp.ok {
+            if !req.globals.standalone,
+               let handshake = try? sendIPC(IPCRequest(method: "handshake"), paths: paths, timeout: 2),
+               handshake.ok, let data = handshake.data,
+               validateEnvironmentOverrides(handshakeData: data, req: req) == nil,
+               let resp = try? sendIPC(IPCRequest(method: "config.reload"), paths: paths, timeout: 2), resp.ok {
                 return .success(CLICommandOutput(command: req.commandName, source: "app", data: .object(["changed": .bool(true), "revision": .string(newRev), "reloaded": .bool(true)]), text: "Saved and reloaded \(ConfigLoader.path)."))
             }
             return .success(CLICommandOutput(command: req.commandName, source: "standalone", data: .object(["changed": .bool(true), "revision": .string(newRev), "reloaded": .bool(false)]), text: "Saved \(ConfigLoader.path)."))

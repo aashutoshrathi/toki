@@ -337,7 +337,12 @@ struct AppPreferences: Codable, Equatable {
         // written by a newer build that knows more providers still loads here.
         let migratedPins = storedMode?.pinned ?? []
         menuBarPinnedProviders = try container.decodeIfPresent([String].self, forKey: .menuBarPinnedProviders)
-            .map { $0.compactMap(Provider.init(rawValue:)) }
+            .map { names in
+                var seen: Set<Provider> = []
+                return names.compactMap { name in
+                    name == "cursor" ? .grok : Provider(rawValue: name)
+                }.filter { seen.insert($0).inserted }
+            }
             ?? (migratedPins.isEmpty ? defaults.menuBarPinnedProviders : migratedPins)
         menuBarAccounts = try container.decodeIfPresent([String: String].self, forKey: .menuBarAccounts) ?? [:]
         quotaDisplayWindows = try container.decodeIfPresent([String: String].self, forKey: .quotaDisplayWindows) ?? [:]

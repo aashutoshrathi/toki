@@ -18,7 +18,8 @@ Follow a running agent from your phone and answer it: send a message, approve or
 2. iTerm2, addressed by tty through AppleScript, which does not steal focus or disturb the window you are looking at.
 3. Ghostty, addressed by tty through AppleScript. This focuses the selected surface.
 4. Rex, addressed by its `REX_BLOCK` id through the local `rex` CLI, which does not steal focus and needs no macOS Automation or Accessibility permission.
-5. Terminal.app, by selecting the tab with that tty and sending keystrokes through System Events.
+
+Bare Terminal.app tabs are read-only. Run the agent inside tmux in Terminal.app to reply from your phone.
 
 The text and the submitting Return are sent as two events with a short gap. Sent together, a TUI like Claude Code reads the trailing carriage return as part of the paste and inserts a newline instead of submitting.
 
