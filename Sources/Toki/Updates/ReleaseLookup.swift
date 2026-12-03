@@ -386,7 +386,7 @@ enum UpdateOperationStore {
                         records[index].message = "Switched to \(targetChannel.rawValue) channel."
                         records[index].updatedAt = now
                         changed = true
-                    } else if isOrphanedOwner && (records[index].status == "accepted" || isAppStartup || handoffEnded) {
+                    } else if isOrphanedOwner && (records[index].status == "accepted" || handoffEnded) {
                         records[index].status = "failed"
                         records[index].message = "Toki exited before completing the Homebrew cask switch to \(expectedCask)."
                         records[index].updatedAt = now
@@ -402,6 +402,7 @@ enum UpdateOperationStore {
                         records[index].updatedAt = now
                         changed = true
                     } else if let installFailureMessage,
+                              handoffEnded,
                               (failedOperationID == records[index].id
                                 || (failedOperationID == nil && normalizedFailedTarget == normalizedTarget)) {
                         records[index].status = "failed"
@@ -413,7 +414,7 @@ enum UpdateOperationStore {
                         records[index].message = "Toki exited before handing off the update to \(normalizedTarget)."
                         records[index].updatedAt = now
                         changed = true
-                    } else if isOrphanedOwner && (isAppStartup || handoffEnded) {
+                    } else if isOrphanedOwner && handoffEnded {
                         if !isAppStartup,
                            let onDisk = installedBundleVersion(records[index].targetAppPath),
                            UpdateChecker.normalizedVersion(onDisk) == normalizedTarget {

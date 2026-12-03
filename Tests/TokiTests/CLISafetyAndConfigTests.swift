@@ -299,6 +299,19 @@ final class CLISafetyAndConfigTests: XCTestCase {
         )
         XCTAssertEqual(UpdateOperationStore.record(id: "op-live-helper", at: opsURL)?.status, "in_progress")
 
+        // If the old app reopens while the helper is still running, startup must leave it in_progress.
+        UpdateOperationStore.reconcilePending(
+            currentVersion: "3.4.9",
+            installFailureMessage: "Toki did not start the expected update to 3.5.2.",
+            failedOperationID: "op-live-helper",
+            failedTargetVersion: "3.5.2",
+            isAppStartup: true,
+            isProcessAlive: { pid in pid == 999_992 },
+            installedBundleVersion: { _ in "3.4.9" },
+            at: opsURL
+        )
+        XCTAssertEqual(UpdateOperationStore.record(id: "op-live-helper", at: opsURL)?.status, "in_progress")
+
         // Helper exited after replacing bundle on disk with 3.5.2; poll from old 3.4.9 build waits for new app.
         UpdateOperationStore.reconcilePending(
             currentVersion: "3.4.9",
