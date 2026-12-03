@@ -109,10 +109,10 @@ Homebrew installs link `toki` automatically. For DMG or source builds, install t
 /Applications/Toki.app/Contents/MacOS/Toki cli install
 ```
 
-Install the built-in Toki Agent Skill for Claude Code, Codex, Cursor, OpenCode, Antigravity, and other compatible agents via [skills.sh](https://skills.sh/):
+Install the built-in Toki Agent Skill globally for Claude Code, Codex, Cursor, OpenCode, Antigravity, and other compatible agents via [skills.sh](https://skills.sh/):
 
 ```sh
-npx skills add aashutoshrathi/toki --skill toki
+npx skills add aashutoshrathi/toki --skill toki -g
 ```
 
 ## Documentation
