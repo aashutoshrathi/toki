@@ -539,18 +539,12 @@ struct SpendAnalyticsPanel: View {
 
     private func loadPiTotals() async {
         defer { isLoadingLocalTotals = false }
-        if store.snapshots.contains(where: { $0.provider == .pi }) {
-            piTotals = try? PiUsageClient.aggregate()
-        }
-        if store.snapshots.contains(where: { $0.provider == .openCode }) {
-            openCodeTotals = try? OpenCodeUsageClient.aggregate()
-        }
-        if store.snapshots.contains(where: { $0.provider == .sarvamCode }) {
-            sarvamCodeTotals = try? SarvamCodeUsageClient.aggregate()
-        }
-        if store.snapshots.contains(where: { $0.provider == .fx }) {
-            fxTotals = try? FxUsageClient.aggregate()
-        }
+        let providers = Set(store.snapshots.map(\.provider))
+        let report = await SpendReportService.loadLocalTotals(providers: providers)
+        piTotals = report.pi
+        openCodeTotals = report.openCode
+        sarvamCodeTotals = report.sarvam
+        fxTotals = report.fx
     }
 
     private var hasLocalCostProvider: Bool {
@@ -567,17 +561,7 @@ struct SpendAnalyticsPanel: View {
         }
     }
 
-    struct LocalSpendRow: Equatable {
-        let currencyCode: String
-        var today = 0.0
-        var week = 0.0
-        var month = 0.0
-        var allTime = 0.0
-        var todayTokens = 0.0
-        var weekTokens = 0.0
-        var monthTokens = 0.0
-        var allTimeTokens = 0.0
-    }
+    typealias LocalSpendRow = Toki.LocalSpendRow
 
     private var localSpendRows: [LocalSpendRow] {
         Self.spendRows(pi: piTotals, openCode: openCodeTotals, fx: fxTotals, sarvam: sarvamCodeTotals)
@@ -589,57 +573,7 @@ struct SpendAnalyticsPanel: View {
         fx: FxUsageClient.Totals?,
         sarvam: SarvamCodeUsageClient.Totals?
     ) -> [LocalSpendRow] {
-        var rows: [String: LocalSpendRow] = [:]
-        func add(_ amount: Double, currency: String, keyPath: WritableKeyPath<LocalSpendRow, Double>) {
-            var row = rows[currency] ?? LocalSpendRow(currencyCode: currency)
-            row[keyPath: keyPath] += amount
-            rows[currency] = row
-        }
-        func addUSD(costs: (Double, Double, Double, Double), tokens: (Double, Double, Double, Double)) {
-            add(costs.0, currency: "USD", keyPath: \.today)
-            add(costs.1, currency: "USD", keyPath: \.week)
-            add(costs.2, currency: "USD", keyPath: \.month)
-            add(costs.3, currency: "USD", keyPath: \.allTime)
-            add(tokens.0, currency: "USD", keyPath: \.todayTokens)
-            add(tokens.1, currency: "USD", keyPath: \.weekTokens)
-            add(tokens.2, currency: "USD", keyPath: \.monthTokens)
-            add(tokens.3, currency: "USD", keyPath: \.allTimeTokens)
-        }
-
-        if let pi {
-            addUSD(
-                costs: (pi.todayCost, pi.weekCost, pi.monthCost, pi.allTimeCost),
-                tokens: (pi.todayTokens, pi.weekTokens, pi.monthTokens, pi.allTimeTokens)
-            )
-        }
-        if let openCode {
-            addUSD(
-                costs: (openCode.todayCost, openCode.weekCost, openCode.monthCost, openCode.allTimeCost),
-                tokens: (openCode.todayTokens, openCode.weekTokens, openCode.monthTokens, openCode.allTimeTokens)
-            )
-        }
-        if let fx {
-            addUSD(
-                costs: (fx.todayCost, fx.weekCost, fx.monthCost, fx.allTimeCost),
-                tokens: (fx.todayTokens, fx.weekTokens, fx.monthTokens, fx.allTimeTokens)
-            )
-        }
-        if let sarvam {
-            for money in sarvam.todayCosts.sortedMoney { add(money.amount, currency: money.currencyCode, keyPath: \.today) }
-            for money in sarvam.weekCosts.sortedMoney { add(money.amount, currency: money.currencyCode, keyPath: \.week) }
-            for money in sarvam.monthCosts.sortedMoney { add(money.amount, currency: money.currencyCode, keyPath: \.month) }
-            for money in sarvam.allTimeCosts.sortedMoney { add(money.amount, currency: money.currencyCode, keyPath: \.allTime) }
-            let base = dominantCurrency(sarvam.allTimeCosts) ?? "USD"
-            add(Double(sarvam.todayTokens), currency: dominantCurrency(sarvam.todayCosts) ?? base, keyPath: \.todayTokens)
-            add(Double(sarvam.weekTokens), currency: dominantCurrency(sarvam.weekCosts) ?? base, keyPath: \.weekTokens)
-            add(Double(sarvam.monthTokens), currency: dominantCurrency(sarvam.monthCosts) ?? base, keyPath: \.monthTokens)
-            add(Double(sarvam.allTimeTokens), currency: base, keyPath: \.allTimeTokens)
-        }
-        return rows.values.sorted { $0.currencyCode < $1.currencyCode }
-    }
-
-    nonisolated private static func dominantCurrency(_ totals: MoneyTotals) -> String? {
-        totals.sortedMoney.max { $0.amount < $1.amount }?.currencyCode
+        SpendReportService.spendRows(pi: pi, openCode: openCode, fx: fx, sarvam: sarvam)
     }
 }
 

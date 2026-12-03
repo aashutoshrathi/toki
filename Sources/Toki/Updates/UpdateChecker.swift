@@ -72,15 +72,38 @@ final class UpdateChecker: ObservableObject {
 
     @Published private(set) var availableUpdate: AvailableUpdate?
     @Published private(set) var isInstalling = false
-    @Published private(set) var installError: String?
+    @Published private(set) var installError: String? {
+        didSet {
+            if let error = installError, let opID = activeOperationID, let url = activeOperationsURL {
+                UpdateOperationStore.markFailed(id: opID, message: error, at: url)
+                activeOperationID = nil
+            }
+        }
+    }
     @Published private(set) var isSwitchingCask = false
-    @Published private(set) var caskSwitchError: String?
+    @Published private(set) var caskSwitchError: String? {
+        didSet {
+            if let error = caskSwitchError, let opID = activeOperationID, let url = activeOperationsURL {
+                UpdateOperationStore.markFailed(id: opID, message: error, at: url)
+                activeOperationID = nil
+            }
+        }
+    }
     @Published private(set) var isChecking = false
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var checkMessage: String?
     @Published private(set) var channel: UpdateChannel
     @Published private(set) var automaticUpdatesEnabled: Bool
     @Published private(set) var completedUpdateVersion: String?
+
+    nonisolated static let updateChannelDefaultsKey = updateChannelKey
+    nonisolated static let automaticUpdatesDefaultsKey = automaticUpdatesEnabledKey
+
+    private var activeOperationID: String?
+    private var activeOperationsURL: URL?
+    private var isPreparingCLIOperation = false
+    private var reconciledFailureOperationID: String?
+    private var reconciledFailureTargetVersion: String?
 
     private let session: URLSession
     private let currentVersion: String
@@ -144,7 +167,214 @@ final class UpdateChecker: ObservableObject {
         pendingReconciliationFailed = reconcilePendingUpdate()
     }
 
+    var installedCaskName: String? {
+        brewInstall()?.cask
+    }
+
+    var isBrewManaged: Bool {
+        brewInstall() != nil
+    }
+
+    func reconcileUpdateOperations(at customURL: URL? = nil, isAppStartup: Bool = false) {
+        let targetURL = customURL ?? (try? RuntimeDirectory.resolve().operationsURL)
+        guard let targetURL else { return }
+        UpdateOperationStore.reconcilePending(
+            currentVersion: currentVersion,
+            installedCask: installedCaskName,
+            currentChannel: channel,
+            installFailureMessage: pendingReconciliationFailed ? installError : nil,
+            failedOperationID: reconciledFailureOperationID,
+            failedTargetVersion: reconciledFailureTargetVersion,
+            activeOperationID: activeOperationID,
+            isAppStartup: isAppStartup,
+            at: targetURL
+        )
+    }
+
+    private func markActiveOperationInProgress(
+        message: String,
+        handoffPID: Int32? = nil,
+        targetAppPath: String? = nil
+    ) {
+        guard let opID = activeOperationID, let url = activeOperationsURL else { return }
+        UpdateOperationStore.markInProgress(
+            id: opID,
+            message: message,
+            handoffPID: handoffPID,
+            targetAppPath: targetAppPath,
+            at: url
+        )
+    }
+
+    func startInstallFromCLI(expectedVersion: String?, operationsURL: URL) async -> Result<UpdateOperationRecord, CLICommandFailure> {
+        guard !isInstalling, !isSwitchingCask, !isPreparingCLIOperation, activeOperationID == nil else {
+            return .failure(CLICommandFailure(
+                command: "update install",
+                source: "app",
+                code: "busy",
+                message: "Another update or channel switch is already in progress.",
+                exitCode: .preconditionFailed
+            ))
+        }
+        isPreparingCLIOperation = true
+        defer { isPreparingCLIOperation = false }
+        let startingChannel = channel
+        let startingChannelGeneration = channelGeneration
+        let check: ObservationalUpdateCheck
+        do {
+            check = try await ReleaseLookup.check(
+                channel: startingChannel,
+                currentVersion: currentVersion,
+                session: session,
+                mockVersion: mockVersion
+            )
+        } catch {
+            return .failure(CLICommandFailure(
+                command: "update install",
+                source: "app",
+                code: "provider_unavailable",
+                message: error.localizedDescription,
+                exitCode: .operationFailed
+            ))
+        }
+        guard !isInstalling, !isSwitchingCask, activeOperationID == nil else {
+            return .failure(CLICommandFailure(
+                command: "update install",
+                source: "app",
+                code: "busy",
+                message: "Another update or channel switch is already in progress.",
+                exitCode: .preconditionFailed
+            ))
+        }
+        guard channel == startingChannel, channelGeneration == startingChannelGeneration else {
+            return .failure(CLICommandFailure(
+                command: "update install",
+                source: "app",
+                code: "stale_target",
+                message: "Update channel changed while checking releases. Retry `toki update install`.",
+                exitCode: .preconditionFailed
+            ))
+        }
+        guard let update = check.availableUpdate else {
+            return .failure(CLICommandFailure(
+                command: "update install",
+                source: "app",
+                code: "up_to_date",
+                message: check.message,
+                exitCode: .ok
+            ))
+        }
+        if let expectedVersion {
+            let normalizedExpected = Self.normalizedVersion(expectedVersion)
+            guard normalizedExpected == Self.normalizedVersion(update.version) else {
+                return .failure(CLICommandFailure(
+                    command: "update install",
+                    source: "app",
+                    code: "stale_target",
+                    message: "Requested version \(normalizedExpected) does not match available release \(update.version).",
+                    exitCode: .preconditionFailed
+                ))
+            }
+        }
+        if let install = brewInstall(), !BrewCask.canDeliver(cask: install.cask, isPrerelease: update.isPrerelease) {
+            return .failure(CLICommandFailure(
+                command: "update install",
+                source: "app",
+                code: "channel_mismatch",
+                message: "Beta builds ship in the \(BrewCask.betaCask) cask. Run `toki update channel set beta --yes` first.",
+                exitCode: .preconditionFailed
+            ))
+        }
+
+        let now = CLIDateFormatter.iso8601UTC(Date())
+        let opID = UUID().uuidString.lowercased()
+        let record = UpdateOperationRecord(
+            id: opID,
+            kind: "install",
+            fromVersion: currentVersion,
+            targetVersion: update.version,
+            targetChannel: channel.rawValue,
+            status: "accepted",
+            message: "Installing Toki \(update.version); app will restart when ready.",
+            createdAt: now,
+            updatedAt: now,
+            ownerPID: ProcessInfo.processInfo.processIdentifier
+        )
+        guard UpdateOperationStore.save(record, at: operationsURL) else {
+            return .failure(CLICommandFailure(
+                command: "update install",
+                source: "app",
+                code: "write_failed",
+                message: "Could not persist update operation state before starting install.",
+                exitCode: .operationFailed
+            ))
+        }
+        isInstalling = true
+        installError = nil
+        activeOperationID = opID
+        activeOperationsURL = operationsURL
+        availableUpdate = update
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            self?.beginInstall(update, automatic: false, alreadyReserved: true)
+        }
+        return .success(record)
+    }
+
+    func setChannelFromCLI(_ newChannel: UpdateChannel, operationsURL: URL) -> Result<UpdateOperationRecord?, CLICommandFailure> {
+        guard !isInstalling, !isSwitchingCask, !isPreparingCLIOperation, activeOperationID == nil else {
+            return .failure(CLICommandFailure(
+                command: "update channel set",
+                source: "app",
+                code: "busy",
+                message: "Another update or channel switch is already in progress.",
+                exitCode: .preconditionFailed
+            ))
+        }
+        if newChannel == channel {
+            return .success(nil)
+        }
+        let targetCask = BrewCask.cask(for: newChannel)
+        if let install = brewInstall(), install.cask != targetCask {
+            let now = CLIDateFormatter.iso8601UTC(Date())
+            let opID = UUID().uuidString.lowercased()
+            let record = UpdateOperationRecord(
+                id: opID,
+                kind: "cask_switch",
+                fromVersion: currentVersion,
+                targetVersion: nil,
+                targetChannel: newChannel.rawValue,
+                status: "accepted",
+                message: "Switching Homebrew cask from \(install.cask) to \(targetCask).",
+                createdAt: now,
+                updatedAt: now,
+                ownerPID: ProcessInfo.processInfo.processIdentifier
+            )
+            guard UpdateOperationStore.save(record, at: operationsURL) else {
+                return .failure(CLICommandFailure(
+                    command: "update channel set",
+                    source: "app",
+                    code: "write_failed",
+                    message: "Could not persist cask-switch operation state before starting switch.",
+                    exitCode: .operationFailed
+                ))
+            }
+            isSwitchingCask = true
+            caskSwitchError = nil
+            activeOperationID = opID
+            activeOperationsURL = operationsURL
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                self?.setChannel(newChannel, alreadyReserved: true)
+            }
+            return .success(record)
+        }
+        setChannel(newChannel)
+        return .success(nil)
+    }
+
     func startAutomaticChecks() {
+        reconcileUpdateOperations(isAppStartup: true)
         deliverCompletionNotificationIfNeeded()
         adoptChannelOfInstalledCask()
         if mockVersion != nil {
@@ -186,8 +416,16 @@ final class UpdateChecker: ObservableObject {
     /// Switching channels re-checks immediately: the point of opting into beta is to get the
     /// prerelease now, not at the next five-minute tick. The stale offer is cleared first so a
     /// beta banner can't linger after switching back to stable.
-    func setChannel(_ newChannel: UpdateChannel) {
-        guard newChannel != channel, !isSwitchingCask, !isInstalling else { return }
+    func setChannel(_ newChannel: UpdateChannel, alreadyReserved: Bool = false) {
+        if !alreadyReserved {
+            guard newChannel != channel, !isSwitchingCask, !isInstalling, !isPreparingCLIOperation else { return }
+        } else {
+            guard newChannel != channel else {
+                isSwitchingCask = false
+                activeOperationID = nil
+                return
+            }
+        }
         channelGeneration += 1
         storeChannel(newChannel)
         availableUpdate = nil
@@ -197,6 +435,8 @@ final class UpdateChecker: ObservableObject {
         // the install too or the two silently disagree.
         let target = BrewCask.cask(for: newChannel)
         guard let install = brewInstall(), install.cask != target else {
+            isSwitchingCask = false
+            activeOperationID = nil
             checkNow()
             return
         }
@@ -264,10 +504,11 @@ final class UpdateChecker: ObservableObject {
         }
         isSwitchingCask = false
         // The bundle on disk is a different build now, so the running process is stale.
-        if !relaunchAfterBrewChange() {
+        guard let relaunchPID = relaunchAfterBrewChange() else {
             caskSwitchError = "Switched to the \(target) cask. Reopen Toki to finish."
             return
         }
+        markActiveOperationInProgress(message: "Switched to the \(target) cask; relaunching Toki.", handoffPID: relaunchPID)
         NSApp.terminate(nil)
     }
 
@@ -379,8 +620,10 @@ final class UpdateChecker: ObservableObject {
         beginInstall(availableUpdate, automatic: false)
     }
 
-    private func beginInstall(_ update: AvailableUpdate, automatic: Bool) {
-        guard !isInstalling, !isSwitchingCask else { return }
+    private func beginInstall(_ update: AvailableUpdate, automatic: Bool, alreadyReserved: Bool = false) {
+        if !alreadyReserved {
+            guard !isInstalling, !isSwitchingCask else { return }
+        }
         isInstalling = true
         installError = nil
         if automatic {
@@ -388,9 +631,11 @@ final class UpdateChecker: ObservableObject {
         }
         if let installHandler {
             persistPendingUpdate(target: update.version)
+            markActiveOperationInProgress(message: "Installing Toki \(update.version).")
             Task {
                 do {
                     try await installHandler(update)
+                    activeOperationID = nil
                     isInstalling = false
                 } catch {
                     clearPendingUpdate()
@@ -410,7 +655,12 @@ final class UpdateChecker: ObservableObject {
                     expectedDigest: update.digest
                 )
                 persistPendingUpdate(target: update.version)
-                try UpdateInstaller.launchHelper(for: prepared)
+                let helperPID = try UpdateInstaller.launchHelper(for: prepared)
+                markActiveOperationInProgress(
+                    message: "Handed off Toki \(update.version) to updater; restarting.",
+                    handoffPID: helperPID,
+                    targetAppPath: prepared.targetAppURL.path
+                )
                 NSApp.terminate(nil)
             } catch {
                 clearPendingUpdate()
@@ -487,13 +737,18 @@ final class UpdateChecker: ObservableObject {
         }
 
         persistPendingUpdate(target: update.version)
-        guard relaunchAfterBrewChange() else {
+        guard let relaunchPID = relaunchAfterBrewChange() else {
             // The upgrade landed but relaunching failed; keep the app up rather than
             // close it, and tell the user how to get the new build running.
             installError = "Toki was updated but couldn't relaunch. Reopen Toki to finish."
             isInstalling = false
             return
         }
+        markActiveOperationInProgress(
+            message: "Upgraded Homebrew cask to \(update.version); relaunching Toki.",
+            handoffPID: relaunchPID,
+            targetAppPath: UpdateInstaller.installedAppURL().path
+        )
         NSApp.terminate(nil)
     }
 
@@ -525,7 +780,7 @@ final class UpdateChecker: ObservableObject {
     /// `/bin/sh`, not Toki's own binary, because a channel switch can install an older
     /// build that need not understand a private flag. It has to outlive this process:
     /// `open` fired any earlier is routed back to the running instance.
-    private func relaunchAfterBrewChange() -> Bool {
+    private func relaunchAfterBrewChange() -> Int32? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [
@@ -537,32 +792,41 @@ final class UpdateChecker: ObservableObject {
         ]
         do {
             try process.run()
-            return true
+            return process.processIdentifier
         } catch {
             DiagnosticLogger.shared.record(.error, component: "updater", code: "brew_relaunch_failed", detail: diagnosticErrorDetail(error))
-            return false
+            return nil
         }
     }
 
     private func persistPendingUpdate(target: String) {
         defaults.set(Self.normalizedVersion(currentVersion), forKey: pendingUpdateFromVersionKey)
         defaults.set(Self.normalizedVersion(target), forKey: pendingUpdateTargetVersionKey)
+        if let activeOperationID {
+            defaults.set(activeOperationID, forKey: pendingUpdateOperationIDKey)
+        } else {
+            defaults.removeObject(forKey: pendingUpdateOperationIDKey)
+        }
     }
 
     private func clearPendingUpdate() {
         defaults.removeObject(forKey: pendingUpdateFromVersionKey)
         defaults.removeObject(forKey: pendingUpdateTargetVersionKey)
+        defaults.removeObject(forKey: pendingUpdateOperationIDKey)
     }
 
     private func reconcilePendingUpdate() -> Bool {
         guard let from = defaults.string(forKey: pendingUpdateFromVersionKey),
               let target = defaults.string(forKey: pendingUpdateTargetVersionKey) else { return false }
+        let pendingOpID = defaults.string(forKey: pendingUpdateOperationIDKey)
         clearPendingUpdate()
         let normalizedCurrent = Self.normalizedVersion(currentVersion)
         let normalizedFrom = Self.normalizedVersion(from)
         let normalizedTarget = Self.normalizedVersion(target)
         guard normalizedCurrent == normalizedTarget,
               Self.isNewerVersion(normalizedTarget, than: normalizedFrom) else {
+            reconciledFailureOperationID = pendingOpID
+            reconciledFailureTargetVersion = normalizedTarget
             installError = "Toki did not start the expected update to \(normalizedTarget). Try Update again."
             return true
         }
@@ -918,6 +1182,7 @@ private let automaticUpdatesEnabledKey = "automaticUpdatesEnabled"
 private let attemptedUpdateVersionKey = "attemptedUpdateVersion"
 private let pendingUpdateFromVersionKey = "pendingUpdateFromVersion"
 private let pendingUpdateTargetVersionKey = "pendingUpdateTargetVersion"
+private let pendingUpdateOperationIDKey = "pendingUpdateOperationID"
 private let completedUpdateVersionKey = "completedUpdateVersion"
 private let completedNotificationVersionKey = "completedUpdateNotificationVersion"
 private let updateCheckInterval: TimeInterval = 5 * 60

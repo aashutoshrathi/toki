@@ -20,7 +20,8 @@ enum UsageFetcher {
         state: UsageState,
         previousSnapshots: [AccountSnapshot],
         minimumRefreshInterval: TimeInterval?,
-        allowsKeychain: Bool = true
+        allowsKeychain: Bool = true,
+        allowsKeyCommands: Bool = true
     ) async -> UsageFetchResponse {
         let accounts = accountsIncludingAutoDetected(config.accounts)
         // uniquingKeysWith (not uniqueKeysWithValues) so duplicate account ids never trap.
@@ -47,7 +48,8 @@ enum UsageFetcher {
                             lastCalledAt: state.apiLastCalledAt,
                             now: fetchedAt,
                             minimumRefreshInterval: minimumRefreshInterval,
-                            allowsKeychain: allowsKeychain
+                            allowsKeychain: allowsKeychain,
+                            allowsKeyCommands: allowsKeyCommands
                         )
                     )
                 }
@@ -195,7 +197,8 @@ enum UsageFetcher {
         lastCalledAt: [String: Date],
         now: Date,
         minimumRefreshInterval: TimeInterval?,
-        allowsKeychain: Bool
+        allowsKeychain: Bool,
+        allowsKeyCommands: Bool
     ) async -> AccountFetchResult {
         let cacheKey = apiCacheKey(for: account)
         if let cacheKey,
@@ -218,7 +221,8 @@ enum UsageFetcher {
                 snapshots = try await ClaudeCodeUsageClient(
                     account: account,
                     labels: config.accountLabels ?? [],
-                    allowsKeychain: allowsKeychain
+                    allowsKeychain: allowsKeychain,
+                    allowsKeyCommands: allowsKeyCommands
                 ).snapshots()
             case .chatgpt, .claude, .manual:
                 snapshots = [consumerSnapshot(for: account, state: state)]
@@ -246,11 +250,11 @@ enum UsageFetcher {
             case .sarvamCode:
                 snapshots = [try await SarvamCodeUsageClient(account: account).snapshot()]
             case .openai:
-                snapshots = [try await OpenAIUsageClient(account: account).snapshot()]
+                snapshots = [try await OpenAIUsageClient(account: account, allowsKeyCommands: allowsKeyCommands).snapshot()]
             case .codex:
-                snapshots = [try await CodexUsageClient(account: account).snapshot()]
+                snapshots = [try await CodexUsageClient(account: account, allowsKeychain: allowsKeychain, allowsKeyCommands: allowsKeyCommands).snapshot()]
             case .anthropic:
-                snapshots = [try await AnthropicUsageClient(account: account).snapshot()]
+                snapshots = [try await AnthropicUsageClient(account: account, allowsKeyCommands: allowsKeyCommands).snapshot()]
             }
             if containsRateLimit(snapshots),
                let previous = previousSnapshots(for: account, previousByID: previousByID) {
@@ -280,6 +284,8 @@ enum UsageFetcher {
         } catch is ClaudeSignInExpiredError {
             recordFetchFailure(account, code: "sign_in_expired", detail: "")
             return AccountFetchResult(snapshots: [expiredSnapshot(for: account)], apiCallKeys: [])
+        } catch let error as CredentialAccessRestrictedError {
+            return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: [])
         } catch let error as HTTPStatusError where error.statusCode == 429 {
             recordFetchFailure(account, code: "rate_limited", detail: diagnosticErrorDetail(error))
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {

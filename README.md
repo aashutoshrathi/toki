@@ -101,10 +101,25 @@ swift run Toki                # run in place
 scripts/install-app.sh        # build a bundle and install to ~/Applications
 ```
 
+### CLI & Agent Skill
+
+Homebrew installs link `toki` automatically. For DMG or source builds, install the CLI link with:
+
+```sh
+/Applications/Toki.app/Contents/MacOS/Toki cli install
+```
+
+Install the built-in Toki Agent Skill globally for Claude Code, Codex, Cursor, OpenCode, Antigravity, and other compatible agents via [skills.sh](https://skills.sh/):
+
+```sh
+npx skills add aashutoshrathi/toki --skill toki -g
+```
+
 ## Documentation
 
 | | |
 |---|---|
+| [CLI & Agent Skill](docs/cli.md) | `toki` CLI commands, `--json` contract, single-instance IPC, and Agent Skill (`skills/toki`) |
 | [Configuration](docs/configuration.md) | Config file, accounts, labels, refresh cadence, state |
 | [Providers](docs/providers.md) | Claude Code, Codex, Grok Build, Pi, Sarvam Code, OpenCode, fx, and the detection-only ones |
 | [Features](docs/features.md) | Agents, Remote Control, heatmap, widgets, quota rings, notch mode, insights, notifications, updates |

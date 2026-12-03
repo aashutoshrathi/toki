@@ -17,6 +17,7 @@ cask "toki" do
   depends_on macos: :sonoma
 
   app "Toki.app"
+  binary "#{appdir}/Toki.app/Contents/MacOS/Toki", target: "toki"
 
   # Homebrew checks the incoming cask's declarations, so both sides must declare the
   # conflict for the mutual exclusion to hold in both install directions.

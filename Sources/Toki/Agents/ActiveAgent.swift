@@ -837,24 +837,43 @@ enum ActiveAgentScanner {
     }
 }
 
+enum AgentTerminateOutcome: String, Sendable {
+    case signalSent = "signal_sent"
+    case staleTarget = "stale_target"
+    case notAProcess = "not_a_process"
+    case signalFailed = "signal_failed"
+}
+
 @MainActor
 enum ActiveAgentTerminator {
     // SIGTERM, not SIGKILL, so the agent can exit cleanly. The PID is re-checked first:
     // macOS reuses PIDs and the confirmation dialog can sit open for a while.
-    static func terminate(_ agent: ActiveAgent) {
+    @discardableResult
+    static func terminate(_ agent: ActiveAgent) -> AgentTerminateOutcome {
         // A thread-store row is a conversation inside a running editor, not a process of its own;
         // the only PID behind it is the editor's, and that must never be the one we signal.
         guard agent.canTerminate else {
             DiagnosticLogger.shared.record(.warning, component: "agents", code: "terminate_not_a_process")
-            return
+            return .notAProcess
         }
-        let currentCommand = Shell.output("/bin/ps", ["-p", String(agent.processID), "-o", "command="])?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard currentCommand == agent.command else {
+        guard let output = Shell.output("/bin/ps", ["-p", String(agent.processID), "-o", "uid=,command="])?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !output.isEmpty else {
             DiagnosticLogger.shared.record(.warning, component: "agents", code: "terminate_stale_pid")
-            return
+            return .staleTarget
         }
-        kill(agent.processID, SIGTERM)
+        let parts = output.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+        guard parts.count == 2,
+              let uid = uid_t(parts[0]),
+              uid == geteuid(),
+              String(parts[1]).trimmingCharacters(in: .whitespaces) == agent.command else {
+            DiagnosticLogger.shared.record(.warning, component: "agents", code: "terminate_stale_pid")
+            return .staleTarget
+        }
+        if kill(agent.processID, SIGTERM) == 0 {
+            return .signalSent
+        }
+        return errno == ESRCH ? .staleTarget : .signalFailed
     }
 }
 

@@ -65,10 +65,10 @@ enum CodexBinaryResolver {
     // Production entry: probe through the same login shell and search path the launch uses, gather
     // the app-bundle candidates (NSWorkspace on the main actor), then run the pure ladder - so the
     // probe and the invocation can never disagree about what `codex` resolves to.
-    static func resolve() async throws -> CodexBinary? {
+    static func resolve(loadLoginProfile: Bool = true) async throws -> CodexBinary? {
         let candidates = await bundleCandidateDirectories()
         return try resolve(
-            pathProbe: shellPathProbe,
+            pathProbe: { try probeCodexOnPath("\(agentCommandSearchPath):$PATH", loadLoginProfile: loadLoginProfile) },
             candidates: candidates,
             isExecutable: isRegularExecutable
         )

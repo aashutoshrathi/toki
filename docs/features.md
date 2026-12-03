@@ -119,6 +119,12 @@ Local network is the one Toki cannot bring forward: macOS asks for it when the s
 answers a device, so the checklist explains when to expect it rather than offering a button that
 could not do anything.
 
+## CLI and Agent Skill
+
+The `toki` CLI talks to the running menu-bar app over a private Unix socket (`~/.toki/run/toki.sock`) instead of launching a second GUI process, and falls back to standalone mode when the app is closed. Every command supports `--json` with deterministic exit codes and safety guards (`--dry-run`, `--yes`), covering quotas, reset windows and credits, active agents, daily and spend analytics, Remote Control, configuration, updates, and UI focus (`toki open`, `toki highlight`).
+
+Toki also ships a default Agent Skill at `skills/toki/SKILL.md`, installable globally via `npx skills add aashutoshrathi/toki --skill toki -g`. See [Toki CLI](cli.md).
+
 On a fresh install Toki no longer reads Claude Code's sign-in out of the Keychain until the
 checklist's Keychain row is used, so opening the menu for the first time raises no dialog. A Mac
 that already has accounts connected is past that point and keeps picking up new sign-ins
