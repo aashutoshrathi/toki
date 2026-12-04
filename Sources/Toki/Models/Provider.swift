@@ -11,7 +11,6 @@ enum Provider: String, Codable, Sendable {
     case openCode
     case grok
     case pi
-    case cursor
     case antigravity
     case fx
     case sarvamCode
@@ -28,9 +27,8 @@ enum Provider: String, Codable, Sendable {
         case .claudeCode: return "Claude Code"
         case .copilot: return "Copilot"
         case .openCode: return "OpenCode"
-        case .grok: return "Grok"
+        case .grok: return "Grok Build"
         case .pi: return "Pi"
-        case .cursor: return "Cursor"
         case .antigravity: return "Antigravity"
         case .fx: return "fx"
         case .sarvamCode: return "Sarvam Code"
@@ -42,7 +40,7 @@ enum Provider: String, Codable, Sendable {
     var isConsumerTracked: Bool {
         switch self {
         case .chatgpt, .claude, .manual: return true
-        case .openai, .codex, .anthropic, .claudeCode, .copilot, .openCode, .grok, .pi, .cursor, .antigravity, .fx, .sarvamCode, .zed: return false
+        case .openai, .codex, .anthropic, .claudeCode, .copilot, .openCode, .grok, .pi, .antigravity, .fx, .sarvamCode, .zed: return false
         }
     }
 

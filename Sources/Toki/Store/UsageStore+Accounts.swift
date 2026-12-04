@@ -1,6 +1,186 @@
 import Foundation
 
+struct ResetRedeemPlan: Sendable {
+    let accountID: String
+    let accountName: String
+    let provider: Provider
+    let grantID: String?
+    let grantTitle: String
+    let clears: [String]
+    let expiry: Date?
+    let eligible: Bool
+    let reason: String?
+}
+
+struct ResetRedeemOutcome: Sendable {
+    let accountID: String
+    let accountName: String
+    let provider: Provider
+    let grantID: String?
+    let outcome: String
+    let spent: Bool
+    let detail: String
+    let verifiedAt: Date
+}
+
 extension UsageStore {
+    func planResetRedeem(accountID: String, creditID: String?, selectNext: Bool) -> Result<ResetRedeemPlan, CLICommandFailure> {
+        guard let snapshot = snapshots.first(where: { $0.id == accountID }) else {
+            return .failure(CLICommandFailure(
+                command: "resets redeem",
+                source: "app",
+                code: "account_not_found",
+                message: "No account found with id `\(accountID)`.",
+                exitCode: .notFound
+            ))
+        }
+        guard snapshot.provider == .codex || snapshot.provider == .claudeCode else {
+            return .failure(CLICommandFailure(
+                command: "resets redeem",
+                source: "app",
+                code: "unsupported_provider_capability",
+                message: "Provider `\(CLIProviderSlug.slug(for: snapshot.provider))` does not support reset credits.",
+                exitCode: .notFound
+            ))
+        }
+        let grants = snapshot.allResetGrants
+        guard !grants.isEmpty else {
+            return .failure(CLICommandFailure(
+                command: "resets redeem",
+                source: "app",
+                code: "grant_ineligible",
+                message: "Account `\(accountID)` has no available reset credits.",
+                exitCode: .preconditionFailed
+            ))
+        }
+        let chosen: ResetGrantItem
+        if let creditID {
+            guard let exact = grants.first(where: { $0.id == creditID || $0.redemptionID == creditID }) else {
+                return .failure(CLICommandFailure(
+                    command: "resets redeem",
+                    source: "app",
+                    code: "grant_not_found",
+                    message: "No reset grant `\(creditID)` found on account `\(accountID)`.",
+                    exitCode: .notFound
+                ))
+            }
+            chosen = exact
+        } else if selectNext {
+            guard let next = grants.first(where: { $0.isNext }) ?? grants.first else {
+                return .failure(CLICommandFailure(
+                    command: "resets redeem",
+                    source: "app",
+                    code: "grant_ineligible",
+                    message: "No active reset grant available on account `\(accountID)`.",
+                    exitCode: .preconditionFailed
+                ))
+            }
+            chosen = next
+        } else {
+            return .failure(CLICommandFailure(
+                command: "resets redeem",
+                source: "app",
+                code: "invalid_arguments",
+                message: "Specify either `--grant <id>` or `--next`.",
+                exitCode: .invalidArguments
+            ))
+        }
+
+        let eligible = canRedeemCodexReset(snapshot) && chosen.isNext && !(chosen.requiresLimit && !chosen.atLimit) && !resettingAccountIDs.contains(snapshot.id)
+        let reason: String?
+        if resettingAccountIDs.contains(snapshot.id) {
+            reason = "A reset is already in progress for this account."
+        } else if !chosen.isNext {
+            reason = "Grant is queued behind the active reset."
+        } else if chosen.requiresLimit && !chosen.atLimit {
+            reason = "Grant requires reaching the rate limit first."
+        } else if !canRedeemCodexReset(snapshot) {
+            reason = "Account is currently ineligible to redeem a reset."
+        } else {
+            reason = nil
+        }
+
+        return .success(ResetRedeemPlan(
+            accountID: snapshot.id,
+            accountName: snapshot.name,
+            provider: snapshot.provider,
+            grantID: chosen.redemptionID ?? chosen.id,
+            grantTitle: chosen.title,
+            clears: chosen.clears,
+            expiry: chosen.expiry,
+            eligible: eligible,
+            reason: reason
+        ))
+    }
+
+    func redeemResetCreditAsync(accountID: String, creditID: String?, selectNext: Bool) async -> Result<ResetRedeemOutcome, CLICommandFailure> {
+        let planResult = planResetRedeem(accountID: accountID, creditID: creditID, selectNext: selectNext)
+        let plan: ResetRedeemPlan
+        switch planResult {
+        case .failure(let failure): return .failure(failure)
+        case .success(let value): plan = value
+        }
+        guard plan.eligible else {
+            return .failure(CLICommandFailure(
+                command: "resets redeem",
+                source: "app",
+                code: resettingAccountIDs.contains(accountID) ? "busy" : "grant_ineligible",
+                message: plan.reason ?? "Reset grant cannot be redeemed right now.",
+                exitCode: .preconditionFailed
+            ))
+        }
+        guard let snapshot = snapshots.first(where: { $0.id == accountID }) else {
+            return .failure(CLICommandFailure(
+                command: "resets redeem",
+                source: "app",
+                code: "stale_target",
+                message: "Account `\(accountID)` is no longer present.",
+                exitCode: .preconditionFailed
+            ))
+        }
+        let targetCreditID: String? = creditID != nil ? plan.grantID : nil
+        return await withCheckedContinuation { continuation in
+            let started = startResetRedeem(snapshot: snapshot, creditID: targetCreditID, condition: nil) { result in
+                let now = Date()
+                switch result {
+                case .success(let redeemed):
+                    let spent = !resetOutcomeSpentNothing(redeemed.outcome)
+                    let isClaude = snapshot.provider == .claudeCode
+                    let detail = isClaude
+                        ? self.claudeResetOutcomeDescription(redeemed.outcome)
+                        : self.resetOutcomeDescription(redeemed.outcome)
+                    continuation.resume(returning: .success(ResetRedeemOutcome(
+                        accountID: snapshot.id,
+                        accountName: snapshot.name,
+                        provider: snapshot.provider,
+                        grantID: redeemed.creditID ?? plan.grantID,
+                        outcome: redeemed.outcome,
+                        spent: spent,
+                        detail: detail,
+                        verifiedAt: now
+                    )))
+                case .failure(let error):
+                    continuation.resume(returning: .failure(CLICommandFailure(
+                        command: "resets redeem",
+                        source: "app",
+                        code: "provider_unavailable",
+                        message: error.localizedDescription,
+                        exitCode: .operationFailed
+                    )))
+                }
+            }
+            if !started {
+                continuation.resume(returning: .failure(CLICommandFailure(
+                    command: "resets redeem",
+                    source: "app",
+                    code: "busy",
+                    message: "Reset redemption could not be started right now.",
+                    exitCode: .preconditionFailed
+                )))
+            }
+        }
+    }
+
     func adjustUsage(accountID: String, delta: Double) {
         guard let account = config?.accounts.first(where: { $0.id == accountID }), account.provider.isConsumerTracked else {
             return

@@ -5,7 +5,7 @@
 - macOS 14 or newer
 - Swift 6 toolchain
 
-Providers are optional — Toki shows what is installed and authenticated. Claude Code plus `claude-swap` covers multi-account Claude workflows; Codex, Pi, Sarvam Code, OpenCode, Copilot CLI, Antigravity CLI, and Grok CLI are each picked up when present.
+Providers are optional — Toki shows what is installed and authenticated. Claude Code plus `claude-swap` covers multi-account Claude workflows; Codex, Pi, Sarvam Code, OpenCode, Copilot CLI, Antigravity CLI, and Grok Build (`grok`/`agent` unified CLI 2.0.6+) are each picked up when present.
 
 ## Building
 

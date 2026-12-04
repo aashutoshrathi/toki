@@ -43,7 +43,7 @@ private struct TokiTimelineProvider: TimelineProvider {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             if var snapshot = try? decoder.decode(WidgetDataSnapshot.self, from: data) {
-                snapshot.entries.removeAll { $0.provider == "gemini" }
+                snapshot.entries.removeAll { $0.provider == "gemini" || $0.provider == "cursor" }
                 return snapshot
             }
         }
@@ -472,7 +472,6 @@ private struct ProviderGlyph: View {
         case "openCode": return "opencode-logo"
         case "grok": return "grok-logo"
         case "pi": return "pi-logo"
-        case "cursor": return "cursor-logo"
         case "antigravity": return "antigravity-logo"
         case "fx": return "fx-logo"
         case "sarvamCode": return "sarvam-code-logo"

@@ -158,7 +158,8 @@ enum UpdateInstaller {
         }
     }
 
-    static func launchHelper(for update: PreparedUpdate) throws {
+    @discardableResult
+    static func launchHelper(for update: PreparedUpdate) throws -> Int32 {
         guard let executable = Bundle.main.executableURL else {
             throw LocalizedErrorMessage("Toki could not locate its update helper.")
         }
@@ -172,6 +173,7 @@ enum UpdateInstaller {
             String(ProcessInfo.processInfo.processIdentifier)
         ]
         try process.run()
+        return process.processIdentifier
     }
 
     /// Classifies the command line before any filesystem work. A malformed helper invocation
@@ -295,23 +297,33 @@ enum UpdateInstaller {
     }
 
     static func runHelper(_ request: HelperRequest) -> Bool {
-        guard waitForParentExit(pid: request.parentPID, timeout: 60) else {
-            fputs("Toki update failed: the previous app did not exit.\n", stderr)
+        func fail(_ message: String) -> Bool {
+            if let opsURL = try? RuntimeDirectory.resolve().operationsURL {
+                UpdateOperationStore.markFailedForHandoff(
+                    parentPID: request.parentPID,
+                    targetVersion: request.expectedVersion,
+                    message: message,
+                    at: opsURL
+                )
+            }
+            fputs("Toki update failed: \(message)\n", stderr)
             return false
+        }
+
+        guard waitForParentExit(pid: request.parentPID, timeout: 60) else {
+            return fail("the previous app did not exit.")
         }
         // The staging path was resolved when the helper started. If it now resolves somewhere
         // else, a symlink was swapped in while the parent was exiting; refuse the swap.
         let stagedApp = request.stagedAppURL.resolvingSymlinksInPath()
         guard stagedApp == request.stagedAppURL, !isSymlink(stagedApp) else {
-            fputs("Toki update failed: the staged update moved during installation.\n", stderr)
-            return false
+            return fail("the staged update moved during installation.")
         }
         let targetApp = request.targetAppURL
         let targetParent = targetApp.deletingLastPathComponent()
         guard let stagedIdentity = identity(of: stagedApp),
               let targetParentIdentity = identity(of: targetParent) else {
-            fputs("Toki update failed: the staged update or its destination disappeared.\n", stderr)
-            return false
+            return fail("the staged update or its destination disappeared.")
         }
         do {
             // Re-verify the copied bundle immediately before the swap. `prepare` verified the
@@ -320,16 +332,14 @@ enum UpdateInstaller {
         } catch {
             DiagnosticLogger.shared.record(.error, component: "updater_helper", code: "staged_verify_failed", detail: diagnosticErrorDetail(error))
             DiagnosticLogger.shared.flush()
-            fputs("Toki update failed: \(error.localizedDescription)\n", stderr)
-            return false
+            return fail(error.localizedDescription)
         }
         // Pin the objects that were verified. A path swap between verification and the move
         // would otherwise let a different bundle take the verified bundle's place.
         guard identity(of: stagedApp) == stagedIdentity,
               identity(of: targetParent) == targetParentIdentity,
               !isSymlink(stagedApp) else {
-            fputs("Toki update failed: the staged update changed during verification.\n", stderr)
-            return false
+            return fail("the staged update changed during verification.")
         }
 
         let fileManager = FileManager.default
@@ -346,8 +356,7 @@ enum UpdateInstaller {
                 if fileManager.fileExists(atPath: backup.path) {
                     try? fileManager.moveItem(at: backup, to: targetApp)
                 }
-                fputs("Toki update failed: the staged update changed before the swap.\n", stderr)
-                return false
+                return fail("the staged update changed before the swap.")
             }
             do {
                 try fileManager.moveItem(at: stagedApp, to: targetApp)
@@ -367,8 +376,7 @@ enum UpdateInstaller {
         } catch {
             DiagnosticLogger.shared.record(.error, component: "updater_helper", code: "replace_failed", detail: diagnosticErrorDetail(error))
             DiagnosticLogger.shared.flush()
-            fputs("Toki update failed: \(error.localizedDescription)\n", stderr)
-            return false
+            return fail(error.localizedDescription)
         }
         return true
     }
@@ -426,6 +434,21 @@ enum UpdateInstaller {
             .appendingPathComponent("Applications/Toki.app", isDirectory: true)
     }
 
+    static func bundleVersion(at appURL: URL) -> String? {
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let plistData = try? Data(contentsOf: plistURL),
+              let info = (try? PropertyListSerialization.propertyList(from: plistData, format: nil)) as? [String: Any] else {
+            return nil
+        }
+        if let release = info["TokiReleaseVersion"] as? String, !release.isEmpty {
+            return release
+        }
+        if let marketing = info["CFBundleShortVersionString"] as? String, !marketing.isEmpty {
+            return marketing
+        }
+        return nil
+    }
+
     private static func verify(app: URL, expectedVersion: String) throws {
         // Read Info.plist directly off disk rather than through `Bundle(url:)`, which caches
         // per path and can return stale metadata if a retry mounts another image at the same
@@ -456,8 +479,10 @@ enum UpdateInstaller {
         // That binds the candidate to the same signing identity and certificate chain. An
         // ad-hoc build's requirement includes its own CDHash, so applying it to the next
         // release would reject every valid update; the digest is its bound instead.
-        if teamIdentifier(of: Bundle.main.bundleURL) != nil,
-           let requirement = designatedRequirement(of: Bundle.main.bundleURL) {
+        if teamIdentifier(of: Bundle.main.bundleURL) != nil {
+            guard let requirement = designatedRequirement(of: Bundle.main.bundleURL) else {
+                throw LocalizedErrorMessage("Toki could not read this copy’s signing requirement.")
+            }
             var candidate: SecStaticCode?
             guard SecStaticCodeCreateWithPath(app as CFURL, [], &candidate) == errSecSuccess,
                   let candidate,

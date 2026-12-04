@@ -6,12 +6,22 @@ enum ClaudeCodeAccountDiscovery {
     static func discover(
         config: AccountConfig,
         labels: [AccountLabelConfig],
-        allowsKeychain: Bool = true
+        allowsKeychain: Bool = true,
+        allowsKeyCommands: Bool = true
     ) -> [ClaudeCodeAccountRecord] {
         discover(
             customCredentialFilePath: ClaudeCodeCredentialReader.customCredentialFilePath,
-            swapRecords: { readSequence().map { records(from: $0, labels: labels, allowsKeychain: allowsKeychain) } },
-            fallbackRecord: { fallbackRecord(config: config, labels: labels, allowsKeychain: allowsKeychain) }
+            swapRecords: {
+                readSequence().map {
+                    records(
+                        from: $0,
+                        labels: labels,
+                        allowsKeychain: allowsKeychain,
+                        allowsKeyCommands: allowsKeyCommands
+                    )
+                }
+            },
+            fallbackRecord: { fallbackRecord(config: config, labels: labels, allowsKeychain: allowsKeychain, allowsKeyCommands: allowsKeyCommands) }
         )
     }
 
@@ -30,12 +40,14 @@ enum ClaudeCodeAccountDiscovery {
     static func fallbackRecord(
         config: AccountConfig,
         labels: [AccountLabelConfig],
-        allowsKeychain: Bool = true
+        allowsKeychain: Bool = true,
+        allowsKeyCommands: Bool = true
     ) -> ClaudeCodeAccountRecord {
         do {
             let bundle = try ClaudeCodeCredentialReader.readCredentials(
                 account: config,
-                allowsKeychain: allowsKeychain
+                allowsKeychain: allowsKeychain,
+                allowsKeyCommands: allowsKeyCommands
             )
             let email = ClaudeCodeCredentialReader.emailIdentifier(from: bundle.credentials)
             let orgName = ClaudeCodeCredentialReader.organizationName(from: bundle.credentials)
@@ -74,7 +86,8 @@ enum ClaudeCodeAccountDiscovery {
     private static func records(
         from sequence: ClaudeSwapSequence,
         labels: [AccountLabelConfig],
-        allowsKeychain: Bool
+        allowsKeychain: Bool,
+        allowsKeyCommands: Bool
     ) -> [ClaudeCodeAccountRecord] {
         let orderedNumbers = sequence.sequence ?? sequence.accounts.keys.compactMap(Int.init).sorted()
         return orderedNumbers.compactMap { number in
@@ -84,7 +97,8 @@ enum ClaudeCodeAccountDiscovery {
                 for: number,
                 metadata: metadata,
                 active: active,
-                allowsKeychain: allowsKeychain
+                allowsKeychain: allowsKeychain,
+                allowsKeyCommands: allowsKeyCommands
             )
             return ClaudeCodeAccountRecord(
                 id: "claude-\(number)-\(metadata.email)",
@@ -131,12 +145,14 @@ enum ClaudeCodeAccountDiscovery {
         for number: Int,
         metadata: ClaudeSwapAccount,
         active: Bool,
-        allowsKeychain: Bool
+        allowsKeychain: Bool,
+        allowsKeyCommands: Bool
     ) -> (credentials: String?, source: String, error: String?) {
         if active {
             do {
                 let activeBundle = try ClaudeCodeCredentialReader.readSignedInCredentials(
-                    allowsKeychain: allowsKeychain
+                    allowsKeychain: allowsKeychain,
+                    includeShellEnvironment: allowsKeyCommands
                 )
                 return (activeBundle.credentials, "\(activeBundle.source) active", nil)
             } catch {

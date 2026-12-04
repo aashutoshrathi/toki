@@ -1,6 +1,15 @@
 import AppKit
 import Foundation
 
+struct ConfigRevisionConflictError: Error, LocalizedError, Equatable {
+    let expected: String
+    let actual: String
+
+    var errorDescription: String? {
+        "Config revision conflict: expected \(expected), found \(actual)."
+    }
+}
+
 enum ConfigLoader {
     static var path: String {
         if let path = ProcessInfo.processInfo.environment["TOKI_CONFIG"], !path.isEmpty {
@@ -85,6 +94,54 @@ enum ConfigLoader {
             return false
         }
         return accounts.contains { $0["name"] != nil || $0["provider"] != nil }
+    }
+
+    static func loadReadOnly(at customPath: String? = nil) throws -> (config: AppConfig, rawData: Data, revision: String) {
+        let targetPath = customPath ?? Self.path
+        guard FileManager.default.fileExists(atPath: targetPath) else {
+            throw LocalizedErrorMessage("Config file not found")
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: targetPath))
+        let config = try JSONDecoder().decode(AppConfig.self, from: data)
+        try validate(config)
+        return (config, data, ConfigDocument.revision(of: data))
+    }
+
+    static func loadRawJSONReadOnly(at customPath: String? = nil) throws -> (value: JSONValue, rawData: Data, revision: String) {
+        let targetPath = customPath ?? Self.path
+        guard FileManager.default.fileExists(atPath: targetPath) else {
+            throw LocalizedErrorMessage("Config file not found")
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: targetPath))
+        let value = try JSONDecoder().decode(JSONValue.self, from: data)
+        return (value, data, ConfigDocument.revision(of: data))
+    }
+
+    static func validateRawData(_ data: Data) throws -> AppConfig {
+        let config = try JSONDecoder().decode(AppConfig.self, from: data)
+        try validate(config)
+        return config
+    }
+
+    static func saveValidatedRawData(_ data: Data, expectedRevision: String? = nil) throws -> String {
+        _ = try validateRawData(data)
+        let targetPath = Self.path
+        if let expectedRevision {
+            let currentData: Data
+            do {
+                currentData = try Data(contentsOf: URL(fileURLWithPath: targetPath))
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                currentData = Data()
+            }
+            let currentRev = ConfigDocument.revision(of: currentData)
+            guard currentRev == expectedRevision else {
+                throw ConfigRevisionConflictError(expected: expectedRevision, actual: currentRev)
+            }
+        }
+        let fileURL = URL(fileURLWithPath: targetPath)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try SecureStore.write(data: data, to: fileURL)
+        return ConfigDocument.revision(of: data)
     }
 
     static func save(_ config: AppConfig) throws {

@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.4.9 - 2026-12-04
+
+One Line: A new Toki CLI, guided macOS setup, unified Grok Build usage, and safer Remote Control.
+
+### Highlights
+- **Control Toki from a terminal.** The new CLI shows usage, agents, and update status and can manage the menu-bar app without starting a second instance. Homebrew installs the command automatically.
+- **Guided setup and permission repair.** A setup window walks through account connection and permissions. The Accessibility guide opens System Settings and shows how to add Toki on your macOS version.
+- **Grok Build quota.** Toki reads usage from the unified Grok CLI and carries over Cursor quota history and menu-bar pins.
+- **Automatic updates are on by default.** An existing choice to turn them off is respected. You can change it in Settings under Updates.
+
+### Security
+- **Remote Control uses session-specific input routes.** Bare Terminal.app tabs are read-only. Use tmux in Terminal.app to send replies from your phone.
+- **Bounded Remote Control connections.** The server limits concurrent connections and applies a deadline to request headers before pairing.
+- **Clearer connection and update checks.** Local Network mode warns when pairing and session traffic uses HTTP. Developer ID builds require a readable publisher signing requirement before accepting updates.
+
+### Fixed
+- **First-run setup.** The setup window stays dismissed after you continue, and `toki config edit` can save a new config.
+
 ## 3.4.8 - 2026-12-01
 
 One Line: Security and reliability hardening across Remote Control, the self-updater, multi-account Claude state, and agent discovery.

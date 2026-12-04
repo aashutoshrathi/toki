@@ -4,9 +4,15 @@ import Foundation
 
 struct CodexUsageClient {
     let account: AccountConfig
+    var allowsKeychain: Bool = true
+    var allowsKeyCommands: Bool = true
 
     func snapshot() async throws -> AccountSnapshot {
-        let payload = try await CodexAppServerClient.fetch(account: account)
+        let payload = try await CodexAppServerClient.fetch(
+            account: account,
+            allowsKeychain: allowsKeychain,
+            allowsKeyCommands: allowsKeyCommands
+        )
         return try snapshot(from: payload)
     }
 
@@ -82,8 +88,8 @@ enum CodexAppServerClient {
     // Resolve once per fetch/reset and thread the result through, so the optional account-info line
     // can't disagree with the fetch if install state changes mid-refresh. Nothing usable found is a
     // real error thrown before anything is spawned, naming both fixes.
-    private static func resolvedBinary() async throws -> CodexBinary {
-        guard let binary = try await CodexBinaryResolver.resolve() else {
+    private static func resolvedBinary(loadLoginProfile: Bool = true) async throws -> CodexBinary {
+        guard let binary = try await CodexBinaryResolver.resolve(loadLoginProfile: loadLoginProfile) else {
             throw LocalizedErrorMessage(CodexBinaryResolver.notFoundMessage)
         }
         DiagnosticLogger.shared.record(
@@ -97,10 +103,121 @@ enum CodexAppServerClient {
 
     typealias Transport = (AccountConfig, CodexBinary, [(id: Int, method: String, params: String)], Int, Int) throws -> (results: [Int: Any], errors: [String], rpcErrors: [Int: [String: Any]])
 
-    static func fetch(account: AccountConfig) async throws -> CodexAppServerPayload {
-        let binary = try await resolvedBinary()
+    static func hasFileOnlyAuth(
+        for account: AccountConfig,
+        managedConfigPaths: [String] = ["/etc/codex/requirements.toml", "/etc/codex/managed_config.toml"]
+    ) -> Bool {
+        let home = codexHomeDirectory(for: account)
+        let authFile = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("auth.json").path
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: authFile)),
+              !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              hasAuthMaterial(in: json) else {
+            return false
+        }
+        let configFiles = [URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("config.toml").path]
+            + managedConfigPaths
+        for configFile in configFiles {
+            guard let configText = try? String(contentsOfFile: configFile, encoding: .utf8) else { continue }
+            for key in ["cli_auth_credentials_store", "cli_auth_credentials_store_mode"] {
+                if let store = parseTopLevelTOMLString(key: key, in: configText),
+                   store.lowercased() == "keyring" {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private static func hasAuthMaterial(in json: [String: Any]) -> Bool {
+        if let apiKey = json["OPENAI_API_KEY"] as? String,
+           !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let tokens = json["tokens"] as? [String: Any] {
+            for key in ["access_token", "refresh_token", "id_token"] {
+                if let str = tokens[key] as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    static func parseTopLevelTOMLString(key targetKey: String, in text: String) -> String? {
+        var inTable = false
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = stripTOMLComment(String(rawLine)).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("[") {
+                inTable = true
+                continue
+            }
+            if inTable { continue }
+            guard let eqIndex = line.firstIndex(of: "=") else { continue }
+            let rawKey = line[..<eqIndex].trimmingCharacters(in: .whitespaces)
+            let key: String
+            if (rawKey.hasPrefix("\"") && rawKey.hasSuffix("\"") && rawKey.count >= 2)
+                || (rawKey.hasPrefix("'") && rawKey.hasSuffix("'") && rawKey.count >= 2) {
+                key = String(rawKey.dropFirst().dropLast())
+            } else {
+                key = rawKey
+            }
+            guard key == targetKey else { continue }
+            let rawValue = line[line.index(after: eqIndex)...].trimmingCharacters(in: .whitespaces)
+            if (rawValue.hasPrefix("\"") && rawValue.hasSuffix("\"") && rawValue.count >= 2)
+                || (rawValue.hasPrefix("'") && rawValue.hasSuffix("'") && rawValue.count >= 2) {
+                return String(rawValue.dropFirst().dropLast())
+            }
+            return rawValue
+        }
+        return nil
+    }
+
+    private static func stripTOMLComment(_ line: String) -> String {
+        var quote: Character?
+        var escaped = false
+        var result = ""
+        for ch in line {
+            if let q = quote {
+                result.append(ch)
+                if q == "\"" && escaped {
+                    escaped = false
+                } else if q == "\"" && ch == "\\" {
+                    escaped = true
+                } else if ch == q {
+                    quote = nil
+                }
+            } else {
+                if ch == "#" { break }
+                if ch == "\"" || ch == "'" { quote = ch }
+                result.append(ch)
+            }
+        }
+        return result
+    }
+
+    static func fetch(
+        account: AccountConfig,
+        allowsKeychain: Bool = true,
+        allowsKeyCommands: Bool = true
+    ) async throws -> CodexAppServerPayload {
+        if !allowsKeychain && !hasFileOnlyAuth(for: account) {
+            throw CredentialAccessRestrictedError(
+                reason: "Codex Keychain access is blocked in standalone mode; open Toki.app or pass --allow-keychain."
+            )
+        }
+        let binary = try await resolvedBinary(loadLoginProfile: allowsKeyCommands)
         return try fetch(account: account, binary: binary) { account, binary, requests, pollSeconds, timeoutSeconds in
-            try call(account: account, binary: binary, requests: requests, pollSeconds: pollSeconds, timeoutSeconds: timeoutSeconds)
+            try call(
+                account: account,
+                binary: binary,
+                requests: requests,
+                pollSeconds: pollSeconds,
+                timeoutSeconds: timeoutSeconds,
+                forceFileCredentials: !allowsKeychain,
+                loadLoginProfile: allowsKeyCommands
+            )
         }
     }
 
@@ -408,7 +525,9 @@ enum CodexAppServerClient {
         binary: CodexBinary,
         requests: [(id: Int, method: String, params: String)],
         pollSeconds: Int = 10,
-        timeoutSeconds: Int? = nil
+        timeoutSeconds: Int? = nil,
+        forceFileCredentials: Bool = false,
+        loadLoginProfile: Bool = true
     ) throws -> (results: [Int: Any], errors: [String], rpcErrors: [Int: [String: Any]]) {
         let initialize = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Toki","version":"\#(appVersion)"},"capabilities":{"experimentalApi":true}}}"#
         let initialized = #"{"jsonrpc":"2.0","method":"initialized","params":null}"#
@@ -418,6 +537,7 @@ enum CodexAppServerClient {
         // the poll early. app-server 0.165 omits "jsonrpc" from replies, so it is optional.
         let idChecks = requests.map { #"grep -qE '^\{("jsonrpc":"2.0",)?"id":\#($0.id)[,}]' "$__toki_out""# }.joined(separator: " && ")
         let codexHome = codexHomeDirectory(for: account)
+        let storeFlag = forceFileCredentials ? #"-c 'cli_auth_credentials_store="file"' "# : ""
 
         let command = """
         __toki_out=$(mktemp -t toki_codex) || exit 1; \
@@ -426,7 +546,7 @@ enum CodexAppServerClient {
         trap 'exit 1' TERM INT; \
         mkfifo -m 600 "$__toki_out.in" || exit 1; \
         exec {__toki_input}<> "$__toki_out.in" || exit 1; \
-        CODEX_HOME='\(shellEscaped(codexHome))' PATH="\(path):$PATH" '\(shellEscaped(binary.executablePath))' app-server --stdio < "$__toki_out.in" > "$__toki_out" 2>&1 {__toki_input}>&- & \
+        CODEX_HOME='\(shellEscaped(codexHome))' PATH="\(path):$PATH" '\(shellEscaped(binary.executablePath))' app-server \(storeFlag)--stdio < "$__toki_out.in" > "$__toki_out" 2>&1 {__toki_input}>&- & \
         __toki_pid=$!; \
         printf '%s\\n' '\(shellEscaped(initialize))' >&$__toki_input; \
         sleep 0.2; \
@@ -445,7 +565,11 @@ enum CodexAppServerClient {
         cat "$__toki_out"
         """
 
-        let output = try SecretResolver.runShell(command, timeout: TimeInterval(timeoutSeconds ?? pollSeconds * 2))
+        let output = try SecretResolver.runShell(
+            command,
+            timeout: TimeInterval(timeoutSeconds ?? pollSeconds * 2),
+            loadLoginProfile: loadLoginProfile
+        )
         var results: [Int: Any] = [:]
         var errors: [String] = []
         var rpcErrors: [Int: [String: Any]] = [:]

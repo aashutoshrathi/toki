@@ -15,7 +15,11 @@ enum ClaudeCodeCredentialReader {
         var source: String
     }
 
-    static func readCredentials(account: AccountConfig, allowsKeychain: Bool = true) throws -> CredentialBundle {
+    static func readCredentials(
+        account: AccountConfig,
+        allowsKeychain: Bool = true,
+        allowsKeyCommands: Bool = true
+    ) throws -> CredentialBundle {
         if let apiKey = account.apiKey, !apiKey.isEmpty {
             return CredentialBundle(credentials: apiKey, source: "Config")
         }
@@ -25,10 +29,15 @@ enum ClaudeCodeCredentialReader {
             return CredentialBundle(credentials: value, source: "Env \(envName)")
         }
         if let command = account.apiKeyCommand, !command.isEmpty {
+            guard allowsKeyCommands else {
+                throw CredentialAccessRestrictedError(
+                    reason: "Claude Code apiKeyCommand is blocked in standalone mode; open Toki.app or pass --allow-key-commands."
+                )
+            }
             let credentials = try SecretResolver.runShell(command).trimmingCharacters(in: .whitespacesAndNewlines)
             return CredentialBundle(credentials: credentials, source: "Command")
         }
-        return try readSignedInCredentials(allowsKeychain: allowsKeychain)
+        return try readSignedInCredentials(allowsKeychain: allowsKeychain, includeShellEnvironment: allowsKeyCommands)
     }
 
     // Claude Code keeps its sign-in in the Keychain on macOS, but not always, and not always
@@ -39,7 +48,10 @@ enum ClaudeCodeCredentialReader {
     // `allowsKeychain` is false while the setup checklist has not been through the Keychain step:
     // the first read puts up the system's Keychain dialog, and a fresh install should not raise it
     // as a side effect of opening the menu. A file-based sign-in is still found either way.
-    static func readSignedInCredentials(allowsKeychain: Bool = true) throws -> CredentialBundle {
+    static func readSignedInCredentials(
+        allowsKeychain: Bool = true,
+        includeShellEnvironment: Bool = true
+    ) throws -> CredentialBundle {
         var attempts: [String] = []
         if let customPath = customCredentialFilePath {
             do {
@@ -62,7 +74,7 @@ enum ClaudeCodeCredentialReader {
         if !allowsKeychain {
             attempts.append("Keychain (not approved yet in Toki's setup checklist)")
         }
-        for path in credentialFileCandidates() {
+        for path in credentialFileCandidates(includeShellEnvironment: includeShellEnvironment) {
             do {
                 return try readCredentialsFile(at: path)
             } catch {

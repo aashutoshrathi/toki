@@ -110,6 +110,29 @@ extension UsageStore {
         }
     }
 
+    func fetchObservationalSnapshots(forceRefresh: Bool) async -> (snapshots: [AccountSnapshot], observedAt: Date?, freshness: String) {
+        if !forceRefresh {
+            let ready = snapshots.filter { !$0.isLoadingPlaceholder }
+            if !ready.isEmpty {
+                return (ready, lastUpdated, "cached")
+            }
+        }
+        guard isNetworkAvailable, let config else {
+            return (snapshots.filter { !$0.isLoadingPlaceholder }, lastUpdated, "cached")
+        }
+        let response = await UsageFetcher.fetch(
+            config: config,
+            state: usageState,
+            previousSnapshots: snapshots,
+            minimumRefreshInterval: forceRefresh ? 0 : 60,
+            allowsKeychain: allowsKeychainReads,
+            allowsKeyCommands: true
+        )
+        let sorted = sortedByAvailability(response.snapshots, activeProviders: Set(activeAgents.map(\.provider)))
+        let allCached = !sorted.isEmpty && sorted.allSatisfy(\.isCached)
+        return (sorted, response.fetchedAt, allCached ? "cached" : "fresh")
+    }
+
     func updateDerivedState(for snapshots: [AccountSnapshot]) {
         recommendation = smartRecommendation(for: snapshots)
         statusEntries = menuBarEntries(

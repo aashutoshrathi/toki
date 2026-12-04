@@ -2,9 +2,10 @@ import Foundation
 
 struct OpenAIUsageClient {
     let account: AccountConfig
+    var allowsKeyCommands: Bool = true
 
     func snapshot() async throws -> AccountSnapshot {
-        let key = try SecretResolver.resolve(account: account)
+        let key = try SecretResolver.resolve(account: account, allowsKeyCommands: allowsKeyCommands)
         async let usage = fetchUsage(apiKey: key)
         async let costs = fetchCosts(apiKey: key)
         let (tokenUsage, monthlyCosts) = try await (usage, costs)
