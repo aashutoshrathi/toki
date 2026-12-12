@@ -82,7 +82,7 @@ final class ProviderQuotaTests: XCTestCase {
     func testGrokRejectsUnsupportedPeriodsExpiredResetsAndInvalidPercent() {
         let account = AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
         let cases = [
-            #"{"status":"ok","period":"monthly","usedPercent":10,"resetsAt":"2027-01-17T04:00:00Z"}"#,
+            #"{"status":"ok","period":"daily","usedPercent":10,"resetsAt":"2027-01-17T04:00:00Z"}"#,
             #"{"status":"ok","period":"weekly","usedPercent":10,"resetsAt":"2020-01-01T00:00:00Z"}"#,
             #"{"status":"ok","period":"weekly","usedPercent":-1,"resetsAt":"2027-01-17T04:00:00Z"}"#,
             #"{"status":"error"}"#
@@ -90,6 +90,89 @@ final class ProviderQuotaTests: XCTestCase {
         for json in cases {
             XCTAssertNil(GrokUsageClient.snapshot(for: account, data: Data(json.utf8), now: now), json)
         }
+    }
+
+    func testGrokAcceptsMonthlyPeriodAndShowsBothPools() throws {
+        let account = AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
+        let input = Data(#"""
+        {
+          "status": "ok",
+          "plan": "Team",
+          "period": "monthly",
+          "usedPercent": 100.0,
+          "resetsAt": "2027-01-17T04:00:00Z",
+          "payAsYouGo": {"mode": "noPersonalLimit", "usedCents": 0},
+          "partialFailure": null
+        }
+        """#.utf8)
+        let cursorModels = (
+            window: RateLimitWindow(
+                label: "Cursor Models",
+                percentLeft: 100,
+                resetHint: "resets in 7d",
+                resetAt: resetDate("2027-01-17T04:00:00Z"),
+                duration: 7 * 86_400
+            ),
+            ratio: 0.998
+        )
+        let snapshot = try XCTUnwrap(GrokUsageClient.snapshot(
+            for: account, data: input, cursorModels: cursorModels, now: now
+        ))
+        XCTAssertEqual(snapshot.primaryWindow?.label, "Cursor Models")
+        XCTAssertEqual(snapshot.secondaryWindow?.label, "Other Models")
+        XCTAssertEqual(try XCTUnwrap(snapshot.remainingRatio), 0.998, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.secondaryWindow?.percentLeft, 0)
+        XCTAssertEqual(snapshot.subtitle, "Team")
+    }
+
+    func testGrokMonthlyWithoutCursorPoolUsesThirtyDayWindow() throws {
+        let account = AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
+        let input = Data(#"""
+        {"status":"ok","plan":"Team","period":"monthly","usedPercent":25,"resetsAt":"2027-01-17T04:00:00Z"}
+        """#.utf8)
+        let snapshot = try XCTUnwrap(GrokUsageClient.snapshot(for: account, data: input, now: now))
+        XCTAssertEqual(snapshot.primaryWindow?.label, "30d")
+        XCTAssertEqual(snapshot.primaryWindow?.percentLeft, 75)
+        XCTAssertEqual(snapshot.primaryWindow?.duration, 30 * 86_400)
+        XCTAssertNil(snapshot.secondaryWindow)
+    }
+
+    func testGrokCursorModelsParsesUsageAndRoundsRemaining() throws {
+        let input = Data(#"""
+        {"usagePercent": 90.5, "nextResetTimestampUtc": "2027-01-17T04:00:00Z", "hasNonZeroIncludedLimit": true}
+        """#.utf8)
+        let pool = try XCTUnwrap(GrokUsageClient.cursorModelsWindow(from: input, now: now))
+        XCTAssertEqual(pool.window.label, "Cursor Models")
+        XCTAssertEqual(pool.window.percentLeft, 10)
+        XCTAssertEqual(pool.ratio, 0.095, accuracy: 0.0001)
+        XCTAssertEqual(pool.window.duration, 7 * 86_400)
+        XCTAssertEqual(pool.window.resetAt, resetDate("2027-01-17T04:00:00Z"))
+    }
+
+    func testGrokCursorModelsRejectsMissingLimitExpiredResetAndInvalidPercent() {
+        let cases = [
+            #"{"usagePercent": 10, "nextResetTimestampUtc": "2027-01-17T04:00:00Z", "hasNonZeroIncludedLimit": false}"#,
+            #"{"usagePercent": 10, "nextResetTimestampUtc": "2027-01-17T04:00:00Z"}"#,
+            #"{"usagePercent": 10, "nextResetTimestampUtc": "2020-01-01T00:00:00Z", "hasNonZeroIncludedLimit": true}"#,
+            #"{"usagePercent": -1, "nextResetTimestampUtc": "2027-01-17T04:00:00Z", "hasNonZeroIncludedLimit": true}"#,
+            #"{"status": "error"}"#
+        ]
+        for json in cases {
+            XCTAssertNil(GrokUsageClient.cursorModelsWindow(from: Data(json.utf8), now: now), json)
+        }
+    }
+
+    func testGrokCursorSessionReadsAuthFileAndRejectsMissingSession() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("grok-auth-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let auth = root.appendingPathComponent("auth.json")
+        try #"{"cursor::session":{"key":"tok","user_id":"uid"}}"#.write(to: auth, atomically: true, encoding: .utf8)
+
+        let session = GrokUsageClient.cursorSession(environment: ["GROK_HOME": root.path])
+        XCTAssertEqual(session?.token, "tok")
+        XCTAssertEqual(session?.userId, "uid")
+        XCTAssertNil(GrokUsageClient.cursorSession(environment: ["GROK_HOME": root.appendingPathComponent("missing").path]))
     }
 
     func testGrokParsesVersionAndRequiresUnifiedMinimum() {

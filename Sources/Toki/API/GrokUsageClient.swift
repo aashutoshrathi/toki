@@ -71,6 +71,25 @@ enum GrokUsageClient {
         let expiresAt: Date
     }
 
+    struct CursorSession {
+        let token: String
+        let userId: String
+    }
+
+    private struct SandUsageStatus: Decodable {
+        let usagePercent: Double?
+        let nextResetTimestampUtc: String?
+        let hasNonZeroIncludedLimit: Bool?
+    }
+
+    private final class ResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Result<Data, Error> = .failure(LocalizedErrorMessage("Cursor usage request did not start"))
+
+        func set(_ result: Result<Data, Error>) { lock.withLock { value = result } }
+        func get() -> Result<Data, Error> { lock.withLock { value } }
+    }
+
     private static let cacheLock = NSLock()
     private nonisolated(unsafe) static var resolutionCache: CachedResolution?
     private nonisolated(unsafe) static var authCache: CachedAuthentication?
@@ -235,6 +254,94 @@ enum GrokUsageClient {
         return outdated ?? .missing
     }
 
+    static func cursorSession(environment: [String: String]) -> CursorSession? {
+        let home = environment["GROK_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? "~/.grok"
+        let path = expandedPath("\(home)/auth.json")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let session = json["cursor::session"] as? [String: Any],
+              let token = session["key"] as? String, !token.isEmpty,
+              let userId = session["user_id"] as? String, !userId.isEmpty else { return nil }
+        return CursorSession(token: token, userId: userId)
+    }
+
+    static func cursorModelsPool(
+        session: CursorSession,
+        cancellation: CLIJSONProcess.Cancellation,
+        now: Date = Date()
+    ) throws -> (window: RateLimitWindow, ratio: Double)? {
+        var request = URLRequest(url: URL(string: "https://cursor.com/api/dashboard/get-sand-usage-status")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("WorkosCursorSessionToken=\(session.userId)::\(session.token)", forHTTPHeaderField: "Cookie")
+        request.setValue("https://cursor.com", forHTTPHeaderField: "Origin")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+
+        let data: Data
+        do {
+            data = try synchronousData(for: request, cancellation: cancellation)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+        return cursorModelsWindow(from: data, now: now)
+    }
+
+    static func cursorModelsWindow(
+        from data: Data,
+        now: Date = Date()
+    ) -> (window: RateLimitWindow, ratio: Double)? {
+        guard let status = try? JSONDecoder().decode(SandUsageStatus.self, from: data),
+              status.hasNonZeroIncludedLimit == true,
+              let used = status.usagePercent, used.isFinite, used >= 0 else { return nil }
+        let reset = resetDate(status.nextResetTimestampUtc)
+        guard reset.map({ $0 > now }) ?? true else { return nil }
+        let remainingPercent = max(0, min(100, 100 - used))
+        let ratio = remainingPercent / 100
+        let window = RateLimitWindow(
+            label: "Cursor Models",
+            percentLeft: Int(remainingPercent.rounded()),
+            resetHint: reset.map { "resets in \(resetDescription(for: $0))" },
+            resetAt: reset,
+            duration: 7 * 86_400
+        )
+        return (window, ratio)
+    }
+
+    private static func synchronousData(
+        for request: URLRequest,
+        cancellation: CLIJSONProcess.Cancellation
+    ) throws -> Data {
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = ResultBox()
+        let task = URLSession.shared.dataTask(with: request) { data, response, error in
+            defer { semaphore.signal() }
+            if let error {
+                box.set(.failure(error))
+                return
+            }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                box.set(.failure(LocalizedErrorMessage("Cursor usage request failed")))
+                return
+            }
+            box.set(.success(data ?? Data()))
+        }
+        try cancellation.check()
+        task.resume()
+        while semaphore.wait(timeout: .now() + 0.1) == .timedOut {
+            do {
+                try cancellation.check()
+            } catch {
+                task.cancel()
+                throw error
+            }
+        }
+        try cancellation.check()
+        return try box.get().get()
+    }
+
     static func snapshot(for account: AccountConfig, cancellation: CLIJSONProcess.Cancellation) throws -> AccountSnapshot {
         let resolution = resolveCLI(cancellation: cancellation)
         storeCachedResolution(resolution, now: Date())
@@ -286,8 +393,22 @@ enum GrokUsageClient {
         }
         let email = verifiedIdentityEmail(authStatus?.email, before: authBefore, after: authAfter)
 
-        guard let snapshot = Self.snapshot(for: account, data: usageData, email: email) else {
-            throw LocalizedErrorMessage("Grok Build did not report a weekly allowance. Check `\(cli.commandName) usage`.")
+        let isSubscription = (try? JSONDecoder().decode(UsageReport.self, from: usageData))?.status == "ok"
+        var cursorModels: (window: RateLimitWindow, ratio: Double)?
+        if isSubscription, authBefore == authAfter {
+            let beforeSession = authFileFingerprint(environment: environment)
+            let session = cursorSession(environment: environment)
+            let afterSession = authFileFingerprint(environment: environment)
+            if beforeSession == authAfter, afterSession == authAfter, let session {
+                cursorModels = try cursorModelsPool(session: session, cancellation: cancellation)
+                if authFileFingerprint(environment: environment) != authAfter {
+                    cursorModels = nil
+                }
+            }
+        }
+
+        guard let snapshot = Self.snapshot(for: account, data: usageData, email: email, cursorModels: cursorModels) else {
+            throw LocalizedErrorMessage("Grok Build did not report a usage allowance. Check `\(cli.commandName) usage`.")
         }
         return snapshot
     }
@@ -296,6 +417,7 @@ enum GrokUsageClient {
         for account: AccountConfig,
         data: Data,
         email: String? = nil,
+        cursorModels: (window: RateLimitWindow, ratio: Double)? = nil,
         now: Date = Date()
     ) -> AccountSnapshot? {
         guard let report = try? JSONDecoder().decode(UsageReport.self, from: data) else {
@@ -317,11 +439,12 @@ enum GrokUsageClient {
                 isAgentDetectionOnly: true
             )
         case "ok":
-            guard report.period?.lowercased() == "weekly",
-                  let usedPercent = report.usedPercent,
+            guard let usedPercent = report.usedPercent,
                   usedPercent.isFinite, usedPercent >= 0 else {
                 return nil
             }
+            let period = report.period?.lowercased()
+            guard period == "weekly" || period == "monthly" else { return nil }
             let reset: Date?
             if let rawReset = report.resetsAt {
                 guard let parsedReset = resetDate(rawReset), parsedReset > now else { return nil }
@@ -331,12 +454,14 @@ enum GrokUsageClient {
             }
             let remainingPercent = max(0, min(100, 100 - usedPercent))
             let fraction = remainingPercent / 100
-            let window = RateLimitWindow(
-                label: "7d",
+            let duration: TimeInterval = period == "monthly" ? 30 * 86_400 : 7 * 86_400
+            let otherLabel = cursorModels == nil ? (period == "monthly" ? "30d" : "7d") : "Other Models"
+            let otherWindow = RateLimitWindow(
+                label: otherLabel,
                 percentLeft: Int(remainingPercent.rounded()),
                 resetHint: reset.map { "resets in \(resetDescription(for: $0))" },
                 resetAt: reset,
-                duration: 7 * 86_400
+                duration: duration
             )
             let planName = report.plan?.trimmingCharacters(in: .whitespacesAndNewlines)
             let plan = planName.flatMap { $0.isEmpty ? nil : $0 }
@@ -359,16 +484,19 @@ enum GrokUsageClient {
                 metrics.append(MetricLine(label: "Notice", value: partial))
             }
 
+            let primaryWindow = cursorModels?.window ?? otherWindow
+            let primaryRatio = cursorModels?.ratio ?? fraction
             return AccountSnapshot(
                 id: account.id,
                 name: account.name,
                 provider: .grok,
-                primary: "\(fraction.formatted(.percent.precision(.fractionLength(0...2)))) left",
-                subtitle: plan ?? "Grok Build weekly allowance",
-                remainingRatio: fraction,
+                primary: "\(primaryRatio.formatted(.percent.precision(.fractionLength(0...2)))) left",
+                subtitle: plan ?? (period == "monthly" ? "Grok Build monthly allowance" : "Grok Build weekly allowance"),
+                remainingRatio: primaryRatio,
                 metrics: metrics,
                 accountInfo: emailAccountInfo(email) + planInfo,
-                primaryWindow: window
+                primaryWindow: primaryWindow,
+                secondaryWindow: cursorModels == nil ? nil : otherWindow
             )
         default:
             return nil
