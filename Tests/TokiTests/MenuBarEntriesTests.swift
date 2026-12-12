@@ -146,12 +146,12 @@ final class MenuBarEntriesTests: XCTestCase {
         let entries = menuBarEntries(
             for: [
                 snapshot(id: "claude", provider: .claudeCode, remainingRatio: 0.8),
-                snapshot(id: "cursor", provider: .cursor, remainingRatio: 0.3)
+                snapshot(id: "grok", provider: .grok, remainingRatio: 0.3)
             ],
             mode: .pinned,
-            pinnedProviders: [.cursor, .claudeCode]
+            pinnedProviders: [.grok, .claudeCode]
         )
-        XCTAssertEqual(entries.map(\.provider), [.cursor, .claudeCode])
+        XCTAssertEqual(entries.map(\.provider), [.grok, .claudeCode])
     }
 
     func testPinnedModeSkipsProvidersWithNoConnectedAccount() {
@@ -167,7 +167,7 @@ final class MenuBarEntriesTests: XCTestCase {
         [
             snapshot(id: "claude", provider: .claudeCode, remainingRatio: 0.8),
             snapshot(id: "codex", provider: .codex, remainingRatio: 0.5),
-            snapshot(id: "cursor", provider: .cursor, remainingRatio: 0.3),
+            snapshot(id: "grok", provider: .grok, remainingRatio: 0.3),
             snapshot(id: "agy", provider: .antigravity, remainingRatio: 0.2)
         ]
     }
@@ -176,17 +176,17 @@ final class MenuBarEntriesTests: XCTestCase {
         let entries = menuBarEntries(
             for: fourProviders,
             mode: .pinned,
-            pinnedProviders: [.claudeCode, .codex, .cursor, .antigravity],
+            pinnedProviders: [.claudeCode, .codex, .grok, .antigravity],
             density: .comfortable
         )
-        XCTAssertEqual(entries.map(\.provider), [.claudeCode, .codex, .cursor])
+        XCTAssertEqual(entries.map(\.provider), [.claudeCode, .codex, .grok])
     }
 
     func testCompactCarriesTheSameThreeSegments() {
         let entries = menuBarEntries(
             for: fourProviders,
             mode: .pinned,
-            pinnedProviders: [.claudeCode, .codex, .cursor, .antigravity],
+            pinnedProviders: [.claudeCode, .codex, .grok, .antigravity],
             density: .compact
         )
         XCTAssertEqual(entries.count, 3)
@@ -198,7 +198,7 @@ final class MenuBarEntriesTests: XCTestCase {
         let entries = menuBarEntries(
             for: fourProviders,
             mode: .pinned,
-            pinnedProviders: [.claudeCode, .codex, .cursor, .antigravity],
+            pinnedProviders: [.claudeCode, .codex, .grok, .antigravity],
             density: .stacked
         )
         XCTAssertEqual(entries.map(\.provider), [.claudeCode, .codex])

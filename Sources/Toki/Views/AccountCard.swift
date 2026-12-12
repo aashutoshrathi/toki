@@ -48,8 +48,7 @@ struct AccountCard: View {
         for snapshot: AccountSnapshot,
         among snapshots: [AccountSnapshot]
     ) -> [ActiveAgent] {
-        let providers = snapshot.sessionProviders(among: snapshots)
-        let agents = activeAgents.filter { providers.contains($0.provider) }
+        let agents = activeAgents.filter { $0.provider == snapshot.provider }
         if snapshot.provider == .codex {
             return codexAttributedAgents(agents, for: snapshot, among: snapshots)
         }
@@ -511,7 +510,7 @@ struct AccountCard: View {
     // The provider logo and alias are already on the group header, so this is the part that
     // actually distinguishes one account from its sibling.
     private var compactIdentityTitle: String {
-        let raw = emailAddress(in: snapshot) ?? snapshot.sharedDisplayName(among: store.snapshots)
+        let raw = emailAddress(in: snapshot) ?? snapshot.name
         return store.hidesSensitiveInfo ? SensitiveText.redactingEmails(raw) : raw
     }
 
@@ -525,7 +524,7 @@ struct AccountCard: View {
            accountIdentifier == "Claude - \(email)" {
             displayName = snapshot.provider.displayName
         } else {
-            displayName = snapshot.sharedDisplayName(among: store.snapshots)
+            displayName = snapshot.name
         }
         return store.hidesSensitiveInfo ? SensitiveText.redactingEmails(displayName) : displayName
     }
@@ -739,8 +738,7 @@ struct AccountCard: View {
 
     @ViewBuilder
     private var accountSessions: some View {
-        let shared = snapshot.sessionProviders(among: store.snapshots).count > 1
-        let title = shared ? "Cursor & Grok" : snapshot.provider.displayName
+        let title = snapshot.provider.displayName
         if accountAgents.isEmpty {
             Text("No active \(title) sessions")
                 .font(.system(size: 10))
@@ -770,7 +768,7 @@ struct AccountCard: View {
                                 }
                             }
                             Spacer()
-                            if let source = shared ? agent.provider.displayName : agent.hostApp?.displayName {
+                            if let source = agent.hostApp?.displayName {
                                 Text(source)
                                     .font(.system(size: 9))
                                     .foregroundStyle(.tertiary)

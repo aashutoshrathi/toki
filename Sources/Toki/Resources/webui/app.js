@@ -4005,6 +4005,9 @@ document.addEventListener("visibilitychange", () => {
 if ("serviceWorker" in navigator && window.isSecureContext)
   window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
 
+if (LINK_TOKEN && !API_BASE && location.protocol === "http:" && !window.isSecureContext)
+  $("#plainhttp").hidden = false;
+
 if (CONFIG_ERROR)
   invalidLink("This link has an invalid server address. Open Connect in Toki and use a new link.");
 else if (!LINK_TOKEN)

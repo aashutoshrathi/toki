@@ -100,6 +100,7 @@ final class RemoteControlServer: ObservableObject {
 
     @Published private(set) var isRunning = false
     @Published private(set) var isStarting = false
+    @Published private(set) var isListening = false
     @Published private(set) var pairedDevices: [PairedDevice] = []
     @Published private(set) var token: String?
     @Published private(set) var pairingCode: String?
@@ -165,6 +166,10 @@ final class RemoteControlServer: ObservableObject {
     private var tailscaleConfigurationGeneration = 0
     private var tailscaleServeEnableTask: Task<Void, Never>?
 
+    private var suppressHostModeRestart = false
+    private var pendingRevokes: [String: CheckedContinuation<Bool, Never>] = [:]
+    private var companionGeneration = 0
+
     @Published var hostMode: HostMode = .localhost {
         didSet {
             guard hostMode != oldValue else { return }
@@ -174,11 +179,7 @@ final class RemoteControlServer: ObservableObject {
             if oldValue == .tunnel {
                 stopTunnel()
             }
-            // The host mode decides which networks the server answers, and that is fixed when the
-            // process starts. Restarting is what makes a narrowed setting take effect; leaving the
-            // old process up would keep serving the wider one it was launched with. restart()
-            // brings the tunnel up again too, when that is the new mode.
-            if isRunning {
+            if isRunning && !suppressHostModeRestart {
                 restart()
             }
         }
@@ -531,6 +532,8 @@ final class RemoteControlServer: ObservableObject {
     private func launchCompanionProcess() {
         guard retiringProcess == nil else { return }
         lastError = nil
+        isListening = false
+        companionGeneration &+= 1
         token = nil
         pairingCode = nil
         pairingCodeExpiresAt = nil
@@ -662,6 +665,8 @@ final class RemoteControlServer: ObservableObject {
         process = nil
         stopSnapshotPublishing()
         isRunning = false
+        isListening = false
+        failAllPendingRevokes()
         token = nil
         pairingCode = nil
         pairingCodeExpiresAt = nil
@@ -725,10 +730,10 @@ final class RemoteControlServer: ObservableObject {
 
     /// The phone gets the same numbers the menu bar shows, not a second source of truth.
     nonisolated static func usagePayload(from snapshots: [AccountSnapshot], preferences: AppPreferences, now: Date) -> [[String: Any]] {
-        snapshots.filter { !$0.isAgentDetectionOnly && $0.sharedWithCursorID == nil }.map { snapshot in
+        snapshots.filter { !$0.isAgentDetectionOnly }.map { snapshot in
             var entry: [String: Any] = [
                 "id": snapshot.id,
-                "name": snapshot.sharedDisplayName(among: snapshots),
+                "name": snapshot.name,
                 "provider": snapshot.provider.rawValue,
                 "primary": snapshot.primary,
                 "error": snapshot.isError
@@ -896,6 +901,136 @@ final class RemoteControlServer: ObservableObject {
         return try? JSONDecoder().decode(Envelope.self, from: payload).devices
     }
 
+    struct RevokeResult: Decodable, Sendable, Equatable {
+        let requestID: String
+        let id: String
+        let revoked: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case requestID = "request_id"
+            case id
+            case revoked
+        }
+    }
+
+    nonisolated static func parseListeningLine(_ text: String) -> Bool {
+        text.hasPrefix("listening=")
+    }
+
+    nonisolated static func parseRevokeResultLine(_ text: String) -> RevokeResult? {
+        guard text.hasPrefix("revoke_result=") else { return nil }
+        let payload = Data(text.dropFirst("revoke_result=".count).utf8)
+        return try? JSONDecoder().decode(RevokeResult.self, from: payload)
+    }
+
+    private func failAllPendingRevokes() {
+        let pending = pendingRevokes
+        pendingRevokes.removeAll()
+        for (_, cont) in pending {
+            cont.resume(returning: false)
+        }
+    }
+
+    func startAndWait(timeout: TimeInterval = 8) async -> Bool {
+        if !isRunning && !isStarting {
+            start()
+        }
+        let deadline = Date().addingTimeInterval(max(0.5, timeout))
+        while Date() < deadline {
+            if isRunning && isListening && token != nil && pairingCode != nil {
+                return true
+            }
+            if !isRunning && !isStarting && retiringProcess == nil && lastError != nil {
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return isRunning && isListening && token != nil && pairingCode != nil
+    }
+
+    func stopAndWait(timeout: TimeInterval = 5) async -> Bool {
+        stop()
+        let deadline = Date().addingTimeInterval(max(0.5, timeout))
+        while Date() < deadline {
+            if !isRunning && !isStarting && retiringProcess == nil {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return !isRunning && retiringProcess == nil
+    }
+
+    func restartAndWait(timeout: TimeInterval = 10) async -> Bool {
+        let startGen = companionGeneration
+        restart()
+        let deadline = Date().addingTimeInterval(max(0.5, timeout))
+        while Date() < deadline {
+            if companionGeneration > startGen && isRunning && isListening && token != nil && pairingCode != nil {
+                return true
+            }
+            if !isRunning && !isStarting && retiringProcess == nil && lastError != nil {
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return companionGeneration > startGen && isRunning && isListening && token != nil && pairingCode != nil
+    }
+
+    func revokeDeviceAndWait(id: String, timeout: TimeInterval = 5) async -> Bool? {
+        guard isRunning, let inputPipe else { return nil }
+        let requestID = UUID().uuidString.lowercased()
+        guard let data = try? JSONSerialization.data(withJSONObject: ["revoke": id, "request_id": requestID]),
+              var line = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        line.append("\n")
+        return await withCheckedContinuation { continuation in
+            pendingRevokes[requestID] = continuation
+            do {
+                try inputPipe.fileHandleForWriting.write(contentsOf: Data(line.utf8))
+            } catch {
+                pendingRevokes.removeValue(forKey: requestID)
+                continuation.resume(returning: false)
+                return
+            }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(timeout))
+                guard let self, let pending = self.pendingRevokes.removeValue(forKey: requestID) else { return }
+                pending.resume(returning: false)
+            }
+        }
+    }
+
+    func applyConfiguration(
+        hostMode newHostMode: HostMode?,
+        customHost newCustomHost: String?,
+        companionAppMode newCompanionMode: CompanionAppMode?,
+        sessionLifetime newLifetime: SessionLifetime?,
+        tailscaleHTTPSPort newPort: Int?,
+        manualTailscaleHost newManualHost: String?,
+        restartIfNeeded: Bool
+    ) async -> (restarted: Bool, ready: Bool) {
+        let needsRestart = isRunning && (
+            (newHostMode != nil && newHostMode != hostMode)
+            || (newCustomHost != nil && newCustomHost != customHost)
+            || (newLifetime != nil && newLifetime != sessionLifetime)
+        )
+        suppressHostModeRestart = true
+        if let newCustomHost { customHost = newCustomHost }
+        if let newHostMode { hostMode = newHostMode }
+        if let newCompanionMode { companionAppMode = newCompanionMode }
+        if let newLifetime { sessionLifetime = newLifetime }
+        if let newPort { _ = setTailscaleHTTPSPort(newPort) }
+        if let newManualHost { manualTailscaleHost = newManualHost }
+        suppressHostModeRestart = false
+
+        if needsRestart && restartIfNeeded {
+            let ready = await restartAndWait()
+            return (true, ready)
+        }
+        return (false, isRunning)
+    }
+
     /// End one device's session. Its next request fails auth and the phone returns to pairing.
     func revoke(_ device: PairedDevice) {
         guard isRunning, let inputPipe else { return }
@@ -912,6 +1047,19 @@ final class RemoteControlServer: ObservableObject {
     }
 
     private func parseOutputLine(_ text: String) {
+        if Self.parseListeningLine(text) {
+            isListening = true
+            return
+        }
+        if let ack = Self.parseRevokeResultLine(text) {
+            if ack.revoked {
+                pairedDevices.removeAll { $0.id == ack.id }
+            }
+            if let cont = pendingRevokes.removeValue(forKey: ack.requestID) {
+                cont.resume(returning: ack.revoked)
+            }
+            return
+        }
         if let devices = Self.parseDeviceLine(text) {
             pairedDevices = devices
             return
@@ -949,6 +1097,8 @@ final class RemoteControlServer: ObservableObject {
         stopTunnel()
         stopSnapshotPublishing()
         isRunning = false
+        isListening = false
+        failAllPendingRevokes()
         token = nil
         pairingCode = nil
         pairingCodeExpiresAt = nil
@@ -1244,7 +1394,7 @@ final class RemoteControlServer: ObservableObject {
         return "Tailscale reports this Mac as \(name), which isn't a .ts.net name. Enter the host by hand."
     }
 
-    private nonisolated static func readTailscaleServe(port: Int) -> (state: ServeState, host: String?) {
+    nonisolated static func readTailscaleServe(port: Int) -> (state: ServeState, host: String?) {
         let run = runTailscale(["serve", "status", "--json"])
         guard run.foundCLI else {
             return (.unreadable("Toki couldn't run the tailscale command to check HTTPS."), nil)

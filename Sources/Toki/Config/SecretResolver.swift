@@ -1,8 +1,13 @@
 import Foundation
 import os
 
+struct CredentialAccessRestrictedError: Error, LocalizedError {
+    let reason: String
+    var errorDescription: String? { reason }
+}
+
 enum SecretResolver {
-    static func resolve(account: AccountConfig) throws -> String {
+    static func resolve(account: AccountConfig, allowsKeyCommands: Bool = true) throws -> String {
         if let apiKey = account.apiKey, !apiKey.isEmpty {
             return apiKey
         }
@@ -10,6 +15,11 @@ enum SecretResolver {
             return value
         }
         if let command = account.apiKeyCommand, !command.isEmpty {
+            guard allowsKeyCommands else {
+                throw CredentialAccessRestrictedError(
+                    reason: "API key command blocked in standalone mode; open Toki.app or pass --allow-key-commands."
+                )
+            }
             let value = try runShell(command).trimmingCharacters(in: .whitespacesAndNewlines)
             if !value.isEmpty { return value }
         }

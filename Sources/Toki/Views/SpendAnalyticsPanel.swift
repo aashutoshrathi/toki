@@ -372,42 +372,67 @@ struct SpendAnalyticsPanel: View {
                     emptyState(icon: "chart.line.flattrend.xyaxis", text: "Not enough history yet")
                 }
             } else {
-                Chart {
-                    ForEach(points) { point in
-                        LineMark(
-                            x: .value("Time", point.timestamp),
-                            y: .value("Remaining", point.remainingRatio)
-                        )
-                        // Keyed on the display name, not the account id. The id is the registry's
-                        // internal key ("claude-1-user@example.com"), and Charts puts the series
-                        // value straight into the legend - so the legend was showing the raw key.
-                        .foregroundStyle(by: .value("Account", point.accountName))
-                        .lineStyle(StrokeStyle(lineWidth: 2))
+                let series = quotaLegendSeries(from: points)
+                VStack(alignment: .leading, spacing: 8) {
+                    Chart {
+                        ForEach(points) { point in
+                            LineMark(
+                                x: .value("Time", point.timestamp),
+                                y: .value("Remaining", point.remainingRatio)
+                            )
+                            // Keyed on the display name, not the account id. The id is the registry's
+                            // internal key ("claude-1-user@example.com"), and Charts puts the series
+                            // value straight into the legend - so the legend was showing the raw key.
+                            .foregroundStyle(by: .value("Account", point.accountName))
+                            .lineStyle(StrokeStyle(lineWidth: 2))
+                        }
                     }
-                }
-                .chartYAxis {
-                    AxisMarks(values: [0, 0.25, 0.5, 0.75, 1]) { _ in
-                        AxisGridLine()
-                        AxisValueLabel(format: PercentFormat())
+                    .chartForegroundStyleScale(
+                        domain: series.map(\.name),
+                        range: series.map(\.color)
+                    )
+                    .chartYAxis {
+                        AxisMarks(values: [0, 0.25, 0.5, 0.75, 1]) { _ in
+                            AxisGridLine()
+                            AxisValueLabel(format: PercentFormat())
+                        }
                     }
-                }
-                .chartXAxis {
-                    // Explicit marks and a range-appropriate format. The default produced labels
-                    // like "Jul 20 at 10 PM" - long enough that they collided and truncated to
-                    // "Jul 21 at 1…", which reads as a broken label rather than a time.
-                    AxisMarks(values: .automatic(desiredCount: 4)) { value in
-                        AxisGridLine()
-                        if let date = value.as(Date.self) {
-                            AxisValueLabel {
-                                Text(date, format: axisDateFormat)
-                                    .font(.system(size: 9))
+                    .chartXAxis {
+                        // Explicit marks and a range-appropriate format. The default produced labels
+                        // like "Jul 20 at 10 PM" - long enough that they collided and truncated to
+                        // "Jul 21 at 1…", which reads as a broken label rather than a time.
+                        AxisMarks(values: .automatic(desiredCount: 4)) { value in
+                            AxisGridLine()
+                            if let date = value.as(Date.self) {
+                                AxisValueLabel {
+                                    Text(date, format: axisDateFormat)
+                                        .font(.system(size: 9))
+                                }
+                            }
+                        }
+                    }
+                    .chartYScale(domain: 0...1)
+                    // SwiftUI Charts lays out bottom legends as an equal-width column grid, so one
+                    // long account name stretches every column and leaves a wide gap after short
+                    // names. Render a compact wrapping flow legend instead.
+                    .chartLegend(.hidden)
+                    .frame(height: 150)
+
+                    WrappingLegendLayout(horizontalSpacing: 12, verticalSpacing: 6) {
+                        ForEach(series) { item in
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(item.color)
+                                    .frame(width: 7, height: 7)
+                                Text(item.name)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
                         }
                     }
                 }
-                .chartYScale(domain: 0...1)
-                .chartLegend(position: .bottom, spacing: 8)
-                .frame(height: 180)
             }
         }
     }
@@ -457,6 +482,30 @@ struct SpendAnalyticsPanel: View {
             .sorted { $0.timestamp < $1.timestamp }
     }
 
+    private struct QuotaLegendSeries: Identifiable {
+        let name: String
+        let color: Color
+        var id: String { name }
+    }
+
+    private static let quotaSeriesPalette: [Color] = [
+        .blue, .green, .orange, .purple, .pink, .teal, .indigo, .mint
+    ]
+
+    private func quotaLegendSeries(from points: [QuotaPoint]) -> [QuotaLegendSeries] {
+        var seen = Set<String>()
+        var names: [String] = []
+        for point in points where seen.insert(point.accountName).inserted {
+            names.append(point.accountName)
+        }
+        return names.enumerated().map { index, name in
+            QuotaLegendSeries(
+                name: name,
+                color: Self.quotaSeriesPalette[index % Self.quotaSeriesPalette.count]
+            )
+        }
+    }
+
     private struct QuotaPoint: Identifiable {
         let id: String
         let timestamp: Date
@@ -490,18 +539,12 @@ struct SpendAnalyticsPanel: View {
 
     private func loadPiTotals() async {
         defer { isLoadingLocalTotals = false }
-        if store.snapshots.contains(where: { $0.provider == .pi }) {
-            piTotals = try? PiUsageClient.aggregate()
-        }
-        if store.snapshots.contains(where: { $0.provider == .openCode }) {
-            openCodeTotals = try? OpenCodeUsageClient.aggregate()
-        }
-        if store.snapshots.contains(where: { $0.provider == .sarvamCode }) {
-            sarvamCodeTotals = try? SarvamCodeUsageClient.aggregate()
-        }
-        if store.snapshots.contains(where: { $0.provider == .fx }) {
-            fxTotals = try? FxUsageClient.aggregate()
-        }
+        let providers = Set(store.snapshots.map(\.provider))
+        let report = await SpendReportService.loadLocalTotals(providers: providers)
+        piTotals = report.pi
+        openCodeTotals = report.openCode
+        sarvamCodeTotals = report.sarvam
+        fxTotals = report.fx
     }
 
     private var hasLocalCostProvider: Bool {
@@ -518,17 +561,7 @@ struct SpendAnalyticsPanel: View {
         }
     }
 
-    struct LocalSpendRow: Equatable {
-        let currencyCode: String
-        var today = 0.0
-        var week = 0.0
-        var month = 0.0
-        var allTime = 0.0
-        var todayTokens = 0.0
-        var weekTokens = 0.0
-        var monthTokens = 0.0
-        var allTimeTokens = 0.0
-    }
+    typealias LocalSpendRow = Toki.LocalSpendRow
 
     private var localSpendRows: [LocalSpendRow] {
         Self.spendRows(pi: piTotals, openCode: openCodeTotals, fx: fxTotals, sarvam: sarvamCodeTotals)
@@ -540,57 +573,7 @@ struct SpendAnalyticsPanel: View {
         fx: FxUsageClient.Totals?,
         sarvam: SarvamCodeUsageClient.Totals?
     ) -> [LocalSpendRow] {
-        var rows: [String: LocalSpendRow] = [:]
-        func add(_ amount: Double, currency: String, keyPath: WritableKeyPath<LocalSpendRow, Double>) {
-            var row = rows[currency] ?? LocalSpendRow(currencyCode: currency)
-            row[keyPath: keyPath] += amount
-            rows[currency] = row
-        }
-        func addUSD(costs: (Double, Double, Double, Double), tokens: (Double, Double, Double, Double)) {
-            add(costs.0, currency: "USD", keyPath: \.today)
-            add(costs.1, currency: "USD", keyPath: \.week)
-            add(costs.2, currency: "USD", keyPath: \.month)
-            add(costs.3, currency: "USD", keyPath: \.allTime)
-            add(tokens.0, currency: "USD", keyPath: \.todayTokens)
-            add(tokens.1, currency: "USD", keyPath: \.weekTokens)
-            add(tokens.2, currency: "USD", keyPath: \.monthTokens)
-            add(tokens.3, currency: "USD", keyPath: \.allTimeTokens)
-        }
-
-        if let pi {
-            addUSD(
-                costs: (pi.todayCost, pi.weekCost, pi.monthCost, pi.allTimeCost),
-                tokens: (pi.todayTokens, pi.weekTokens, pi.monthTokens, pi.allTimeTokens)
-            )
-        }
-        if let openCode {
-            addUSD(
-                costs: (openCode.todayCost, openCode.weekCost, openCode.monthCost, openCode.allTimeCost),
-                tokens: (openCode.todayTokens, openCode.weekTokens, openCode.monthTokens, openCode.allTimeTokens)
-            )
-        }
-        if let fx {
-            addUSD(
-                costs: (fx.todayCost, fx.weekCost, fx.monthCost, fx.allTimeCost),
-                tokens: (fx.todayTokens, fx.weekTokens, fx.monthTokens, fx.allTimeTokens)
-            )
-        }
-        if let sarvam {
-            for money in sarvam.todayCosts.sortedMoney { add(money.amount, currency: money.currencyCode, keyPath: \.today) }
-            for money in sarvam.weekCosts.sortedMoney { add(money.amount, currency: money.currencyCode, keyPath: \.week) }
-            for money in sarvam.monthCosts.sortedMoney { add(money.amount, currency: money.currencyCode, keyPath: \.month) }
-            for money in sarvam.allTimeCosts.sortedMoney { add(money.amount, currency: money.currencyCode, keyPath: \.allTime) }
-            let base = dominantCurrency(sarvam.allTimeCosts) ?? "USD"
-            add(Double(sarvam.todayTokens), currency: dominantCurrency(sarvam.todayCosts) ?? base, keyPath: \.todayTokens)
-            add(Double(sarvam.weekTokens), currency: dominantCurrency(sarvam.weekCosts) ?? base, keyPath: \.weekTokens)
-            add(Double(sarvam.monthTokens), currency: dominantCurrency(sarvam.monthCosts) ?? base, keyPath: \.monthTokens)
-            add(Double(sarvam.allTimeTokens), currency: base, keyPath: \.allTimeTokens)
-        }
-        return rows.values.sorted { $0.currencyCode < $1.currencyCode }
-    }
-
-    nonisolated private static func dominantCurrency(_ totals: MoneyTotals) -> String? {
-        totals.sortedMoney.max { $0.amount < $1.amount }?.currencyCode
+        SpendReportService.spendRows(pi: pi, openCode: openCode, fx: fx, sarvam: sarvam)
     }
 }
 
@@ -600,5 +583,55 @@ private struct PercentFormat: FormatStyle {
 
     func format(_ value: Double) -> String {
         "\(Int(value * 100))%"
+    }
+}
+
+private struct WrappingLegendLayout: Layout {
+    var horizontalSpacing: CGFloat = 12
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            if x > 0, x + horizontalSpacing + size.width > maxWidth {
+                x = 0
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > 0 { x += horizontalSpacing }
+            x += size.width
+            usedWidth = max(usedWidth, x)
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            if x > bounds.minX, x + horizontalSpacing + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            if x > bounds.minX { x += horizontalSpacing }
+            subview.place(
+                at: CGPoint(x: x, y: y),
+                proposal: ProposedViewSize(width: min(size.width, maxWidth), height: size.height)
+            )
+            x += size.width
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }

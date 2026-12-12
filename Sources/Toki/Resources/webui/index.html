@@ -17,6 +17,7 @@
     <div class="pair-brand"><svg width="30" height="30" aria-hidden="true"><use href="#toki-mark"/></svg><span>Toki Remote Control</span></div>
     <h2 id="pairtitle">Verify this device</h2>
     <p id="pairinstructions">Enter the six-digit code shown by Toki on your Mac.</p>
+    <p id="plainhttp" hidden>This link uses unencrypted HTTP. Pair only on a trusted network, or use Tailscale with HTTPS.</p>
     <div id="paircontrols">
       <div class="otp-wrap" id="otpwrap">
         <div class="otp-cells" aria-hidden="true">
@@ -79,7 +80,7 @@
 <button id="attentionjump" type="button" hidden></button>
 <div id="conn" role="status" hidden><span class="conn-dot"></span>Reconnecting to Toki on your Mac&#8230;</div>
 <button id="enablealerts" type="button" hidden><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span>Turn on alerts when an agent needs you</span></button>
-<div id="readonly" role="status">Read-only session — this agent is not running in a terminal, so you can follow its progress but cannot send replies.</div><div id="t3open" data-testid="T3OpenButtons" hidden></div>
+<div id="readonly" role="status">Read-only session. You can follow the agent’s progress here. You cannot send replies.</div><div id="t3open" data-testid="T3OpenButtons" hidden></div>
 <div id="log"></div>
 <div id="alert"></div>
 <button id="tolatest" type="button" hidden aria-label="Jump to latest">&#8595; New messages</button>

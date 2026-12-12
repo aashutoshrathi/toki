@@ -77,15 +77,46 @@ extension MenuBarRenderInputs: Equatable {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, AppUIControlling {
     private var statusItem: NSStatusItem!
     private var statusHostingView: PassthroughHostingView<MenuBarStatusView>?
     private let popover = NSPopover()
     private let store = UsageStore()
     private let updateChecker = UpdateChecker()
+    let navigation = MenuNavigation()
+    private let instanceLock: InstanceLock?
+    private let runtimePaths: RuntimePaths?
+    private let launchedInBackground: Bool
+    private var ipcServer: UnixSocketServer?
+    private var commandRouter: AppCommandRouter?
+
+    init(
+        instanceLock: InstanceLock? = nil,
+        runtimePaths: RuntimePaths? = nil,
+        launchedInBackground: Bool = false
+    ) {
+        self.instanceLock = instanceLock
+        self.runtimePaths = runtimePaths
+        self.launchedInBackground = launchedInBackground
+        super.init()
+    }
+
+    var isPopoverShown: Bool {
+        popover.isShown
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ipcServer?.stop()
+        ipcServer = nil
         RemoteControlServer.shared.stop()
+        instanceLock?.release()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !popover.isShown {
+            presentPopover(retriesRemaining: 6, activationPoint: nil)
+        }
+        return true
     }
 
     // A menu-bar (.accessory) app ships no menu bar, so the standard editing shortcuts never reach
@@ -107,8 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         DiagnosticLogger.shared.record(.info, component: "app", code: "launched", detail: "version=\(appVersion)")
         NSApp.setActivationPolicy(.accessory)
+        // What Accessibility read before anything could grant it. A grant made later is visible
+        // to the check but not to the AX connection this process already opened.
+        SystemPermissions.recordLaunchState()
         installEditMenu()
-        installCLISymlink()
+        repairLegacyCLISymlinkIfPresent()
+        startIPCServer()
 
         seedPreferredStatusItemPosition()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -131,7 +166,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.contentSize = NSSize(width: popoverWidth(), height: popoverHeight())
         let popoverController = NSHostingController(
-            rootView: MenuContentView(store: store, updateChecker: updateChecker)
+            rootView: MenuContentView(
+                store: store,
+                updateChecker: updateChecker,
+                navigation: navigation,
+                onShowOnboarding: { [weak self] in
+                    self?.popover.performClose(nil)
+                    self?.showOnboardingWindow()
+                }
+            )
         )
         // Keep AppKit's hosting layer clear so the popover's native material remains visible.
         popoverController.view.wantsLayer = true
@@ -141,6 +184,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
 
         updateChecker.startAutomaticChecks()
+
+        // A fresh install gets the setup window once. Reopening it is the More menu's job, so
+        // someone who closes it is not interrupted again on the next launch.
+        Task { @MainActor in
+            for await needsOnboarding in store.$needsOnboarding.values {
+                guard needsOnboarding, !launchedInBackground,
+                      !UserDefaults.standard.bool(forKey: Self.hasShownOnboardingWindowKey) else { continue }
+                showOnboardingWindow()
+            }
+        }
 
         // Two independent publishers, so each is cached and the item rebuilt from both.
         Task { @MainActor in
@@ -210,6 +263,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var latestContentWidth: CGFloat = 0
     private var notchController: NotchWindowController?
     private var railController: RailWindowController?
+    private let onboardingWindow = OnboardingWindowController.make()
+    private static let hasShownOnboardingWindowKey = "hasShownOnboardingWindow"
+
+    private func showOnboardingWindow() {
+        UserDefaults.standard.set(true, forKey: Self.hasShownOnboardingWindowKey)
+        onboardingWindow.show(store: store)
+    }
 
     // Replaces the status item rather than duplicating it. With no notch the toggle is a
     // no-op, so the app can never end up with no visible surface.
@@ -260,16 +320,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         railController?.update(snapshots: store.snapshots, quotaWindows: store.preferences.quotaDisplayWindows)
     }
 
-    private func installCLISymlink() {
-        guard let executableURL = Bundle.main.executableURL else { return }
-        let symlinkPath = "/usr/local/bin/toki"
-        let symlinkURL = URL(fileURLWithPath: symlinkPath)
-        guard (try? symlinkURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true
-                || (try? FileManager.default.destinationOfSymbolicLink(atPath: symlinkPath)) != executableURL.path else { return }
-        try? FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: executableURL)
-        if FileManager.default.fileExists(atPath: symlinkPath) {
-            DiagnosticLogger.shared.record(.info, component: "cli", code: "symlink_installed", detail: symlinkPath)
+    private func startIPCServer() {
+        guard let paths = runtimePaths ?? (try? RuntimeDirectory.resolve()) else { return }
+        let router = AppCommandRouter(
+            store: store,
+            updateChecker: updateChecker,
+            remoteServer: .shared,
+            uiController: self,
+            operationsURL: paths.operationsURL
+        )
+        commandRouter = router
+        let server = UnixSocketServer(socketURL: paths.socketURL) { data in
+            await router.handleRawFrame(data)
         }
+        do {
+            try server.start()
+            ipcServer = server
+            DiagnosticLogger.shared.record(.info, component: "ipc", code: "listening", detail: paths.socketURL.path)
+        } catch {
+            DiagnosticLogger.shared.record(.error, component: "ipc", code: "start_failed", detail: diagnosticErrorDetail(error))
+        }
+    }
+
+    func openDestination(_ destination: MenuDestination) async -> (opened: Bool, destination: String, errorCode: String?, errorMessage: String?) {
+        if case .setup = destination {
+            if popover.isShown { popover.performClose(nil) }
+            showOnboardingWindow()
+            return (true, "setup", nil, nil)
+        }
+        if store.needsOnboarding {
+            if case .tab(let tab) = destination, tab != .accounts {
+                return (false, navigation.currentDestinationName, "setup_required", "Toki has no connected accounts yet. Run `toki open setup` or `toki open settings`.")
+            }
+        }
+        navigation.navigate(to: destination)
+        if !popover.isShown {
+            presentPopover(retriesRemaining: 6, activationPoint: nil)
+            store.refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 60)
+            store.rescanProviders()
+            let deadline = Date().addingTimeInterval(0.8)
+            while !popover.isShown && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            popover.contentViewController?.view.window?.makeKey()
+        }
+        return (popover.isShown, navigation.currentDestinationName, nil, nil)
+    }
+
+    func togglePopoverFromCLI() async -> Bool {
+        if popover.isShown {
+            popover.performClose(nil)
+            return false
+        }
+        presentPopover(retriesRemaining: 6, activationPoint: nil)
+        store.refresh(keepsExistingSnapshots: true, minimumRefreshInterval: 60)
+        store.rescanProviders()
+        let deadline = Date().addingTimeInterval(0.8)
+        while !popover.isShown && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return popover.isShown
+    }
+
+    func closePopoverFromCLI() -> Bool {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        return !popover.isShown
+    }
+
+    func highlightStatusItemFromCLI() -> Bool {
+        guard let button = statusItem?.button else { return false }
+        button.highlight(true)
+        Task { @MainActor [weak button] in
+            try? await Task.sleep(for: .milliseconds(900))
+            button?.highlight(false)
+        }
+        return true
+    }
+
+    func quitAppFromCLI() {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(100))
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func repairLegacyCLISymlinkIfPresent() {
+        guard let executableURL = Bundle.main.executableURL else { return }
+        let legacyPath = "/usr/local/bin/toki"
+        let inspected = CLILinkManager.inspect(linkPath: legacyPath, currentExecutable: executableURL.path)
+        guard inspected.exists,
+              inspected.isSymlink,
+              inspected.pointsToTokiBundle,
+              !inspected.brewOwned,
+              !inspected.pointsToCurrentExecutable else { return }
+        _ = try? CLILinkManager.install(binDir: "/usr/local/bin", executablePath: executableURL.path)
     }
 
     private static let statusItemAutosaveName = "toki-status-item"

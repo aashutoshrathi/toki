@@ -25,7 +25,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-    <img src="docs/screenshot.png" alt="Toki menu bar popover with quota bars for Claude Code, Codex, Cursor, and OpenCode" width="420">
+    <img src="docs/screenshot.png" alt="Toki menu bar popover with quota bars for Claude Code, Codex, Grok Build, and OpenCode" width="420">
   </picture>
 </p>
 
@@ -42,9 +42,9 @@ See the [full 3.4.8 changelog](CHANGELOG.md#348---2026-12-01) for details.
 
 ## What Toki does
 
-If you move between Claude Code, Codex, Cursor, and half a dozen others during the day, each one keeps its own quota, its own bill, and its own idea of what is running. Toki puts all of it in one place.
+If you move between Claude Code, Codex, Grok Build, and half a dozen others during the day, each one keeps its own quota, its own bill, and its own idea of what is running. Toki puts all of it in one place.
 
-**Usage across every harness.** Live quota for Claude Code, Codex, Cursor, Grok Build, and Antigravity, with local token and spend tracking for OpenCode, Pi, Sarvam Code, and Vercel's fx. Whichever provider you are actively running sorts to the top. Multiple Claude Code accounts are discovered and switchable in one click.
+**Usage across every harness.** Live quota for Claude Code, Codex, Grok Build, and Antigravity, with local token and spend tracking for OpenCode, Pi, Sarvam Code, and Vercel's fx. Whichever provider you are actively running sorts to the top. Multiple Claude Code accounts are discovered and switchable in one click.
 
 **Analytics that go back further than the install.** Spend and token counts across today, this week, this month, and all time, plus a thirty-day heatmap filterable by provider. Both are read from each tool's own session history, so they cover work you did before Toki existed. Reported currencies are preserved.
 
@@ -58,8 +58,8 @@ Also: on-device Apple Intelligence summaries on macOS 26+, low-quota and session
 
 | | |
 |---|---|
-| **Quota tracked** | Claude Code (multi-account), Codex, Cursor, Grok Build, Antigravity |
-| **Spend tracked** | Cursor, OpenCode, Pi, Sarvam Code, Vercel's fx |
+| **Quota tracked** | Claude Code (multi-account), Codex, Grok Build, Antigravity |
+| **Spend tracked** | OpenCode, Pi, Sarvam Code, Vercel's fx |
 | **Sessions detected** | All of the above, plus Copilot CLI, Zed's agent panel, and ChatGPT-hosted Codex |
 
 Toki works especially well with [`claude-swap`](https://github.com/realiti4/claude-swap): it reads the same Claude Code account registry, so accounts switch without either tool reimplementing the other's credential handling.
@@ -101,12 +101,27 @@ swift run Toki                # run in place
 scripts/install-app.sh        # build a bundle and install to ~/Applications
 ```
 
+### CLI & Agent Skill
+
+Homebrew installs link `toki` automatically. For DMG or source builds, install the CLI link with:
+
+```sh
+/Applications/Toki.app/Contents/MacOS/Toki cli install
+```
+
+Install the built-in Toki Agent Skill globally for Claude Code, Codex, Cursor, OpenCode, Antigravity, and other compatible agents via [skills.sh](https://skills.sh/):
+
+```sh
+npx skills add aashutoshrathi/toki --skill toki -g
+```
+
 ## Documentation
 
 | | |
 |---|---|
+| [CLI & Agent Skill](docs/cli.md) | `toki` CLI commands, `--json` contract, single-instance IPC, and Agent Skill (`skills/toki`) |
 | [Configuration](docs/configuration.md) | Config file, accounts, labels, refresh cadence, state |
-| [Providers](docs/providers.md) | Claude Code, Codex, Cursor, Pi, Sarvam Code, OpenCode, fx, and the detection-only ones |
+| [Providers](docs/providers.md) | Claude Code, Codex, Grok Build, Pi, Sarvam Code, OpenCode, fx, and the detection-only ones |
 | [Features](docs/features.md) | Agents, Remote Control, heatmap, widgets, quota rings, notch mode, insights, notifications, updates |
 | [Remote Control](docs/remote-control.md) | Answering agents from your phone over Tailscale: setup, the three gates, paired devices, gotchas |
 | [Development](docs/development.md) | Building, concurrency checking, conventions, troubleshooting |

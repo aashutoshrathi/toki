@@ -3,11 +3,34 @@ import Foundation
 
 extension UsageStore {
     func updatePreferences(_ next: AppPreferences) {
+        let previous = preferences
         preferences = next
         usageState.preferences = next
         StateLoader.save(usageState)
         updateDerivedState(for: snapshots)
-        autoRedeemResets(in: snapshots, at: Date())
+        if autoResetSettingsChanged(from: previous, to: next) {
+            autoRedeemResets(in: snapshots, at: Date())
+        }
+    }
+
+    func updatePreferencesThrowing(_ next: AppPreferences) throws {
+        let previous = preferences
+        var nextState = usageState
+        nextState.preferences = next
+        try StateLoader.saveThrowing(nextState)
+        usageState = nextState
+        preferences = next
+        updateDerivedState(for: snapshots)
+        if autoResetSettingsChanged(from: previous, to: next) {
+            autoRedeemResets(in: snapshots, at: Date())
+        }
+    }
+
+    private func autoResetSettingsChanged(from previous: AppPreferences, to next: AppPreferences) -> Bool {
+        previous.autoResetEnabled != next.autoResetEnabled
+            || previous.autoResetWeeklyPercentLeft != next.autoResetWeeklyPercentLeft
+            || previous.autoResetWeeklyMinHoursRemaining != next.autoResetWeeklyMinHoursRemaining
+            || previous.autoResetMinutesBeforeExpiry != next.autoResetMinutesBeforeExpiry
     }
 
     func setDND(_ isEnabled: Bool) {

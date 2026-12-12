@@ -21,6 +21,9 @@ struct SetupChecklistView: View {
     /// False where a section header already names this list, so the collapsed row leads with
     /// the count instead of repeating the word "Permissions" directly under it.
     var showsCollapsedTitle = true
+    /// The first-run list scrolls inside half the popover by default. A window with its own
+    /// scroll view turns this off so the two do not nest.
+    var scrollsList = true
 
     @State private var steps: [SetupStep] = []
     @State private var expanded = false
@@ -84,7 +87,7 @@ struct SetupChecklistView: View {
             }
         }
 
-        if mode == .firstRun {
+        if mode == .firstRun, scrollsList {
             ScrollView(.vertical) { rows }
                 .frame(maxHeight: popoverHeight() / 2)
                 .scrollBounceBehavior(.basedOnSize)
@@ -174,7 +177,9 @@ struct SetupChecklistView: View {
             return "Answer each dialog as it appears. Refusing one only turns off what it was for."
         }
         if requestable.isEmpty {
-            return "Nothing left to allow. Everything Toki asks macOS for is listed here, with what it is used for."
+            return outstanding.isEmpty
+                ? "Nothing left to allow. Everything Toki asks macOS for is listed here, with what it is used for."
+                : "Everything Toki asks macOS for is listed here. Finish the remaining step to use it."
         }
         return "Everything Toki asks macOS for, and why. Grant them now, or one at a time as you use the features - nothing is requested until you press a button."
     }
@@ -308,6 +313,11 @@ struct SetupChecklistView: View {
             remoteControlRunning: remoteServer.isRunning,
             accessibilityRequested: accessibilityRequested
         )
+        // The guide is gone and the grant never landed: the row should offer Allow again
+        // rather than send someone to restart for a permission they never gave.
+        if accessibilityRequested, !facts.accessibilityGranted, !PermissionGuideController.shared.isShowing {
+            accessibilityRequested = false
+        }
         steps = SetupChecklist.steps(from: facts, mode: mode)
     }
 

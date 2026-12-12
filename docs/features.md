@@ -18,7 +18,8 @@ Follow a running agent from your phone and answer it: send a message, approve or
 2. iTerm2, addressed by tty through AppleScript, which does not steal focus or disturb the window you are looking at.
 3. Ghostty, addressed by tty through AppleScript. This focuses the selected surface.
 4. Rex, addressed by its `REX_BLOCK` id through the local `rex` CLI, which does not steal focus and needs no macOS Automation or Accessibility permission.
-5. Terminal.app, by selecting the tab with that tty and sending keystrokes through System Events.
+
+Bare Terminal.app tabs are read-only. Run the agent inside tmux in Terminal.app to reply from your phone.
 
 The text and the submitting Return are sent as two events with a short gap. Sent together, a TUI like Claude Code reads the trailing carriage return as part of the paste and inserts a newline instead of submitting.
 
@@ -63,7 +64,7 @@ On by default. The same provider-colored rings render inside the Accounts panel,
 
 When a provider reports trouble on its own status page, the account card says so: a coloured dot on the account logo, and, once the card is open, a line naming what is down with a link to the page. A provider that is operational shows nothing.
 
-Toki reads the public Statuspage summaries that Claude, OpenAI, GitHub, and Cursor publish, unauthenticated and at most once every five minutes, and only for providers you actually have, so a Claude-only install never calls OpenAI's page. Each provider is matched to its own components (Codex covers Codex API, Codex Web, and Codex in ChatGPT Desktop), so an unrelated outage elsewhere on the same page, Sora for instance, is never reported as yours. A provider the page does not break out falls back to that page's overall state. Every change lands in the Events tab.
+Toki reads the public Statuspage summaries that Claude, OpenAI, and GitHub publish, unauthenticated and at most once every five minutes, and only for providers you actually have, so a Claude-only install never calls OpenAI's page. Each provider is matched to its own components (Codex covers Codex API, Codex Web, and Codex in ChatGPT Desktop), so an unrelated outage elsewhere on the same page, Sora for instance, is never reported as yours. A provider the page does not break out falls back to that page's overall state. Every change lands in the Events tab.
 
 ## Live in the notch (experimental)
 
@@ -98,6 +99,18 @@ time, with Accessibility last because answering that one means a trip to System 
 any of them only turns off what it was for. The list stays until you have worked through it or
 put it away, so connecting an account does not sweep it off screen halfway through.
 
+A fresh install also gets a **setup window** with the account connect rows and the same checklist,
+so the whole first run fits in one place instead of a menu-bar popover that closes the moment you
+click System Settings. It can be reopened from **More › Set up Toki…** at any time.
+
+Accessibility gets a **guide beside System Settings** rather than a bare pane. Toki opens the
+right list and floats a panel next to it with the app as a tile: drag the tile into the list, and
+the guide closes once the grant lands. The panel follows the Settings window, hides when another
+app is in front, and reopens the pane if it was closed before the permission was granted. On
+macOS 27.3, where the list stops accepting dropped tiles, the guide says to use the pane's own
+`+` control instead. A grant made while Toki is running is visible to the check but not to the
+AX connection Toki already opened, so the checklist offers the restart that makes it usable.
+
 Afterwards the same list becomes a status board under Settings, and shows only what applies to
 this Mac right now: Automation lists the terminals you actually have installed, Accessibility
 appears while an editor whose windows Toki raises is running, Local Network while Remote Control
@@ -106,6 +119,12 @@ is on.
 Local network is the one Toki cannot bring forward: macOS asks for it when the server first
 answers a device, so the checklist explains when to expect it rather than offering a button that
 could not do anything.
+
+## CLI and Agent Skill
+
+The `toki` CLI talks to the running menu-bar app over a private Unix socket (`~/.toki/run/toki.sock`) instead of launching a second GUI process, and falls back to standalone mode when the app is closed. Every command supports `--json` with deterministic exit codes and safety guards (`--dry-run`, `--yes`), covering quotas, reset windows and credits, active agents, daily and spend analytics, Remote Control, configuration, updates, and UI focus (`toki open`, `toki highlight`).
+
+Toki also ships a default Agent Skill at `skills/toki/SKILL.md`, installable globally via `npx skills add aashutoshrathi/toki --skill toki -g`. See [Toki CLI](cli.md).
 
 On a fresh install Toki no longer reads Claude Code's sign-in out of the Keychain until the
 checklist's Keychain row is used, so opening the menu for the first time raises no dialog. A Mac
