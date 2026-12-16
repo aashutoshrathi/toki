@@ -62,7 +62,7 @@ On by default. The same provider-colored rings render inside the Accounts panel,
 
 ## Hidden account cards
 
-Every account card in the Accounts list has a small eye button in its header. Hiding a card folds it under a **Hidden (n)** chevron at the bottom of the list; expanding that section shows the hidden cards, each with an eye button to bring it back. A provider with several accounts hides per account from each sub-card, or all at once from the group header, and hidden accounts also leave the quota rings. The choice persists across relaunch. Hiding is display only — the account keeps refreshing, keeps any menu-bar pin, and still sends notifications.
+Every account card in the Accounts list has a small eye button in its header. Hiding a card folds it under a **Hidden (n)** chevron at the bottom of the list; expanding that section shows the hidden cards, each with an eye button to bring it back. A provider with several accounts hides per account from each sub-card, or all at once from the group header, and hidden accounts also leave the quota rings. The choice persists across relaunch. Hiding is display only: the account keeps refreshing, keeps any menu-bar pin, and still sends notifications.
 
 ## Provider outages
 

@@ -164,7 +164,7 @@ struct AccountCard: View {
 
                 collapsedSummary
 
-                HideCardButton(isHidden: isHiddenCard, subject: displayedAccountIdentifier) {
+                HideCardButton(isHidden: isHiddenCard, subject: displayedAccountIdentifier, isHovered: isHovered) {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         store.setAccountsHidden([snapshot.id], hidden: !isHiddenCard)
                     }

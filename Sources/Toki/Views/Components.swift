@@ -406,6 +406,10 @@ struct ErrorBanner: View {
 struct HideCardButton: View {
     var isHidden: Bool
     var subject: String
+    /// Faint until the card is hovered, so headers that also carry a switch or
+    /// reset control do not read as a row of buttons. Always full strength on a
+    /// hidden card, where it is the way back.
+    var isHovered: Bool = false
     var action: () -> Void
 
     var body: some View {
@@ -417,7 +421,8 @@ struct HideCardButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isHidden ? "Show \(subject) again" : "Hide \(subject) — it moves under Hidden at the bottom")
+        .opacity(isHidden || isHovered ? 1 : 0.35)
+        .help(isHidden ? "Show \(subject) again" : "Hide \(subject). It moves under Hidden at the bottom")
         .accessibilityLabel(isHidden ? "Show \(subject)" : "Hide \(subject)")
         .pointerOnHover()
     }

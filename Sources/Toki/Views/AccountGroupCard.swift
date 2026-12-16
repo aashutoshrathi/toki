@@ -102,7 +102,7 @@ struct AccountGroupCard: View {
             // grouping, so a group is always all-visible or all-hidden and this never has to
             // guess which half the user meant; single accounts toggle from their own card
             // inside the expanded group.
-            HideCardButton(isHidden: isHiddenGroup, subject: "\(provider.displayName) accounts") {
+            HideCardButton(isHidden: isHiddenGroup, subject: "\(provider.displayName) accounts", isHovered: isHovered) {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     store.setAccountsHidden(snapshots.map(\.id), hidden: !isHiddenGroup)
                 }
