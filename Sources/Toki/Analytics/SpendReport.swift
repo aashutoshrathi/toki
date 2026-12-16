@@ -25,11 +25,29 @@ struct ProviderSpendBreakdown: Equatable, Sendable {
     let allTimeTokens: Double
 }
 
-struct LocalSpendSnapshot: Sendable {
+struct LocalSpendSnapshot: Equatable, Sendable {
     var pi: PiUsageClient.Totals?
     var openCode: OpenCodeUsageClient.Totals?
     var sarvam: SarvamCodeUsageClient.Totals?
     var fx: FxUsageClient.Totals?
+
+    /// True when no provider produced totals at all - every local store was
+    /// absent or unreadable. Distinct from totals that are present but zero.
+    var isEmpty: Bool {
+        pi == nil && openCode == nil && sarvam == nil && fx == nil
+    }
+
+    /// The same snapshot with totals for providers outside `providers`
+    /// dropped, so a cached snapshot never shows spend for a provider that
+    /// has since been removed or stopped being detected.
+    func filtered(to providers: Set<Provider>) -> LocalSpendSnapshot {
+        var copy = self
+        if !providers.contains(.pi) { copy.pi = nil }
+        if !providers.contains(.openCode) { copy.openCode = nil }
+        if !providers.contains(.sarvamCode) { copy.sarvam = nil }
+        if !providers.contains(.fx) { copy.fx = nil }
+        return copy
+    }
 
     var rows: [LocalSpendRow] {
         SpendReportService.spendRows(pi: pi, openCode: openCode, fx: fx, sarvam: sarvam)
@@ -102,26 +120,32 @@ struct LocalSpendSnapshot: Sendable {
 
 enum SpendReportService {
     static func loadLocalTotals(providers: Set<Provider>? = nil) async -> LocalSpendSnapshot {
-        await Task.detached(priority: .utility) {
-            func shouldLoad(_ provider: Provider) -> Bool {
-                guard let providers else { return true }
-                return providers.contains(provider)
-            }
-            var snapshot = LocalSpendSnapshot()
-            if shouldLoad(.pi) {
-                snapshot.pi = try? PiUsageClient.aggregate()
-            }
-            if shouldLoad(.openCode) {
-                snapshot.openCode = try? OpenCodeUsageClient.aggregate()
-            }
-            if shouldLoad(.sarvamCode) {
-                snapshot.sarvam = try? SarvamCodeUsageClient.aggregate()
-            }
-            if shouldLoad(.fx) {
-                snapshot.fx = try? FxUsageClient.aggregate()
-            }
-            return snapshot
-        }.value
+        func shouldLoad(_ provider: Provider) -> Bool {
+            guard let providers else { return true }
+            return providers.contains(provider)
+        }
+        // Each aggregate scans a different tool's on-disk store (JSONL trees,
+        // a SQLite database through the sqlite3 CLI, a ledger file) and none
+        // of them depends on another, so run them concurrently instead of
+        // paying the sum of all four scans on every revalidation.
+        async let pi = load(enabled: shouldLoad(.pi)) { try? PiUsageClient.aggregate() }
+        async let openCode = load(enabled: shouldLoad(.openCode)) { try? OpenCodeUsageClient.aggregate() }
+        async let sarvam = load(enabled: shouldLoad(.sarvamCode)) { try? SarvamCodeUsageClient.aggregate() }
+        async let fx = load(enabled: shouldLoad(.fx)) { try? FxUsageClient.aggregate() }
+        var snapshot = LocalSpendSnapshot()
+        snapshot.pi = await pi
+        snapshot.openCode = await openCode
+        snapshot.sarvam = await sarvam
+        snapshot.fx = await fx
+        return snapshot
+    }
+
+    private static func load<T: Sendable>(
+        enabled: Bool,
+        _ work: @escaping @Sendable () -> T?
+    ) async -> T? {
+        guard enabled else { return nil }
+        return await Task.detached(priority: .utility) { work() }.value
     }
 
     static func spendRows(

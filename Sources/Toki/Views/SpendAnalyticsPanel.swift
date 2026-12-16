@@ -3,11 +3,10 @@ import SwiftUI
 
 struct SpendAnalyticsPanel: View {
     @ObservedObject var store: UsageStore
-    @State private var piTotals: PiUsageClient.Totals?
-    @State private var openCodeTotals: OpenCodeUsageClient.Totals?
-    @State private var sarvamCodeTotals: SarvamCodeUsageClient.Totals?
-    @State private var fxTotals: FxUsageClient.Totals?
-    @State private var isLoadingLocalTotals = true
+    // Local spend totals live in the store's stale-while-revalidate cache, not
+    // in view state: this view is recreated on every tab switch, so @State
+    // totals meant a placeholder flash and a full rescan of the local stores
+    // on every Analytics open. See UsageStore+Analytics.swift.
     @State private var selectedRange: TimeRange = .day
     @State private var selectedAgentID: Int32?
 
@@ -39,7 +38,12 @@ struct SpendAnalyticsPanel: View {
             .padding(2)
         }
         .frame(maxHeight: .infinity)
-        .task { await loadPiTotals() }
+        .task { store.refreshLocalSpend() }
+        // A local provider appearing while the tab is open has no cached
+        // totals; revalidate for it instead of waiting for the next open.
+        .onChange(of: store.localSpendProviders) { _, _ in
+            store.refreshLocalSpend()
+        }
     }
 
     // MARK: - Summary
@@ -113,10 +117,11 @@ struct SpendAnalyticsPanel: View {
                 }
                 .redacted(reason: .placeholder)
             } else {
-                ForEach(localSpendRows, id: \.currencyCode) { row in
+                let rows = localSpendRows
+                ForEach(rows, id: \.currencyCode) { row in
                     let tokens = row.allTimeTokens > 0
                     VStack(alignment: .leading, spacing: 4) {
-                        if localSpendRows.count > 1 {
+                        if rows.count > 1 {
                             Text(row.currencyCode)
                                 .font(.system(size: 9, weight: .medium))
                                 .foregroundStyle(.tertiary)
@@ -137,8 +142,13 @@ struct SpendAnalyticsPanel: View {
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.top, 4)
-                ForEach(sessionCostGroups(costAgents), id: \.currencyCode) { group in
-                    sessionCostChart(agents: group.agents, currencyCode: group.currencyCode)
+                let groups = sessionCostGroups(costAgents)
+                ForEach(groups, id: \.currencyCode) { group in
+                    sessionCostChart(
+                        agents: group.agents,
+                        currencyCode: group.currencyCode,
+                        showsCurrencyLabel: groups.count > 1
+                    )
                 }
             }
 
@@ -169,9 +179,13 @@ struct SpendAnalyticsPanel: View {
     }
 
     @ViewBuilder
-    private func sessionCostChart(agents: [ActiveAgent], currencyCode: String) -> some View {
+    private func sessionCostChart(
+        agents: [ActiveAgent],
+        currencyCode: String,
+        showsCurrencyLabel: Bool
+    ) -> some View {
         let totalCost = agents.compactMap(\.sessionUsage?.cost).reduce(0, +)
-        if sessionCostGroups(store.activeAgents).count > 1 {
+        if showsCurrencyLabel {
             Text(currencyCode)
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(.tertiary)
@@ -363,8 +377,15 @@ struct SpendAnalyticsPanel: View {
                 }
             }
 
-            // Quota history chart
-            let points = chartData
+            // Quota history chart, memoised in the store: recomputing it here
+            // re-filtered and re-sorted the full history on every render.
+            let chart = store.quotaChartData(
+                rangeDays: selectedRange.days,
+                accounts: store.snapshots.map {
+                    QuotaChartAccount(id: $0.id, name: $0.name, provider: $0.provider, isError: $0.isError)
+                }
+            )
+            let points = chart.points
             if points.isEmpty {
                 if quotaProviders.isEmpty {
                     emptyState(icon: "chart.line.flattrend.xyaxis", text: "No quota data yet")
@@ -372,7 +393,12 @@ struct SpendAnalyticsPanel: View {
                     emptyState(icon: "chart.line.flattrend.xyaxis", text: "Not enough history yet")
                 }
             } else {
-                let series = quotaLegendSeries(from: points)
+                let series = chart.legendNames.enumerated().map { index, name in
+                    QuotaLegendSeries(
+                        name: name,
+                        color: Self.quotaSeriesPalette[index % Self.quotaSeriesPalette.count]
+                    )
+                }
                 VStack(alignment: .leading, spacing: 8) {
                     Chart {
                         ForEach(points) { point in
@@ -450,38 +476,6 @@ struct SpendAnalyticsPanel: View {
         }
     }
 
-    private var chartData: [QuotaPoint] {
-        let cutoff = selectedRange.days.flatMap { Calendar.current.date(byAdding: .day, value: -$0, to: Date()) }
-        let aliasMap = Dictionary(store.snapshots.map { ($0.id, $0.name) }, uniquingKeysWith: { _, last in last })
-        // When a provider has exactly one active account, remap all its history entries to
-        // that account's ID. This prevents old auto-detected IDs (e.g. "claude-code") and
-        // configured IDs (e.g. "claude-1-user@gmail.com") from appearing as separate lines.
-        let activeByProvider = Dictionary(grouping: store.snapshots.filter { !$0.isError }, by: \.provider)
-        let remapTable: [String: String] = store.history.reduce(into: [:]) { table, entry in
-            guard table[entry.accountID] == nil,
-                  let active = activeByProvider[entry.provider],
-                  active.count == 1, let sole = active.first,
-                  sole.id != entry.accountID else { return }
-            table[entry.accountID] = sole.id
-        }
-        return store.history
-            .filter { entry in
-                guard let cutoff else { return true }
-                return entry.timestamp >= cutoff
-            }
-            .compactMap { entry -> QuotaPoint? in
-                guard let ratio = entry.remainingRatio else { return nil }
-                let resolvedID = remapTable[entry.accountID] ?? entry.accountID
-                return QuotaPoint(
-                    timestamp: entry.timestamp,
-                    accountID: resolvedID,
-                    accountName: aliasMap[resolvedID] ?? entry.accountName,
-                    remainingRatio: ratio
-                )
-            }
-            .sorted { $0.timestamp < $1.timestamp }
-    }
-
     private struct QuotaLegendSeries: Identifiable {
         let name: String
         let color: Color
@@ -491,36 +485,6 @@ struct SpendAnalyticsPanel: View {
     private static let quotaSeriesPalette: [Color] = [
         .blue, .green, .orange, .purple, .pink, .teal, .indigo, .mint
     ]
-
-    private func quotaLegendSeries(from points: [QuotaPoint]) -> [QuotaLegendSeries] {
-        var seen = Set<String>()
-        var names: [String] = []
-        for point in points where seen.insert(point.accountName).inserted {
-            names.append(point.accountName)
-        }
-        return names.enumerated().map { index, name in
-            QuotaLegendSeries(
-                name: name,
-                color: Self.quotaSeriesPalette[index % Self.quotaSeriesPalette.count]
-            )
-        }
-    }
-
-    private struct QuotaPoint: Identifiable {
-        let id: String
-        let timestamp: Date
-        let accountID: String
-        let accountName: String
-        let remainingRatio: Double
-
-        init(timestamp: Date, accountID: String, accountName: String, remainingRatio: Double) {
-            self.id = "\(timestamp.timeIntervalSince1970)-\(accountID)"
-            self.timestamp = timestamp
-            self.accountID = accountID
-            self.accountName = accountName
-            self.remainingRatio = remainingRatio
-        }
-    }
 
     // MARK: - Shared
 
@@ -537,14 +501,21 @@ struct SpendAnalyticsPanel: View {
         .padding(.vertical, 24)
     }
 
-    private func loadPiTotals() async {
-        defer { isLoadingLocalTotals = false }
-        let providers = Set(store.snapshots.map(\.provider))
-        let report = await SpendReportService.loadLocalTotals(providers: providers)
-        piTotals = report.pi
-        openCodeTotals = report.openCode
-        sarvamCodeTotals = report.sarvam
-        fxTotals = report.fx
+    /// Cached totals filtered to the providers still present, so stale data
+    /// renders immediately and a removed provider never lingers.
+    private var localSpendSnapshot: LocalSpendSnapshot? {
+        store.localSpendSnapshot?.filtered(to: store.localSpendProviders)
+    }
+
+    private var piTotals: PiUsageClient.Totals? { localSpendSnapshot?.pi }
+    private var openCodeTotals: OpenCodeUsageClient.Totals? { localSpendSnapshot?.openCode }
+    private var sarvamCodeTotals: SarvamCodeUsageClient.Totals? { localSpendSnapshot?.sarvam }
+    private var fxTotals: FxUsageClient.Totals? { localSpendSnapshot?.fx }
+
+    /// Placeholder only for the true first load. With anything cached, the
+    /// stale totals stay on screen while revalidation runs behind them.
+    private var isLoadingLocalTotals: Bool {
+        store.isLoadingLocalSpend && store.localSpendSnapshot == nil
     }
 
     private var hasLocalCostProvider: Bool {
@@ -564,7 +535,7 @@ struct SpendAnalyticsPanel: View {
     typealias LocalSpendRow = Toki.LocalSpendRow
 
     private var localSpendRows: [LocalSpendRow] {
-        Self.spendRows(pi: piTotals, openCode: openCodeTotals, fx: fxTotals, sarvam: sarvamCodeTotals)
+        localSpendSnapshot?.rows ?? []
     }
 
     nonisolated static func spendRows(

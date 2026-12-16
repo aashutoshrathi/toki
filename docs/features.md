@@ -47,6 +47,8 @@ The scale runs through 64 interpolated shades. Adjacent shades are deliberately 
 
 Days Toki could not read are distinguished from days with no activity. The first is a failure and says so; the second says "No usage".
 
+The Analytics tab as a whole is stale-while-revalidate: spend totals, the heatmap and the quota-history chart render from the last computed values the moment the tab opens, and refresh behind them. Local spend stores are rescanned at most once a minute (a newly detected local provider forces a refresh), and a scan that reads nothing leaves the previous totals in place rather than blanking the tab.
+
 ## Desktop widgets
 
 Two macOS WidgetKit widgets, each in small and medium sizes, live on the desktop or in Notification Center:
