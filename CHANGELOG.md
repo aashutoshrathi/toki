@@ -7,6 +7,7 @@ One Line: Get a native notification the moment an agent starts waiting on you.
 ### What's new
 
 - **Toki now tells you when an agent starts waiting.** A native macOS notification fires when a session parks on a question or a permission prompt, with the agent's own words as the body, and clicking it lands on that agent's terminal or app. One notification per waiting episode - an agent that stays blocked does not repeat, and a second agent blocking minutes later is not silenced by the quota-notification cooldown. DND and the notifications toggle still apply, and every announcement is recorded in Events. Detection is not instant: agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, and a session has to sit quiet for 10 seconds before it counts as blocked rather than busy, so expect up to about a minute between an agent stopping and the notification arriving. Agents already waiting when Toki launches do not notify; the next episode does.
+- **Hide the account cards you don't look at.** Every card in the Accounts list has a small eye button; hiding a card folds it under a **Hidden** chevron at the bottom of the list, where it can be expanded and restored. Multi-account providers hide per account - or all at once from the group header - and the choice survives relaunch. Hiding is display only: the account keeps refreshing, keeps any menu-bar pin, and still notifies.
 
 ### Fixes
 

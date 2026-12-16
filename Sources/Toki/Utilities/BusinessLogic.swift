@@ -748,6 +748,28 @@ func accountGroups(for snapshots: [AccountSnapshot]) -> [AccountGroup] {
     }
 }
 
+/// Splits the accounts list into the cards shown inline and the ones folded under the
+/// Hidden chevron, preserving the incoming order in both halves so a card keeps its place
+/// relative to its neighbours whichever side it is on. Hidden ids with no matching snapshot
+/// (the account was removed, or has not loaded yet) simply match nothing.
+func partitionHiddenAccounts(
+    _ snapshots: [AccountSnapshot],
+    hiddenAccountIDs: [String]
+) -> (visible: [AccountSnapshot], hidden: [AccountSnapshot]) {
+    guard !hiddenAccountIDs.isEmpty else { return (snapshots, []) }
+    let hiddenIDs = Set(hiddenAccountIDs)
+    var visible: [AccountSnapshot] = []
+    var hidden: [AccountSnapshot] = []
+    for snapshot in snapshots {
+        if hiddenIDs.contains(snapshot.id) {
+            hidden.append(snapshot)
+        } else {
+            visible.append(snapshot)
+        }
+    }
+    return (visible, hidden)
+}
+
 struct BreakSuggestion {
     var title: String
     var detail: String

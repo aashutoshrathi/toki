@@ -8,6 +8,7 @@ struct MenuContentView: View {
     @ObservedObject private var remoteServer = RemoteControlServer.shared
     @State private var showMoreActions = false
     @State private var hoveredMoreAction: String?
+    @State private var showHiddenCards = false
 
     var body: some View {
         Group {
@@ -393,7 +394,10 @@ struct MenuContentView: View {
     private var accountsContent: some View {
         VStack(spacing: 0) {
             if showsQuotaRings {
-                QuotaRingsPanel(snapshots: store.snapshots, quotaWindows: store.preferences.quotaDisplayWindows) {
+                // Hidden accounts leave the rings too: hiding a provider and still seeing its
+                // ring at the top of the same panel would make the hide feel broken. The menu
+                // bar is a separate, explicit pin choice and is not touched.
+                QuotaRingsPanel(snapshots: visibleSnapshots, quotaWindows: store.preferences.quotaDisplayWindows) {
                     var next = store.preferences
                     next.quotaRingsEnabled = false
                     store.updatePreferences(next)
@@ -411,27 +415,15 @@ struct MenuContentView: View {
     private var accountList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                let groups = providerAccountGroups
+                let partitioned = partitionHiddenAccounts(
+                    sortedSnapshots,
+                    hiddenAccountIDs: store.preferences.hiddenAccountIDs
+                )
+                let groups = Toki.accountGroups(for: partitioned.visible)
+                let hiddenGroups = Toki.accountGroups(for: partitioned.hidden)
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(groups) { group in
-                        if group.snapshots.count == 1, let snapshot = group.snapshots.first {
-                            AccountCard(snapshot: snapshot, store: store) { id in
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        proxy.scrollTo(id, anchor: .top)
-                                    }
-                                }
-                            }
-                            .id(snapshot.id)
-                        } else {
-                            AccountGroupCard(snapshots: group.snapshots, store: store) { id in
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        proxy.scrollTo(id, anchor: .top)
-                                    }
-                                }
-                            }
-                        }
+                        accountGroupCard(group, proxy: proxy, idPrefix: "visible")
 
                         if group.id != groups.last?.id {
                             Divider()
@@ -439,23 +431,108 @@ struct MenuContentView: View {
                                 .padding(.vertical, 2)
                         }
                     }
+
+                    // The way back for hidden cards. Present whenever anything is hidden -
+                    // including when everything is, so hiding the last card never strands the
+                    // user with an empty list and no visible route to undo it.
+                    if !partitioned.hidden.isEmpty {
+                        if !groups.isEmpty {
+                            Divider()
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 2)
+                        }
+
+                        hiddenCardsHeader(count: partitioned.hidden.count)
+
+                        if showHiddenCards {
+                            ForEach(hiddenGroups) { group in
+                                accountGroupCard(group, proxy: proxy, idPrefix: "hidden")
+                                    .opacity(0.75)
+
+                                if group.id != hiddenGroups.last?.id {
+                                    Divider()
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
                 }
                 .padding(.trailing, 8)
+                .animation(.easeInOut(duration: 0.2), value: showHiddenCards)
+                .animation(.easeInOut(duration: 0.2), value: store.preferences.hiddenAccountIDs)
             }
             .frame(maxHeight: .infinity)
         }
     }
 
-    // Accounts of one provider are drawn as a single card once there is more than one, so the
-    // list groups by provider while keeping the provider's position from its first account.
-    private var providerAccountGroups: [AccountGroup] {
-        Toki.accountGroups(for: sortedSnapshots)
+    private func hiddenCardsHeader(count: Int) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showHiddenCards.toggle()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(showHiddenCards ? 90 : 0))
+                    .frame(width: 12)
+                Image(systemName: "eye.slash")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Hidden (\(count))")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(showHiddenCards ? "Collapse hidden accounts" : "Show hidden accounts")
+        .accessibilityLabel("Hidden accounts, \(count)")
+        .accessibilityValue(showHiddenCards ? "Expanded" : "Collapsed")
+        .pointerOnHover()
+    }
+
+    @ViewBuilder
+    private func accountGroupCard(_ group: AccountGroup, proxy: ScrollViewProxy, idPrefix: String) -> some View {
+        // Accounts of one provider are drawn as a single card once there is more than one, so
+        // the list groups by provider while keeping the provider's position from its first
+        // account. Grouping happens after the hidden partition, so hiding one of two accounts
+        // leaves the other as an ordinary single card.
+        if group.snapshots.count == 1, let snapshot = group.snapshots.first {
+            AccountCard(snapshot: snapshot, store: store) { id in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        proxy.scrollTo(id, anchor: .top)
+                    }
+                }
+            }
+            .id(snapshot.id)
+        } else {
+            AccountGroupCard(snapshots: group.snapshots, store: store) { id in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        proxy.scrollTo(id, anchor: .top)
+                    }
+                }
+            }
+            .id("\(idPrefix)-\(group.provider.rawValue)")
+        }
+    }
+
+    private var visibleSnapshots: [AccountSnapshot] {
+        partitionHiddenAccounts(
+            store.snapshots,
+            hiddenAccountIDs: store.preferences.hiddenAccountIDs
+        ).visible
     }
 
     private var showsQuotaRings: Bool {
         store.preferences.quotaRingsEnabled
             && navigation.selectedTab == .accounts
-            && store.snapshots.contains(where: { !$0.isError && $0.remainingRatio != nil })
+            && visibleSnapshots.contains(where: { !$0.isError && $0.remainingRatio != nil })
     }
 
     private var debugPanel: some View {

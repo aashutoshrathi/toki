@@ -60,6 +60,10 @@ Toki writes a compact, privacy-safe snapshot (provider labels and percentages on
 
 On by default. The same provider-colored rings render inside the Accounts panel, showing remaining percentage at a glance and revealing the provider and live percentage on hover. Hide them with the button on the panel or the toggle in Settings. The standalone macOS widget above is enabled independently through the system widget gallery.
 
+## Hidden account cards
+
+Every account card in the Accounts list has a small eye button in its header. Hiding a card folds it under a **Hidden (n)** chevron at the bottom of the list; expanding that section shows the hidden cards, each with an eye button to bring it back. A provider with several accounts hides per account from each sub-card, or all at once from the group header, and hidden accounts also leave the quota rings. The choice persists across relaunch. Hiding is display only — the account keeps refreshing, keeps any menu-bar pin, and still sends notifications.
+
 ## Provider outages
 
 When a provider reports trouble on its own status page, the account card says so: a coloured dot on the account logo, and, once the card is open, a line naming what is down with a link to the page. A provider that is operational shows nothing.
