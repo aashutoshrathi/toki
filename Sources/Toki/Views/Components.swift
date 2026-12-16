@@ -398,6 +398,36 @@ struct ErrorBanner: View {
     }
 }
 
+// MARK: - HideCardButton
+
+/// The small eye toggle on an account card's header: eye.slash folds the card under the
+/// Hidden chevron at the bottom of the Accounts list, eye brings it back. Sized and styled
+/// like the alias pencil beside it so it reads as card chrome, not a call to action.
+struct HideCardButton: View {
+    var isHidden: Bool
+    var subject: String
+    /// Faint until the card is hovered, so headers that also carry a switch or
+    /// reset control do not read as a row of buttons. Always full strength on a
+    /// hidden card, where it is the way back.
+    var isHovered: Bool = false
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isHidden ? "eye" : "eye.slash")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(isHidden || isHovered ? 1 : 0.35)
+        .help(isHidden ? "Show \(subject) again" : "Hide \(subject). It moves under Hidden at the bottom")
+        .accessibilityLabel(isHidden ? "Show \(subject)" : "Hide \(subject)")
+        .pointerOnHover()
+    }
+}
+
 // MARK: - StatusBadge
 
 struct StatusBadge: View {
