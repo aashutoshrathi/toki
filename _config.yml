@@ -1,6 +1,6 @@
 title: Toki
 tagline: Know what's waiting. Know what's left.
-description: Free, open-source Mac menu-bar app for Claude Code, Codex and Grok: waiting-agent notifications, phone answers, and live quota and spend. No account, no relay.
+description: "Free, open-source Mac menu-bar app for Claude Code, Codex and Grok: waiting-agent notifications, phone answers, and live quota and spend. No account, no relay."
 url: https://toki.aashutosh.dev
 logo: /Sources/Toki/Resources/webui/icon-512.png
 defaults:
@@ -11,4 +11,4 @@ defaults:
         path: /docs/og.png
         width: 1200
         height: 630
-        alt: Toki — Know what's waiting. Know what's left. Waiting-agent notification, usage bars and phone answering for AI coding agents.
+        alt: Toki, know what's waiting and what's left. Waiting-agent notification, usage bars and phone answering for AI coding agents.
