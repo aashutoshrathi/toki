@@ -65,6 +65,10 @@ final class LocalSpendCachePolicyTests: XCTestCase {
 final class LocalSpendStoreCacheTests: XCTestCase {
     /// Counts loads and hands back a distinguishable snapshot per call, with
     /// an optional delay so tests can observe the stale copy mid-revalidation.
+    /// Main-actor isolated: the store's loader closure is @MainActor, and a
+    /// nonisolated async `load` would send this non-Sendable class off the
+    /// main actor to mutate `calls` while the test reads it.
+    @MainActor
     private final class FakeLoader {
         var calls = 0
         var requestedProviders: [Set<Provider>] = []

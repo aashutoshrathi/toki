@@ -369,8 +369,10 @@ struct HeatmapDay: Identifiable {
     // Shared: allocating a formatter per day per render was a measurable
     // slice of the heatmap's render cost. Formatters are thread-safe for
     // formatting once configured, and these are never reconfigured.
-    private static let idFormatter = ISO8601DateFormatter()
-    private static let headlineFormatter: DateFormatter = {
+    // nonisolated(unsafe) because neither type is Sendable and the
+    // initialisers that read them are not actor-isolated.
+    nonisolated(unsafe) private static let idFormatter = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let headlineFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "EEE, MMM d"
         return formatter
