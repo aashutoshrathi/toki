@@ -1291,7 +1291,7 @@ details p a {
   white-space: nowrap;
 }
 
-/* Marketing P0: waiting-agent hero, banner mock, maker line */
+/* Marketing P0: waiting-agent hero, banner mock */
 .sr-only {
   position: absolute;
   width: 1px;
@@ -1309,16 +1309,6 @@ details p a {
 }
 .hero-note .text-link {
   font-size: 12px;
-}
-.maker-line {
-  font-size: 11px;
-  color: var(--muted);
-  margin-top: 14px;
-}
-.maker-line a {
-  color: var(--sage);
-  text-decoration: underline;
-  text-underline-offset: 3px;
 }
 .notification-banner {
   position: relative;
@@ -1405,10 +1395,7 @@ details p a {
 }
 @media (max-width: 760px) {
   .hero-note,
-  .maker-line {
-    margin-inline: auto;
-  }
-  .notification-banner {
+    .notification-banner {
     margin-inline: auto;
   }
   .feature-quota {
