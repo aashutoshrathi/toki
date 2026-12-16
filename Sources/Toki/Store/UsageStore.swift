@@ -60,7 +60,8 @@ final class UsageStore: ObservableObject {
     // Published: the heatmap shows a loading state off this, so the view has to observe it.
     @Published var isScanningActivity = false
     var dailyActivityScannedAt: Date?
-    var localSpendLoadedAt: Date?
+    // Published: the Analytics spend header shows "Updated HH:mm" off this.
+    @Published var localSpendLoadedAt: Date?
     var localSpendLoadedProviders: Set<Provider> = []
     /// Bumped whenever the published history actually changes, so memoised
     /// history aggregates can key on it instead of re-scanning the array.

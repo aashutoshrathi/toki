@@ -47,6 +47,8 @@ The scale runs through 64 interpolated shades. Adjacent shades are deliberately 
 
 Days Toki could not read are distinguished from days with no activity. The first is a failure and says so; the second says "No usage".
 
+The Analytics tab leads with spend (today, this week, this month, all time, with an updated/refreshing indicator in the header), then quota remaining per account, tightest first, with a remaining-quota history chart whose 24h / 7d / 30d / All range is remembered between visits. Hidden accounts are omitted from the per-account rows and the quota chart, as in the Accounts list; aggregate spend totals still cover every provider. The daily-usage heatmap sits below both.
+
 The Analytics tab as a whole is stale-while-revalidate: spend totals, the heatmap and the quota-history chart render from the last computed values the moment the tab opens, and refresh behind them. Local spend stores are rescanned at most once a minute (a newly detected local provider forces a refresh), and a scan that reads nothing leaves the previous totals in place rather than blanking the tab.
 
 ## Desktop widgets
