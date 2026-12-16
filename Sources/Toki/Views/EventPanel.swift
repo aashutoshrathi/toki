@@ -90,6 +90,8 @@ struct EventPanel: View {
         case .refresh: return "arrow.clockwise"
         case .reset: return "arrow.counterclockwise"
         case .serviceStatus: return "bolt.horizontal.circle.fill"
+        case .agentAttention: return "hand.raised.fill"
+        case .unknown: return "questionmark.circle"
         }
     }
 
@@ -103,6 +105,9 @@ struct EventPanel: View {
         case .refresh: return .secondary
         case .reset: return .teal
         case .serviceStatus: return .orange
+        // The same red as the waiting dot on the agent row, so the event reads as that state.
+        case .agentAttention: return .red
+        case .unknown: return .secondary
         }
     }
 }

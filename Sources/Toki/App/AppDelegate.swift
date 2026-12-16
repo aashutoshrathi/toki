@@ -99,6 +99,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, App
         self.runtimePaths = runtimePaths
         self.launchedInBackground = launchedInBackground
         super.init()
+        // Before launch finishes, so a click on a waiting-agent notification that launched
+        // Toki is delivered here instead of being dropped. The store's first scan seeds
+        // its tracker, so the click - not a fresh announcement - is what surfaces the agent.
+        NotificationDelivery.installResponseHandler { [weak self] identity in
+            guard let self else { return }
+            if !self.store.openWaitingAgent(identityRawValue: identity) {
+                // The agent is gone, or has not been scanned yet. Showing the Agents tab
+                // is the honest landing spot; silently doing nothing would read as a
+                // broken notification. The status item does not exist until launch
+                // finishes, and presenting against it before then would crash.
+                self.navigation.navigate(to: .tab(.agents))
+                if self.statusItem != nil {
+                    self.presentPopover(retriesRemaining: 6, activationPoint: nil)
+                }
+            }
+        }
     }
 
     var isPopoverShown: Bool {

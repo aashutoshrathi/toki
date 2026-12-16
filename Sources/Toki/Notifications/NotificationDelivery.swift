@@ -29,6 +29,14 @@ enum NotificationAuthorization: Equatable, Sendable {
 /// that first is what makes the API safe to call from any build, and lets one that cannot
 /// deliver say so instead of reporting success it never had.
 enum NotificationDelivery {
+    /// Carries an `AgentAttentionIdentity` raw value, so a click can find the agent again.
+    static let agentIdentityUserInfoKey = "toki.agentAttentionIdentity"
+    static let agentAttentionCategoryIdentifier = "toki.agentAttention"
+
+    // The notification centre keeps only a weak reference to its delegate, so the handler
+    // has to be retained here for clicks to keep arriving after launch.
+    nonisolated(unsafe) private static var responseHandler: NotificationResponseHandler?
+
     static var unavailableReason: String? {
         // Both conditions: `swift run Toki` has no bundle identifier, and the test runner has
         // one but is not an .app. Either alone lets through a case that traps with
@@ -58,9 +66,45 @@ enum NotificationDelivery {
         return await authorizationStatus()
     }
 
+    /// Wires notification clicks to `onAgentNotification`, which receives the waiting
+    /// agent's identity raw value. Installed once at launch, before the app finishes
+    /// launching, so a click that launched Toki is delivered rather than dropped. A build
+    /// with no app bundle has no notification centre to attach to and simply skips this.
+    static func installResponseHandler(
+        onAgentNotification: @escaping @MainActor @Sendable (String) -> Void
+    ) {
+        guard unavailableReason == nil else { return }
+        let handler = NotificationResponseHandler(onAgentNotification: onAgentNotification)
+        responseHandler = handler
+        let center = UNUserNotificationCenter.current()
+        center.delegate = handler
+        // A category with no actions of its own: the whole notification is the button, and
+        // naming the category is what lets a click be told apart from a dismissal.
+        center.setNotificationCategories([
+            UNNotificationCategory(
+                identifier: agentAttentionCategoryIdentifier,
+                actions: [],
+                intentIdentifiers: []
+            )
+        ])
+    }
+
+    /// The waiting agent a notification was about, read back out of its userInfo. Kept
+    /// separate from the delegate callback so the round trip can be tested without macOS
+    /// delivering anything.
+    static func agentIdentity(fromUserInfo userInfo: [AnyHashable: Any]) -> String? {
+        userInfo[agentIdentityUserInfoKey] as? String
+    }
+
     /// Hands a notification to macOS. Returns nil on success, or why it could not be handed
     /// over. Whether macOS then draws it on screen is its own decision and not observable.
-    static func deliver(title: String, body: String) async -> String? {
+    static func deliver(
+        title: String,
+        body: String,
+        userInfo: [String: String] = [:],
+        categoryIdentifier: String? = nil,
+        threadIdentifier: String? = nil
+    ) async -> String? {
         let status = await authorizationStatus()
         if let blocker = status.deliveryBlocker { return blocker }
 
@@ -68,6 +112,15 @@ enum NotificationDelivery {
         content.title = title
         content.body = body
         content.sound = .default
+        content.userInfo = userInfo
+        if let categoryIdentifier {
+            content.categoryIdentifier = categoryIdentifier
+        }
+        if let threadIdentifier {
+            // One thread per waiting agent, so a second episode replaces the grouping
+            // instead of stacking unrelated agents together in Notification Centre.
+            content.threadIdentifier = threadIdentifier
+        }
 
         do {
             try await UNUserNotificationCenter.current().add(
@@ -88,5 +141,45 @@ enum NotificationDelivery {
         case .notDetermined: return .notDetermined
         @unknown default: return .notDetermined
         }
+    }
+}
+
+/// Receives notification clicks. Only the default action on a waiting-agent notification
+/// does anything; dismissals and every other notification are left alone.
+final class NotificationResponseHandler: NSObject, UNUserNotificationCenterDelegate {
+    private let onAgentNotification: @MainActor @Sendable (String) -> Void
+
+    init(onAgentNotification: @escaping @MainActor @Sendable (String) -> Void) {
+        self.onAgentNotification = onAgentNotification
+        super.init()
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        defer { completionHandler() }
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let identity = NotificationDelivery.agentIdentity(
+                  fromUserInfo: response.notification.request.content.userInfo
+              ) else {
+            return
+        }
+        let onAgentNotification = self.onAgentNotification
+        Task { @MainActor in
+            onAgentNotification(identity)
+        }
+    }
+
+    // Without this, having a delegate at all suppresses the banner whenever Toki is the
+    // active app - which, for a menu-bar app the user may be looking at, would quietly
+    // swallow exactly the alerts this exists to show.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 }

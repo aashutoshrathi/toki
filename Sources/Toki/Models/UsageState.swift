@@ -373,6 +373,22 @@ enum TokiEventKind: String, Codable {
     case refresh
     case reset
     case serviceStatus
+    case agentAttention
+    /// A kind written by a newer build that this one does not know. Decoding it as a
+    /// fallback instead of throwing keeps one future event from invalidating the whole
+    /// state file - history, preferences and all - on a downgrade. The original raw value
+    /// is not preserved; the event's title and detail still say what happened.
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let rawValue = try decoder.singleValueContainer().decode(String.self)
+        self = TokiEventKind(rawValue: rawValue) ?? .unknown
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 struct TokiEvent: Codable, Identifiable, Hashable {
