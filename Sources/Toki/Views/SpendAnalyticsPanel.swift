@@ -9,15 +9,25 @@ struct SpendAnalyticsPanel: View {
     // on every Analytics open. See UsageStore+Analytics.swift.
     // Persisted: the panel view is destroyed on every tab switch, so @State
     // reset the quota range to 24h each time Analytics was reopened.
-    @AppStorage("analyticsQuotaRange") private var selectedRange: TimeRange = .day
+    @AppStorage("toki.analyticsQuotaRange") private var selectedRange: TimeRange = .day
     @State private var selectedAgentID: Int32?
 
     enum TimeRange: String, CaseIterable, Identifiable {
-        case day = "24h"
-        case week = "7d"
-        case month = "30d"
-        case all = "All"
+        // Raw values are the persisted form, so keep them stable even if the
+        // segmented-control labels change.
+        case day = "day"
+        case week = "week"
+        case month = "month"
+        case all = "all"
         var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .day: return "24h"
+            case .week: return "7d"
+            case .month: return "30d"
+            case .all: return "All"
+            }
+        }
         var caption: String {
             switch self {
             case .day: return "24 hours"
@@ -39,8 +49,15 @@ struct SpendAnalyticsPanel: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if hiddenAccountCount > 0 {
+                    Text(hiddenAccountCount == 1
+                         ? "1 hidden account is not shown in Analytics"
+                         : "\(hiddenAccountCount) hidden accounts are not shown in Analytics")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                }
                 // Answers first: what did I spend, how much quota is left.
-                // The 30-day heatmap is pattern detail and goes last.
+                // The daily-usage heatmap is pattern detail and goes last.
                 spendSection
                 Divider()
                 quotaSection
@@ -63,15 +80,47 @@ struct SpendAnalyticsPanel: View {
     /// chart respect hidden cards. Aggregate spend totals below stay
     /// complete: they are provider-level sums with no per-account split to
     /// subtract, and hiding a card is not a request to rewrite spend history.
-    private var visibleSnapshots: [AccountSnapshot] {
+    private var accountPartition: (visible: [AccountSnapshot], hidden: [AccountSnapshot]) {
         partitionHiddenAccounts(
             store.snapshots,
             hiddenAccountIDs: store.preferences.hiddenAccountIDs
-        ).visible
+        )
     }
 
+    private var visibleSnapshots: [AccountSnapshot] {
+        accountPartition.visible
+    }
+
+    /// Only hidden accounts that would otherwise render a row here count
+    /// towards the footnote. Error and agent-detection-only snapshots never
+    /// appear in Analytics, hidden or not, so naming them would mislead.
     private var hiddenAccountCount: Int {
-        store.snapshots.count - visibleSnapshots.count
+        accountPartition.hidden.filter(Self.rendersInAnalytics).count
+    }
+
+    private var hiddenSpendAccountCount: Int {
+        accountPartition.hidden.filter(Self.rendersSpendRowInAnalytics).count
+    }
+
+    private var hiddenQuotaAccountCount: Int {
+        accountPartition.hidden.filter(Self.rendersQuotaRowInAnalytics).count
+    }
+
+    nonisolated static func rendersInAnalytics(_ snapshot: AccountSnapshot) -> Bool {
+        rendersSpendRowInAnalytics(snapshot) || rendersQuotaRowInAnalytics(snapshot)
+    }
+
+    nonisolated static func rendersSpendRowInAnalytics(_ snapshot: AccountSnapshot) -> Bool {
+        !snapshot.isError
+            && !snapshot.isAgentDetectionOnly
+            && snapshot.remainingRatio == nil
+            && snapshot.menuBarValue != nil
+    }
+
+    nonisolated static func rendersQuotaRowInAnalytics(_ snapshot: AccountSnapshot) -> Bool {
+        !snapshot.isError
+            && !snapshot.isAgentDetectionOnly
+            && (snapshot.remainingRatio?.isFinite ?? false)
     }
 
     private var spendSection: some View {
@@ -87,7 +136,7 @@ struct SpendAnalyticsPanel: View {
                     isUpdating: store.isLoadingLocalSpend && store.localSpendSnapshot != nil,
                     loadedAt: store.localSpendLoadedAt
                 ) {
-                    if store.isLoadingLocalSpend {
+                    if store.isLoadingLocalSpend && store.localSpendSnapshot != nil {
                         ProgressView()
                             .controlSize(.small)
                             .scaleEffect(0.6)
@@ -99,7 +148,7 @@ struct SpendAnalyticsPanel: View {
                 }
             }
 
-            let costProviders = visibleSnapshots.filter { !$0.isError && $0.remainingRatio == nil && $0.menuBarValue != nil }
+            let costProviders = visibleSnapshots.filter(Self.rendersSpendRowInAnalytics)
             if !costProviders.isEmpty {
                 ForEach(costProviders) { snap in
                     HStack(spacing: 8) {
@@ -173,7 +222,11 @@ struct SpendAnalyticsPanel: View {
             }
 
             if !isLoadingLocalTotals && costProviders.isEmpty && piTotals == nil && openCodeTotals == nil && sarvamCodeTotals == nil && fxTotals == nil && costAgents.isEmpty {
-                emptyState(icon: "dollarsign.circle", text: "No spend data yet. Spend from Pi, OpenCode, Sarvam Code and fx appears here.")
+                if hiddenSpendAccountCount > 0 {
+                    emptyState(icon: "eye.slash", text: "Spend accounts are hidden. Unhide an account in Accounts to see its spend row here.")
+                } else {
+                    emptyState(icon: "dollarsign.circle", text: "No spend data yet. Spend from Pi, OpenCode, Sarvam Code and fx appears here.")
+                }
             }
         }
     }
@@ -224,17 +277,21 @@ struct SpendAnalyticsPanel: View {
                         innerRadius: .ratio(0.62),
                         angularInset: 2
                     )
-                    .foregroundStyle(by: .value("Agent", agent.title))
+                    .foregroundStyle(by: .value("Agent", Self.sessionCostSeriesKey(title: agent.title, id: agent.id)))
                     .opacity(selectedAgentID == nil || selectedAgentID == agent.id ? 1 : 0.3)
                 }
             }
         }
         .chartForegroundStyleScale(
-            domain: agents.map(\.title),
+            // Keyed by title plus process id, matching the marks: two agents
+            // can share a title, and a title-only domain would collapse them
+            // onto one colour while their rows keep separate dots.
+            domain: agents.map { Self.sessionCostSeriesKey(title: $0.title, id: $0.id) },
             range: agents.indices.map { Self.quotaSeriesPalette[$0 % Self.quotaSeriesPalette.count] }
         )
         .chartLegend(.hidden)
         .frame(height: 110)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Session costs by agent. Total \(formatMoney(Money(amount: totalCost, currencyCode: currencyCode))).")
         .chartOverlay { _ in
             GeometryReader { geometry in
@@ -381,7 +438,7 @@ struct SpendAnalyticsPanel: View {
                 Spacer()
                 Picker("Quota history range", selection: $selectedRange) {
                     ForEach(TimeRange.allCases) { range in
-                        Text(range.rawValue).tag(range)
+                        Text(range.label).tag(range)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -391,8 +448,10 @@ struct SpendAnalyticsPanel: View {
 
             // Quota-based account cards, tightest first: the account about to
             // run out is the one this section exists to surface.
+            // Finite ratios only: a NaN would make the sort comparator
+            // non-strict and the row order undefined.
             let quotaProviders = visibleSnapshots
-                .filter { !$0.isError && $0.remainingRatio != nil }
+                .filter(Self.rendersQuotaRowInAnalytics)
                 .sorted { ($0.remainingRatio ?? 1) < ($1.remainingRatio ?? 1) }
             if !quotaProviders.isEmpty {
                 ForEach(quotaProviders) { snap in
@@ -422,15 +481,24 @@ struct SpendAnalyticsPanel: View {
 
             // Quota history chart, memoised in the store: recomputing it here
             // re-filtered and re-sorted the full history on every render.
+            let hiddenAccountIDs = Set(store.preferences.hiddenAccountIDs)
             let chart = store.quotaChartData(
                 rangeDays: selectedRange.days,
-                accounts: visibleSnapshots.map {
-                    QuotaChartAccount(id: $0.id, name: $0.name, provider: $0.provider, isError: $0.isError)
+                accounts: store.snapshots.map {
+                    QuotaChartAccount(
+                        id: $0.id,
+                        name: $0.name,
+                        provider: $0.provider,
+                        isError: $0.isError,
+                        isHidden: hiddenAccountIDs.contains($0.id)
+                    )
                 }
             )
             let points = chart.points
             if points.isEmpty {
-                if quotaProviders.isEmpty {
+                if quotaProviders.isEmpty && hiddenQuotaAccountCount > 0 {
+                    emptyState(icon: "eye.slash", text: "Quota accounts are hidden. Unhide an account in Accounts to see its quota here.")
+                } else if quotaProviders.isEmpty {
                     emptyState(icon: "chart.line.flattrend.xyaxis", text: "No quota data yet. Quota history builds up as accounts refresh.")
                 } else {
                     emptyState(icon: "chart.line.flattrend.xyaxis", text: "Not enough history yet for this range. Try a shorter one, or check back after a few refreshes.")
@@ -505,14 +573,6 @@ struct SpendAnalyticsPanel: View {
                         }
                     }
                 }
-            }
-
-            if hiddenAccountCount > 0 {
-                Text(hiddenAccountCount == 1
-                     ? "1 hidden account is not shown here"
-                     : "\(hiddenAccountCount) hidden accounts are not shown here")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.tertiary)
             }
         }
     }
@@ -596,13 +656,35 @@ struct SpendAnalyticsPanel: View {
 
     // MARK: - Pure formatting (tested)
 
-    /// Whole percent, rounded and clamped. Truncating read 99.9% remaining
-    /// as "99%" and a nearly exhausted 0.4% as "0%", which overstates how
-    /// empty an account is exactly when the figure matters most.
+    /// Whole percent, rounded and clamped, with the ends kept honest: a
+    /// nearly exhausted 0.4% reads "<1%", not "0%", and 99.9% remaining
+    /// reads ">99%", not "100%". Only an exact 0 or 1 earns those labels.
+    /// Non-finite input reads "0%" rather than trapping on conversion.
     nonisolated static func percentText(_ ratio: Double) -> String {
+        guard ratio.isFinite else { return "0%" }
         let clamped = min(max(ratio, 0), 1)
-        return "\(Int((clamped * 100).rounded()))%"
+        let rounded = Int((clamped * 100).rounded())
+        if clamped > 0 && rounded == 0 { return "<1%" }
+        if clamped < 1 && rounded == 100 { return ">99%" }
+        return "\(rounded)%"
     }
+
+    /// Unique donut series key per agent. Titles repeat across agents, so
+    /// the process id is part of the key; rows still display the title.
+    nonisolated static func sessionCostSeriesKey(title: String, id: Int32) -> String {
+        "\(title)#\(id)"
+    }
+
+    // Shared formatter, reconfigured per call under a lock: allocating one
+    // on every body evaluation was needless work for a header label.
+    // nonisolated(unsafe) because DateFormatter is not Sendable and this
+    // helper is called off the main actor in tests.
+    nonisolated(unsafe) private static let spendStatusFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter
+    }()
+    nonisolated(unsafe) private static let spendStatusFormatterLock = NSLock()
 
     /// Freshness line for the spend header. Nil before the first load lands
     /// (the placeholder blocks already say loading) so the header never
@@ -615,9 +697,11 @@ struct SpendAnalyticsPanel: View {
     ) -> String? {
         if isUpdating { return "Updating\u{2026}" }
         guard let loadedAt else { return nil }
-        let formatter = DateFormatter()
+        spendStatusFormatterLock.lock()
+        defer { spendStatusFormatterLock.unlock() }
+        let formatter = spendStatusFormatter
         formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
         formatter.dateFormat = calendar.isDate(loadedAt, inSameDayAs: now) ? "HH:mm" : "MMM d HH:mm"
         return "Updated \(formatter.string(from: loadedAt))"
     }
