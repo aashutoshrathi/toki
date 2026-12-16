@@ -219,6 +219,41 @@ final class StateCompatibilityTests: XCTestCase {
         XCTAssertEqual(state.preferences.menuBarDensity, .stacked)
         XCTAssertEqual(state.preferences.menuBarMode, .smart, "a stored mode still wins over the default")
     }
+
+    // An event kind written by a newer build must not take the whole state file down with
+    // it on a downgrade. The event survives as `.unknown`, title and detail intact, and
+    // everything around it - history included - still loads.
+    func testUnknownFutureEventKindDecodesAsUnknownRatherThanThrowing() throws {
+        let json = """
+        {
+          "events": [
+            {"id":"6C7E4C8E-0000-0000-0000-000000000001","timestamp":"2026-07-01T10:00:00Z","kind":"somethingFromALaterRelease","title":"Future event","detail":"Written by a newer Toki","deliveredNotification":true},
+            {"id":"6C7E4C8E-0000-0000-0000-000000000002","timestamp":"2026-07-01T10:05:00Z","kind":"agentAttention","title":"Fix the parser is waiting","detail":"Which database?","deliveredNotification":true}
+          ],
+          "history": [
+            {"id":"6C7E4C8E-0000-0000-0000-000000000003","timestamp":"2026-07-01T10:00:00Z","accountID":"a","accountName":"A","provider":"claudeCode","remainingRatio":0.5,"primary":"x"}
+          ]
+        }
+        """
+        let state = try decodeState(json)
+        XCTAssertEqual(state.events.map(\.kind), [.unknown, .agentAttention])
+        XCTAssertEqual(state.events.first?.title, "Future event")
+        XCTAssertEqual(state.history.count, 1, "an unknown event kind must not cost the user their history")
+    }
+
+    func testAgentAttentionEventKindSurvivesARoundTrip() throws {
+        var state = UsageState()
+        state.events = [TokiEvent(
+            kind: .agentAttention,
+            title: "Fix the parser is waiting",
+            detail: "Which database?",
+            deliveredNotification: true
+        )]
+        let data = try JSONEncoder.toki.encode(state)
+        let decoded = try JSONDecoder.toki.decode(UsageState.self, from: data)
+        XCTAssertEqual(decoded.events.map(\.kind), [.agentAttention])
+        XCTAssertEqual(decoded.events.first?.title, "Fix the parser is waiting")
+    }
 }
 
 final class ConfigCompatibilityTests: XCTestCase {

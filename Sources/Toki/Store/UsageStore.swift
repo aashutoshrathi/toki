@@ -59,6 +59,9 @@ final class UsageStore: ObservableObject {
     /// nil until something has looked.
     var notificationAuthorization: NotificationAuthorization?
     var agentTimer: Timer?
+    /// Which agents were already waiting at the last scan, so a notification fires on the
+    /// transition into waiting rather than on every scan that finds them still there.
+    var agentAttentionTracker = AgentAttentionTracker()
     var agentPopoverVisible = false
     var agentRefreshAfterCurrent = false
     let agentScan: @MainActor () async -> [ActiveAgent]

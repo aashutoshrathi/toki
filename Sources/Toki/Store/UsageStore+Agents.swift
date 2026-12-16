@@ -43,6 +43,9 @@ extension UsageStore {
                 activeAgents = scanned
             }
             isScanningAgents = false
+            // Every scan feeds the tracker, changed or not: the tracker, not the published
+            // array, is what knows whether this waiting episode has already been announced.
+            notifyNewlyWaitingAgents(in: scanned)
             if scanned.filter(\.needsInput).count != previousAwaitingInput {
                 writeWidgetData(for: snapshots)
             }

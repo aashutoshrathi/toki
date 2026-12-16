@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### What's new
+
+- **Toki now tells you when an agent starts waiting.** A native macOS notification fires when a session parks on a question or a permission prompt, with the agent's own words as the body, and clicking it lands on that agent's terminal or app. One notification per waiting episode - an agent that stays blocked does not repeat, and a second agent blocking minutes later is not silenced by the quota-notification cooldown. DND and the notifications toggle still apply, and every announcement is recorded in Events. Detection is not instant: agents are scanned periodically and a session has to sit quiet briefly before it counts as blocked rather than busy, so expect roughly 15-30 seconds between an agent stopping and the notification arriving. Agents already waiting when Toki launches do not notify; the next episode does.
+
 ## 3.4.9 - 2026-12-13
 
 One Line: Check quota and spend from your terminal, follow guided macOS setup, and see both Grok Build usage pools.
