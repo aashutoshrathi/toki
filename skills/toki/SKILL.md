@@ -19,7 +19,7 @@ toki --json --version
 toki status --json
 ```
 
-Use nested `--help` (for example `toki remote --help` or `toki resets redeem --help`) to inspect exact flags. If `toki` is missing, tell the user how to install it (`brew install --cask aashutoshrathi/tap/toki` or `toki cli install`).
+Use nested `--help` (for example `toki remote --help` or `toki resets redeem --help`) to inspect exact flags. If `toki` is missing, tell the user how to install it (`brew install --cask aashutoshrathi/tap/toki`, which links `toki` automatically, or `/Applications/Toki.app/Contents/MacOS/Toki cli install` for a DMG or source build).
 
 ## 2. Check Quota and Pace Before Heavy Work
 

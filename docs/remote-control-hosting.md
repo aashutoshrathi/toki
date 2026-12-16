@@ -1,19 +1,21 @@
-# Remote Control: connect-from-anywhere hosting plan
+# Remote Control: connect-from-anywhere hosting
 
-The in-app Remote Control Server serves its own web UI over the local network today. This
-document plans the "connect from anywhere" upgrade: a statically hosted UI that reaches the Mac
-over Tailscale HTTPS, using host and token passed as URL params.
+The in-app Remote Control Server serves its own web UI. This document covers the
+"connect from anywhere" path: a statically hosted UI that reaches the Mac over Tailscale HTTPS, with
+host and token passed in the URL fragment.
 
-Status: frontend parameter routing, locked-down CORS, and the app connect flow are implemented.
-Static hosting, DNS, and `tailscale serve` remain one-time maintainer setup.
+Status: the hosted UI at `rc.toki.aashutosh.dev`, locked-down CORS, the app connect flow, and token
+transport are implemented. Static hosting and DNS are one-time maintainer setup, and `tailscale
+serve` is configured per Mac by Toki.
 
 ## The flow
 
 ```
 Phone browser
-  -> https://rc.toki.aashutosh.dev/#host=<mac>.<tailnet>.ts.net:8766&token=XYZ   (Vercel, HTTPS)
-       app.js reads host + token, calls:
-  -> https://<mac>.<tailnet>.ts.net:8766/api/...?token=XYZ                            (Tailscale HTTPS)
+  -> https://rc.toki.aashutosh.dev/#host=<mac>.<tailnet>.ts.net:8766&token=XYZ   (static host, HTTPS)
+       app.js reads host + token, exchanges the link token for a session token:
+  -> https://<mac>.<tailnet>.ts.net:8766/api/pair?token=XYZ                      (Tailscale HTTPS)
+       later API calls send Authorization: Bearer <session token>
        tailscale serve proxies to the Mac's server on 127.0.0.1:8765
 ```
 
@@ -67,8 +69,10 @@ other way, with `main` behind the release branch. So both directions have to wor
 
 - **Old page, new server.** The server keeps accepting the session token from the query string,
   not only the `Authorization` header.
-- **New page, old server.** The page tries the header, and on the 403 an older server answers
-  with, falls back to the query string and remembers for the session.
+- **New page, old server.** The page tries the header, and if it cannot confirm that the Mac
+  understands Bearer, it asks the user before switching to the legacy query-string transport.
+  That opt-in is bound to the current document, host, and session, so a reload, a new pairing, or
+  another Mac never inherits it.
 
 For beta testing, use **Same as host** to load the UI bundled with the beta. The production
 hosted page may still predate support for explicit HTTPS ports until the release reaches `main`.
@@ -109,16 +113,16 @@ The hosted UI accepts only `*.ts.net` API hosts with an optional numeric port. O
 a port still use HTTPS 443. QR scanning and saved connections preserve explicit ports. The API emits cross-origin headers only for
 `https://rc.toki.aashutosh.dev`; other web origins cannot use the browser CORS path.
 
-## Follow-on: mobile push notifications
+## Follow-on: background notifications
 
-Once the UI is on HTTPS it can become an installable PWA (web app manifest plus a service worker),
-which unlocks Web Push so the phone is notified when an agent needs input. On iOS this requires the
-user to Add to Home Screen (Web Push is limited to installed PWAs, iOS 16.4+). This is why the
-hosting work is a prerequisite for notifications.
+The app ships a web manifest and service worker, so it installs as a PWA and shows local
+notifications while open. On iOS this requires the user to Add to Home Screen (iOS 16.4+). True
+background Web Push, when the app is closed or suspended, would need a push subscription plus a
+delivery service and is not implemented yet.
 
-## Suggested order
+## Implementation status
 
-1. Frontend params + CORS (piece 1) and the app Connect flow (piece 4) in code.
-2. Static hosting project (piece 2) and Tailscale HTTPS (piece 3) set up by the maintainer.
-3. Wire the tailnet hostname into the Connect flow and verify end to end.
-4. PWA and Web Push as a later follow-on.
+1. Frontend params, locked-down CORS, and the app Connect flow are implemented.
+2. Static hosting and Tailscale HTTPS are configured.
+3. Hosted links work end to end over Tailscale.
+4. The PWA shell and service worker are implemented; background Web Push remains a follow-on.

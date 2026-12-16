@@ -10,7 +10,7 @@ Clicking an agent with a terminal TTY selects its exact surface in iTerm2, Ghost
 
 ## Remote Control
 
-Follow a running agent from your phone and answer it: send a message, approve or reject a permission prompt, tap one of the options it offered, send a bare terminal key, or clear the session. Claude Code, Codex, OpenCode, Vercel's fx, and Google's Antigravity sessions are supported, each with its transcript on the phone. Off by default; turn it on in Settings.
+Follow a running agent from your phone and answer it: send a message, approve or reject a permission prompt, tap one of the options it offered, send a bare terminal key, or clear the session. Claude Code, Codex, OpenCode, Sarvam Code, Vercel's fx, and Google's Antigravity sessions are supported, each with its transcript on the phone. Off by default; turn it on in Settings.
 
 **Replies go to the agent's TTY.** The same terminal discovery the Agents tab uses to jump to a session is what delivers input to it, in order of preference:
 
@@ -52,9 +52,9 @@ Days Toki could not read are distinguished from days with no activity. The first
 Two macOS WidgetKit widgets, each in small and medium sizes, live on the desktop or in Notification Center:
 
 - **Toki Usage** shows account quota, a badge counting agents awaiting input, and — when every tracked account is exhausted — a break suggestion.
-- **Toki Quota Rings** draws concentric provider-colored rings for percentage-based accounts (Claude Code, Codex), with the Toki mark at the center.
+- **Toki Quota Rings** draws concentric provider-colored rings for percentage-based accounts (Claude Code, Codex, Grok Build, Antigravity), with the Toki mark at the center.
 
-Toki writes a compact, privacy-safe snapshot (provider labels and percentages only — never account names or emails) and asks WidgetKit to reload after usage or attention changes. A widget whose snapshot is older than five minutes falls back to an "Open Toki" prompt, so the readout is never silently stale. Properly signed release builds share the snapshot through the App Group; ad-hoc local builds route it through Toki's Application Support folder instead, which the extension reads with narrowly scoped read-only access.
+Toki writes a compact, privacy-safe snapshot (provider labels and percentages only — never account names or emails) and asks WidgetKit to reload after usage or attention changes. A widget whose snapshot is older than thirty minutes falls back to an "Open Toki" prompt, so the readout is never silently stale. Properly signed release builds share the snapshot through the App Group; ad-hoc local builds route it through Toki's Application Support folder instead, which the extension reads with narrowly scoped read-only access.
 
 ## Quota rings
 
@@ -141,6 +141,6 @@ Toki checks the latest public GitHub release every five minutes while running; S
 
 Settings > Updates also has a channel picker. Stable (the default) only ever offers full releases. Beta additionally offers GitHub pre-releases — early builds of the next version, published for testing before they ship. When a beta version is finalized as a stable release, beta users are offered that release like everyone else, so staying on the Beta channel never strands you on an abandoned build.
 
-Automatic updates are off by default. When enabled, Toki installs newer releases and restarts without asking. Homebrew installs update through their cask. Direct installs download the DMG, verify bundle identity, version, and code signature, and replace the app after Toki exits. Automatic installs follow the selected Stable or Beta channel; after restart, Toki shows a dismissible success notice. When automatic updates are off, use the banner's Update button. Set `TOKI_MOCK_UPDATE_VERSION=9.9.9` to preview the banner while developing; the mock never installs automatically.
+Automatic updates are on by default, and an existing choice from earlier versions is kept. When enabled, Toki installs newer releases and restarts without asking. Homebrew installs update through their cask. Direct installs download the DMG, verify bundle identity, version, and code signature, and replace the app after Toki exits. Automatic installs follow the selected Stable or Beta channel; after restart, Toki shows a dismissible success notice. When automatic updates are off, use the banner's Update button. Set `TOKI_MOCK_UPDATE_VERSION=9.9.9` to preview the banner while developing; the mock never installs automatically.
 
 Rotating diagnostics go to `~/.toki/logs/toki.log` — error categories and status codes only, never credentials, config, prompts, session titles, workspace names, or full paths. "Send debug report" creates a local attachment and opens the share picker; nothing is sent automatically.

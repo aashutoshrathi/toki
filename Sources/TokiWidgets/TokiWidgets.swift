@@ -596,7 +596,7 @@ private struct TokiQuotaRingsWidget: Widget {
             TokiQuotaRingsEntryView(entry: entry)
         }
         .configurationDisplayName("Toki Quota Rings")
-        .description("Three live quota rings for your percentage-based AI accounts.")
+        .description("Live quota rings for your percentage-based AI accounts.")
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }
