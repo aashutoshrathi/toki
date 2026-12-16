@@ -890,6 +890,7 @@ final class UpdateChecker: ObservableObject {
         // full interval; subsequent firings then settle onto the regular cadence.
         let elapsed = Date().timeIntervalSince(lastCheckedAt ?? .distantPast)
         timer.fireDate = Date().addingTimeInterval(max(updateCheckInterval - elapsed, 1))
+        timer.tolerance = TimerCoalescing.tolerance(forInterval: updateCheckInterval)
         RunLoop.main.add(timer, forMode: .common)
         checkTimer = timer
     }

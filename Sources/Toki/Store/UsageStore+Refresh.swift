@@ -77,9 +77,9 @@ extension UsageStore {
             for key in response.apiCallKeys {
                 usageState.apiLastCalledAt[key] = response.fetchedAt
             }
-            if !response.apiCallKeys.isEmpty {
-                StateLoader.save(usageState)
-            }
+            // No save here: the whole state (history included) is encoded and
+            // written unconditionally a few lines below, and encoding it twice
+            // per refresh was pure main-actor work.
             let sorted = sortedByAvailability(response.snapshots, activeProviders: Set(activeAgents.map(\.provider)))
             let errorCount = sorted.filter(\.isError).count
             logDebug("Refresh complete: \(sorted.count) accounts (\(errorCount) errors)")

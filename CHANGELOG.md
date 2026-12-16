@@ -13,6 +13,8 @@ One Line: Get a native notification the moment an agent starts waiting on you.
 
 - **The Analytics tab opens instantly.** Spend totals for Pi, OpenCode, Sarvam Code and fx are now cached and shown immediately when you switch to Analytics, then refreshed in the background - no more placeholder flash and full rescan of the local stores on every tab switch. Rapid tab switching no longer rescans at all, the four provider scans run in parallel when they do refresh, and the quota-history chart and daily-usage heatmap no longer recompute on every render.
 
+- **Toki uses less CPU and memory while it sits in your menu bar.** Background timers now carry slack so macOS can batch their wakeups instead of waking the processor for Toki alone, each agent scan queries a provider's session store once instead of once per field it displays (OpenCode went from four database processes per agent to one), unchanged Remote Control snapshots are no longer re-encoded and re-sent on every scan, and the parsed-session caches that previously grew for as long as the app ran are now bounded. What Toki shows is unchanged, and agent-scan intervals are unchanged; timer slack can only let a tick land a second or a few seconds late when macOS batches wakeups.
+
 ### Fixes
 
 - A CLI-triggered agent refresh (`toki agents list --refresh`) no longer repeats a waiting-agent notification or skips the next episode.

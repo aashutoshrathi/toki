@@ -69,6 +69,126 @@ enum AgentSessionResolver {
         }
     }
 
+    /// Everything one agent row shows from its session store, resolved in one
+    /// pass. The scanner used to ask for title, activity, usage, attention and
+    /// path separately, and for several providers each question repeated the
+    /// same underlying lookup: OpenCode spawned four sqlite3 processes per
+    /// agent per scan, Grok re-read every session summary in the folder twice,
+    /// Zed queried its thread store twice, fx re-parsed its index twice. At a
+    /// 15-second scan cadence that is the app's steady-state cost, so the
+    /// fields are resolved together here and the per-field functions above
+    /// remain only for one-off callers.
+    struct SessionFields: Sendable {
+        var title: String?
+        var lastActivity: Date?
+        var usage: AgentSessionUsage?
+        var attention: AgentAttention?
+        var sessionPath: String?
+    }
+
+    static func sessionFields(
+        provider: Provider,
+        command: String,
+        cwd: String?,
+        startTime: Date? = nil,
+        pid: Int32? = nil,
+        now: Date = Date()
+    ) -> SessionFields {
+        switch provider {
+        case .openCode:
+            return openCodeFields(cwd: cwd, now: now)
+        case .grok:
+            let session = newestGrokSession(cwd: cwd)
+            return SessionFields(title: session?.title, lastActivity: session?.lastActiveAt)
+        case .pi:
+            guard let session = PiUsageClient.latestSession(cwd: cwd) else { return SessionFields() }
+            return SessionFields(
+                title: session.title,
+                lastActivity: session.modified,
+                usage: PiUsageClient.sessionUsage(path: session.path)
+            )
+        case .fx:
+            let session = newestFxSession(cwd: cwd)
+            return SessionFields(title: session?.title, lastActivity: session?.lastActive)
+        case .zed:
+            let thread = zedThread(cwd: cwd)
+            return SessionFields(
+                title: thread.map { $0.title ?? $0.displayAgentName },
+                lastActivity: thread?.updated
+            )
+        case .sarvamCode:
+            return SessionFields(attention: sarvamAttention(cwd: cwd, now: now))
+        default:
+            return SessionFields(
+                title: chatTitle(provider: provider, command: command, cwd: cwd, startTime: startTime, pid: pid),
+                lastActivity: lastActivity(provider: provider, command: command, cwd: cwd, startTime: startTime, pid: pid),
+                usage: sessionUsage(provider: provider, command: command, cwd: cwd, startTime: startTime),
+                attention: attention(provider: provider, command: command, cwd: cwd, startTime: startTime),
+                sessionPath: sessionPath(provider: provider, command: command, cwd: cwd, startTime: startTime, pid: pid)
+            )
+        }
+    }
+
+    // One sqlite3 process for everything the OpenCode row needs, where the
+    // per-field lookups spawned four. Each subquery keeps the exact semantics
+    // of the query it replaces: title from the newest titled session, usage
+    // and attention from the newest session, activity as the newest write.
+    private static func openCodeFields(cwd: String?, now: Date) -> SessionFields {
+        guard let cwd, let safe = safeSQLPath(cwd) else { return SessionFields() }
+        let latestSession = "(SELECT id FROM session WHERE directory='\(safe)' ORDER BY time_updated DESC LIMIT 1)"
+        let runningPart = """
+        FROM part WHERE session_id = \(latestSession) \
+        AND json_extract(data,'$.state.status') = 'running' \
+        ORDER BY time_updated DESC LIMIT 1
+        """
+        let query = """
+        SELECT \
+        COALESCE((SELECT title FROM session WHERE directory='\(safe)' AND title != '' ORDER BY time_updated DESC LIMIT 1), ''), \
+        COALESCE((SELECT MAX(time_updated) FROM session WHERE directory='\(safe)'), ''), \
+        COALESCE((SELECT cost FROM session WHERE directory='\(safe)' ORDER BY time_updated DESC LIMIT 1), ''), \
+        COALESCE((SELECT tokens_input FROM session WHERE directory='\(safe)' ORDER BY time_updated DESC LIMIT 1), ''), \
+        COALESCE((SELECT tokens_output FROM session WHERE directory='\(safe)' ORDER BY time_updated DESC LIMIT 1), ''), \
+        COALESCE((SELECT json_extract(data,'$.tool') \(runningPart)), ''), \
+        COALESCE((SELECT time_updated \(runningPart)), '');
+        """
+        guard let raw = OpenCodeUsageClient.queryRow(query) else { return SessionFields() }
+        return openCodeFields(fromRow: raw, now: now)
+    }
+
+    /// Parses the combined OpenCode row: title, activity ms, cost, tokens in,
+    /// tokens out, running tool, running-part ms, unit-separated so a title
+    /// containing a pipe or comma cannot shift the fields.
+    static func openCodeFields(fromRow raw: String, now: Date) -> SessionFields {
+        let parts = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 7 else { return SessionFields() }
+        var fields = SessionFields()
+        fields.title = parts[0].isEmpty ? nil : parts[0]
+        if let ms = Double(parts[1]), ms > 0 {
+            fields.lastActivity = Date(timeIntervalSince1970: ms / 1000)
+        }
+        if let tokensInput = Int(parts[3]), let tokensOutput = Int(parts[4]) {
+            fields.usage = AgentSessionUsage(
+                cost: optionalNumber(parts[2]),
+                tokensInput: tokensInput,
+                tokensOutput: tokensOutput
+            )
+        }
+        // Same quiet-period reasoning as the standalone attention lookup: a
+        // tool that is genuinely executing updates its row promptly, so only
+        // a stale running row means "stopped, waiting on you".
+        if let ms = Double(parts[6]) {
+            let updated = Date(timeIntervalSince1970: ms / 1000)
+            if now.timeIntervalSince(updated) >= attentionQuietPeriod {
+                fields.attention = AgentAttention(
+                    kind: .permission,
+                    prompt: parts[5].isEmpty ? nil : "Allow \(parts[5])?"
+                )
+            }
+        }
+        return fields
+    }
+
     /// A transcript file resolved for one agent, carrying the mtime the resolution already read so
     /// title, usage, attention and last-activity don't each re-stat it.
     struct ResolvedSession: Sendable, Equatable {
@@ -310,13 +430,47 @@ enum AgentSessionResolver {
 
     // Sarvam Code pauses a turn with `request_user_input`, whose call carries the same question
     // shape Claude's AskUserQuestion does. An unresolved call is one waiting on an answer.
+    // The parsed attention for a Sarvam transcript, keyed by path and
+    // validated by size and mtime. A waiting agent's file does not change,
+    // so without this every scan re-read and re-parsed the whole transcript
+    // to rediscover the same unanswered question.
+    private struct SarvamAttentionEntry {
+        let modified: Date?
+        let size: Int
+        let attention: AgentAttention?
+    }
+    private nonisolated(unsafe) static var sarvamAttentionCache: [String: SarvamAttentionEntry] = [:]
+    private static let sarvamAttentionCacheLock = NSLock()
+    private static let sarvamAttentionCacheLimit = 64
+
     private static func sarvamAttention(cwd: String?, now: Date) -> AgentAttention? {
         guard let session = newestSarvamSession(cwd: cwd) else { return nil }
         guard let modified = session.modified, now.timeIntervalSince(modified) >= attentionQuietPeriod else {
             return nil
         }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: session.path)
+        let size = (attributes?[.size] as? Int) ?? -1
+        sarvamAttentionCacheLock.lock()
+        let cached = sarvamAttentionCache[session.path]
+        sarvamAttentionCacheLock.unlock()
+        if let cached, cached.modified == modified, cached.size == size {
+            return cached.attention
+        }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: session.path)) else { return nil }
-        return sarvamAttention(fromJSONLData: data)
+        let attention = sarvamAttention(fromJSONLData: data)
+        sarvamAttentionCacheLock.lock()
+        sarvamAttentionCache[session.path] = SarvamAttentionEntry(
+            modified: modified, size: size, attention: attention
+        )
+        for key in BoundedCachePolicy.keysToEvict(
+            entries: sarvamAttentionCache.map { (key: $0.key, modified: $0.value.modified) },
+            limit: sarvamAttentionCacheLimit,
+            keeping: session.path
+        ) {
+            sarvamAttentionCache.removeValue(forKey: key)
+        }
+        sarvamAttentionCacheLock.unlock()
+        return attention
     }
 
     static func sarvamAttention(fromJSONLData data: Data) -> AgentAttention? {
@@ -558,6 +712,55 @@ enum AgentSessionResolver {
         return ZedThreadStore.thread(forDirectory: cwd, in: ZedThreadStore.threads())
     }
 
+    // Parsed Grok session summaries, keyed by path and validated by size and
+    // mtime. Finding the newest session in a folder means looking at every
+    // summary in it; the summaries of finished sessions never change, so
+    // re-reading and re-parsing all of them on every scan was steady waste
+    // that grew with the folder.
+    private struct GrokSummaryEntry {
+        let modified: Date?
+        let size: Int
+        let title: String?
+        let lastActiveAt: Date?
+    }
+    private nonisolated(unsafe) static var grokSummaryCache: [String: GrokSummaryEntry] = [:]
+    private static let grokSummaryCacheLock = NSLock()
+    private static let grokSummaryCacheLimit = 256
+
+    private static func grokSummary(at path: String) -> GrokSummaryEntry? {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        guard attributes != nil else { return nil }
+        let modified = attributes?[.modificationDate] as? Date
+        let size = (attributes?[.size] as? Int) ?? -1
+        grokSummaryCacheLock.lock()
+        let cached = grokSummaryCache[path]
+        grokSummaryCacheLock.unlock()
+        if let cached, cached.modified == modified, cached.size == size {
+            return cached
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let entry = GrokSummaryEntry(
+            modified: modified,
+            size: size,
+            title: json["generated_title"] as? String,
+            lastActiveAt: (json["last_active_at"] as? String).flatMap(parseGrokTimestamp)
+        )
+        grokSummaryCacheLock.lock()
+        grokSummaryCache[path] = entry
+        for key in BoundedCachePolicy.keysToEvict(
+            entries: grokSummaryCache.map { (key: $0.key, modified: $0.value.modified) },
+            limit: grokSummaryCacheLimit,
+            keeping: path
+        ) {
+            grokSummaryCache.removeValue(forKey: key)
+        }
+        grokSummaryCacheLock.unlock()
+        return entry
+    }
+
     // ~/.grok/sessions/<encoded-cwd>/<uuid>/summary.json; last_active_at picks the newest.
     private static func newestGrokSession(cwd: String?) -> (title: String?, lastActiveAt: Date?)? {
         guard let cwd else { return nil }
@@ -565,14 +768,7 @@ enum AgentSessionResolver {
         let dir = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.grok/sessions/\(encoded)"
         guard let sessionIDs = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return nil }
         let sessions: [(title: String?, lastActiveAt: Date?)] = sessionIDs.compactMap { id in
-            let summaryPath = "\(dir)/\(id)/summary.json"
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: summaryPath)),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return nil
-            }
-            let title = json["generated_title"] as? String
-            let lastActiveAt = (json["last_active_at"] as? String).flatMap(parseGrokTimestamp)
-            return (title, lastActiveAt)
+            grokSummary(at: "\(dir)/\(id)/summary.json").map { ($0.title, $0.lastActiveAt) }
         }
         return sessions.max { ($0.lastActiveAt ?? .distantPast) < ($1.lastActiveAt ?? .distantPast) }
     }

@@ -216,7 +216,10 @@ enum ActiveAgentScanner {
                 return []
             }
             let verifiedGrokPaths = GrokUsageClient.verifiedExecutablePaths()
-            let candidates = output.split(separator: "\n").compactMap { parse(line: $0, verifiedGrokPaths: verifiedGrokPaths) }
+            let normalizedGrokPaths = normalizedVerifiedGrokPaths(verifiedGrokPaths)
+            let candidates = output.split(separator: "\n").compactMap {
+                parse(line: $0, verifiedGrokPaths: verifiedGrokPaths, normalizedGrokPaths: normalizedGrokPaths)
+            }
             let roots = candidates.filter { candidate in
                 if candidate.parentPID == ProcessInfo.processInfo.processIdentifier,
                    candidate.provider == .grok || candidate.provider == .antigravity { return false }
@@ -272,6 +275,7 @@ enum ActiveAgentScanner {
     private static func parse(
         line: Substring,
         verifiedGrokPaths: Set<String>,
+        normalizedGrokPaths: Set<String>? = nil,
         resolvePIDPath: (Int32) -> String? = executablePath(ofPID:)
     ) -> Candidate? {
         let parts = line.split(maxSplits: 5, whereSeparator: { $0.isWhitespace })
@@ -281,7 +285,7 @@ enum ActiveAgentScanner {
         let commandParts = command.split(whereSeparator: { $0.isWhitespace })
         guard let executablePath = commandParts.first else { return nil }
         let executablePathString = String(executablePath)
-        let executable = URL(fileURLWithPath: executablePathString).lastPathComponent.lowercased()
+        let executable = executablePathString.split(separator: "/").last.map { $0.lowercased() } ?? ""
         let entrypoint = commandParts.dropFirst().first.map { String($0).lowercased() }
 
         // Classify by executable first.
@@ -292,14 +296,15 @@ enum ActiveAgentScanner {
             entrypoint: entrypoint,
             command: command,
             verifiedGrokPaths: verifiedGrokPaths,
+            normalizedGrokPaths: normalizedGrokPaths,
             resolvePIDPath: resolvePIDPath
         ) else {
             return nil
         }
 
         // Reject GUI-app helper processes; a genuine in-bundle agent says "app-server".
-        let normalized = command.lowercased()
-        if normalized.contains(".app/contents/"), !normalized.contains("app-server") {
+        if command.range(of: ".app/contents/", options: .caseInsensitive) != nil,
+           command.range(of: "app-server", options: .caseInsensitive) == nil {
             return nil
         }
 
@@ -325,7 +330,7 @@ enum ActiveAgentScanner {
         let parts = command.split(whereSeparator: { $0.isWhitespace })
         guard let first = parts.first else { return nil }
         let executablePath = String(first)
-        let executable = URL(fileURLWithPath: executablePath).lastPathComponent.lowercased()
+        let executable = executablePath.split(separator: "/").last.map { $0.lowercased() } ?? ""
         return providerForProcess(
             executable: executable,
             executablePath: executablePath,
@@ -350,16 +355,23 @@ enum ActiveAgentScanner {
         }
     }
 
+    // Symlink resolution touches the filesystem, so it happens once per scan
+    // rather than once per `agent`-named process the scan classifies.
+    static func normalizedVerifiedGrokPaths(_ verifiedGrokPaths: Set<String>) -> Set<String> {
+        Set(verifiedGrokPaths.flatMap { path -> [String] in
+            [path, URL(fileURLWithPath: path).resolvingSymlinksInPath().path]
+        })
+    }
+
     private static func isVerifiedGrokExecutable(
         _ executablePath: String,
         pid: Int32?,
         verifiedGrokPaths: Set<String>,
+        normalizedGrokPaths: Set<String>? = nil,
         resolvePIDPath: (Int32) -> String?
     ) -> Bool {
         guard !verifiedGrokPaths.isEmpty else { return false }
-        let normalizedVerified = Set(verifiedGrokPaths.flatMap { path -> [String] in
-            [path, URL(fileURLWithPath: path).resolvingSymlinksInPath().path]
-        })
+        let normalizedVerified = normalizedGrokPaths ?? normalizedVerifiedGrokPaths(verifiedGrokPaths)
         func matches(_ path: String) -> Bool {
             if normalizedVerified.contains(path) { return true }
             guard path.hasPrefix("/") else { return false }
@@ -378,6 +390,7 @@ enum ActiveAgentScanner {
         entrypoint: String?,
         command: String,
         verifiedGrokPaths: Set<String>,
+        normalizedGrokPaths: Set<String>? = nil,
         resolvePIDPath: (Int32) -> String?
     ) -> Provider? {
         // Ahead of every other match: an agent server Zed downloaded is Zed's session, whatever
@@ -407,6 +420,7 @@ enum ActiveAgentScanner {
                executablePath,
                pid: pid,
                verifiedGrokPaths: verifiedGrokPaths,
+               normalizedGrokPaths: normalizedGrokPaths,
                resolvePIDPath: resolvePIDPath
            ) {
             return isGrokNonSessionSubcommand(entrypoint) ? nil : .grok
@@ -419,16 +433,19 @@ enum ActiveAgentScanner {
     // own application-support folder, so one path fragment covers all of them and keeps a CLI the
     // user launched themselves out of it.
     static func isZedAgentServer(command: String) -> Bool {
-        command.lowercased().contains("/zed/external_agents/")
+        // Case-insensitive search rather than lowercasing a copy: this runs
+        // against every process command on the Mac on every scan.
+        command.range(of: "/zed/external_agents/", options: .caseInsensitive) != nil
     }
 
     // The Zed app itself, so a thread-store row can be opened even though it owns no process.
     // Matched on the bundle's executable rather than a split argument list, since a channel like
     // "Zed Preview.app" puts a space in the path.
     static func isZedApplication(command: String) -> Bool {
-        let lowered = command.lowercased()
-        guard let range = lowered.range(of: ".app/contents/macos/zed") else { return false }
-        let remainder = lowered[range.upperBound...]
+        guard let range = command.range(of: ".app/contents/macos/zed", options: .caseInsensitive) else {
+            return false
+        }
+        let remainder = command[range.upperBound...]
         return remainder.isEmpty || remainder.first == " "
     }
 
@@ -570,12 +587,18 @@ enum ActiveAgentScanner {
         }
     }
 
+    static func isT3Application(command: String) -> Bool {
+        HostApp.t3Code.matchers.contains {
+            command.range(of: $0, options: .caseInsensitive) != nil
+        }
+    }
+
     // The main app process, not its server child or helpers, so activation finds the running app.
     static func t3ApplicationPID(psOutput: String) -> Int32? {
         for line in psOutput.split(separator: "\n") {
             let parts = line.split(maxSplits: 5, whereSeparator: { $0.isWhitespace })
             guard parts.count == 6, let pid = Int32(parts[0]), parts[1] == "1",
-                  HostApp.match(comm: String(parts[5]).lowercased()) == .t3Code else {
+                  isT3Application(command: String(parts[5])) else {
                 continue
             }
             return pid
@@ -794,38 +817,47 @@ enum ActiveAgentScanner {
             ? AgentSessionResolver.antigravitySession(cwd: cwd, pid: c.pid)
             : nil
         let now = Date()
+        // One resolution for every field the row shows. Claude parses its
+        // transcript once here (title, usage and attention all read the same
+        // cached parse, where each used to re-stat the file), Antigravity
+        // already resolved its session above, and every other provider goes
+        // through sessionFields so its store is queried once per scan, not
+        // once per field.
+        let claudeParsed = isClaude
+            ? session.flatMap { AgentSessionResolver.claudeSession(at: $0.path, modified: $0.modified) }
+            : nil
+        let fields = (!isClaude && !isAntigravity)
+            ? AgentSessionResolver.sessionFields(
+                provider: c.provider, command: c.command, cwd: cwd,
+                startTime: context.startTime, pid: c.pid, now: now
+            )
+            : nil
         return ActiveAgent(
             id: c.pid,
             provider: c.provider,
             directory: cwd,
             chatTitle: isClaude
-                ? t3Thread?.title ?? session.flatMap(AgentSessionResolver.claudeTitle(of:))
-                : isAntigravity
-                    ? antigravitySession?.title
-                    : AgentSessionResolver.chatTitle(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
+                ? t3Thread?.title ?? claudeParsed?.title
+                : isAntigravity ? antigravitySession?.title : fields?.title,
             hostApp: context.hostApp,
             hostProcessID: context.hostProcessID,
             lastActivity: isClaude
                 ? session?.modified
-                : isAntigravity
-                    ? antigravitySession?.lastActive
-                    : AgentSessionResolver.lastActivity(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
+                : isAntigravity ? antigravitySession?.lastActive : fields?.lastActivity,
             processID: c.pid,
             runtime: c.runtime,
             terminalTTY: c.tty,
             memoryKB: c.memoryKB,
             command: c.command,
-            sessionUsage: isClaude
-                ? session.flatMap(AgentSessionResolver.claudeUsage(of:))
-                : AgentSessionResolver.sessionUsage(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime),
+            sessionUsage: isClaude ? claudeParsed?.usage : fields?.usage,
             attention: isClaude
-                ? session.flatMap { AgentSessionResolver.claudeAttention(of: $0, now: now) }
-                : AgentSessionResolver.attention(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime),
+                ? claudeParsed.flatMap {
+                    AgentSessionResolver.attention(from: $0, modified: session?.modified, now: now)
+                }
+                : fields?.attention,
             sessionPath: isClaude
                 ? session?.path
-                : isAntigravity
-                    ? antigravitySession?.transcriptPath
-                    : AgentSessionResolver.sessionPath(provider: c.provider, command: c.command, cwd: cwd, startTime: context.startTime, pid: c.pid),
+                : isAntigravity ? antigravitySession?.transcriptPath : fields?.sessionPath,
             branch: context.branch,
             worktree: context.worktree,
             t3Thread: t3Thread,
