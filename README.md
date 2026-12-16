@@ -43,11 +43,13 @@ If you move between Claude Code, Codex, Grok Build, and half a dozen others duri
 
 Also: on-device Apple Intelligence summaries on macOS 26+, low-quota notifications with cooldowns and DND, desktop widgets, provider-colored quota rings, and an experimental notch mode.
 
-## 3.4.10 - Waiting-agent notifications
+## 3.4.10 - Waiting-agent notifications, hidden cards, faster Analytics
 
 - **Waiting-agent notifications:** a native macOS notification fires when an agent parks on a question or a permission prompt, with the agent's own words as the body. Click it to land on that agent's terminal or app, or on the Agents tab if it has already gone.
 - **One notification per episode:** an agent that stays blocked does not repeat, and a second agent blocking minutes later is not silenced by the quota-notification cooldown. DND and the notifications toggle still apply, and every announcement is recorded in Events.
 - **Honest latency:** agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, so expect up to about a minute between an agent stopping and the notification arriving. Agents already waiting when Toki launches do not notify; their next episode does.
+- **Hide the cards you don't look at:** every account card has an eye button that folds it under a **Hidden** chevron at the bottom of the Accounts list. Multi-account providers hide per account or all at once from the group header, and the choice survives relaunch. Hiding is display only: the account keeps refreshing, keeps its menu-bar pin, and still notifies.
+- **Faster Analytics:** spend totals for Pi, OpenCode, Sarvam Code and fx render immediately from a cache and refresh behind you, so switching to Analytics no longer flashes a placeholder or rescans the local stores. The quota-history chart and heatmap no longer recompute on every render.
 
 See the [full 3.4.10 changelog](CHANGELOG.md#3410---2026-12-17) for details.
 
