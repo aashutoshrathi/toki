@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <strong>Know the moment your coding agent is waiting on you — and answer it from your phone.</strong><br>
-  Free, open-source Mac menu-bar app for Claude Code, Codex, Grok and friends. No account, no relay. Quota, spend and live sessions included.
+  <strong>Know what's waiting. Know what's left.</strong><br>
+  Free, open-source Mac menu-bar app for Claude Code, Codex, Grok and friends: waiting-agent notifications, phone answers, live quota, spend and sessions. No account, no relay.
 </p>
 
 <p align="center">
