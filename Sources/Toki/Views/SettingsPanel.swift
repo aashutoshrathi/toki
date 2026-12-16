@@ -302,7 +302,7 @@ struct SettingsPanel: View {
                         icon: "bell",
                         iconColor: .secondary,
                         title: "Notifications",
-                        subtitle: "Show low-quota and session warnings."
+                        subtitle: "Show low-quota, session, and waiting-agent alerts."
                     )
                     Spacer(minLength: 8)
                     Toggle("", isOn: binding(\.notificationsEnabled))
@@ -372,7 +372,7 @@ struct SettingsPanel: View {
                     steppedSetting(
                         icon: "timer",
                         title: "Cooldown",
-                        explanation: "Minimum time between repeat notifications.",
+                        explanation: "Minimum time between repeat quota warnings. Waiting-agent alerts fire once per episode instead.",
                         value: "\(store.preferences.notificationCooldownMinutes)m"
                     ) {
                         Stepper("", value: intBinding(\.notificationCooldownMinutes), in: 5...360, step: 5)

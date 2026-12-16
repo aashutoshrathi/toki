@@ -76,7 +76,7 @@ A single card on the overview. On macOS 26+ with Apple Intelligence available it
 
 ## Notifications and session mode
 
-Native notifications for low quota, session warnings, and an agent starting to wait on you. A waiting-agent notification carries the agent's question or permission prompt as its body, fires once per waiting episode (not on every scan, and not silenced by the quota-notification cooldown), and clicking it lands on that agent's terminal or app — or on the Agents tab if the agent has already gone. Agents already waiting when Toki launches do not notify; their next episode does. Detection takes roughly 15-30 seconds: agents are scanned periodically, and a session must sit quiet briefly before it counts as blocked rather than busy.
+Native notifications for low quota, session warnings, and an agent starting to wait on you. A waiting-agent notification carries the agent's question or permission prompt as its body, fires once per waiting episode (not on every scan, and not silenced by the quota-notification cooldown), and clicking it lands on that agent's terminal or app — or on the Agents tab if the agent has already gone. Agents already waiting when Toki launches do not notify; their next episode does. Detection takes up to about a minute: agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, and a session must sit quiet for 10 seconds before it counts as blocked rather than busy.
 
 Quota and session warnings keep their cooldowns. DND suppresses delivery of all of these but still records events, so you can audit what would have fired — the Events tab shows this.
 

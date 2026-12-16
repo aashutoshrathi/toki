@@ -254,6 +254,13 @@ final class StateCompatibilityTests: XCTestCase {
         XCTAssertEqual(decoded.events.map(\.kind), [.agentAttention])
         XCTAssertEqual(decoded.events.first?.title, "Fix the parser is waiting")
     }
+
+    // Recording an event saves the whole state, so a test that exercises notifications would
+    // otherwise overwrite the state of the Toki the developer is running. Pin the redirect so
+    // removing it fails here instead of on someone's history.
+    func testTestsNeverWriteToTheRealUserState() {
+        XCTAssertNotEqual(StateLoader.path, expandedPath(defaultStatePath))
+    }
 }
 
 final class ConfigCompatibilityTests: XCTestCase {

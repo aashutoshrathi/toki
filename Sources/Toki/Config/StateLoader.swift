@@ -8,6 +8,13 @@ enum StateLoader {
         if let path = ProcessInfo.processInfo.environment["TOKENBAR_STATE"], !path.isEmpty {
             return expandedPath(path)
         }
+        // Every recorded event saves the whole state, so a test that exercises notifications
+        // would otherwise replace the state of the Toki the developer is actually running -
+        // real history and preferences swapped for a fixture. Tests that assert on the file
+        // set TOKI_STATE themselves; the rest get a throwaway path per test process.
+        if isRunningTests {
+            return expandedPath("\(NSTemporaryDirectory())toki-tests-\(ProcessInfo.processInfo.processIdentifier)/usage-state.json")
+        }
 
         let preferred = expandedPath(defaultStatePath)
         let legacy = expandedPath(legacyStatePath)
@@ -16,6 +23,13 @@ enum StateLoader {
             return legacy
         }
         return preferred
+    }
+
+    // XCTestConfigurationFilePath is set by the XCTest runner; the class check covers a test
+    // bundle that loads XCTest without it. Neither is true in the app.
+    private static var isRunningTests: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
     }
 
     static func load() -> UsageState {
