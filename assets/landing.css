@@ -656,7 +656,7 @@ h2 {
   margin-top: 23px;
   font-size: 12px;
 }
-.feature-usage {
+.feature-waiting {
   background: #e8ebdf;
   grid-row: span 2;
   display: flex;
@@ -1159,7 +1159,7 @@ details p a {
   .feature-grid {
     grid-template-columns: 1fr;
   }
-  .feature-usage {
+  .feature-waiting {
     grid-row: auto;
   }
   .feature h3 {
@@ -1289,4 +1289,120 @@ details p a {
 
 .site-header nav > a {
   white-space: nowrap;
+}
+
+/* Marketing P0: waiting-agent hero, banner mock */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.hero-note {
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--muted);
+  margin-top: 12px;
+  max-width: 460px;
+}
+.hero-note .text-link {
+  font-size: 12px;
+}
+.notification-banner {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+  width: min(350px, 100%);
+  margin: 16px 2px -4px auto;
+  padding: 12px 14px;
+  background: #fffefaf2;
+  border: 1px solid #d4d7cb;
+  border-radius: 16px;
+  box-shadow:
+    0 14px 30px #37402c26,
+    0 3px 7px #37402c14;
+  transform: rotate(-0.5deg);
+  text-align: left;
+}
+.notification-banner img {
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+.banner-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  font-size: 11px;
+  color: var(--muted);
+  margin: 0;
+}
+.banner-head strong {
+  color: var(--ink);
+  letter-spacing: 0.2px;
+}
+.banner-body {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  margin: 3px 0 0;
+}
+.banner-body strong {
+  color: var(--ink);
+}
+.waiting-illustration {
+  margin-top: 30px;
+  background: #fffefa;
+  border: 1px solid #d4d7cb;
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 12px 28px #37402c14;
+}
+.waiting-illustration .banner-static {
+  width: 100%;
+  margin: 0 0 16px;
+}
+.feature-waiting .visual-caption {
+  margin-top: 14px;
+}
+.feature-quota {
+  background: #efeee5;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 36px;
+  align-items: center;
+}
+.feature-quota .real-screenshot {
+  margin-top: 0;
+  max-width: 300px;
+}
+.feature-quota .text-link {
+  display: inline-flex;
+}
+.start-copy > .text-link {
+  display: block;
+  margin-top: 12px;
+}
+.closing-beta {
+  margin-top: 18px;
+}
+.closing-beta .text-link {
+  font-size: 12px;
+}
+@media (max-width: 760px) {
+  .hero-note,
+    .notification-banner {
+    margin-inline: auto;
+  }
+  .feature-quota {
+    grid-template-columns: 1fr;
+  }
+  .feature-quota .real-screenshot {
+    max-width: 280px;
+    margin-inline: auto;
+  }
 }

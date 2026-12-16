@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <strong>One menu bar app for every AI coding agent you run.</strong><br>
-  Track usage across all of them, see where the money goes, watch live sessions, and answer a waiting agent from your phone.
+  <strong>Know what's waiting. Know what's left.</strong><br>
+  Free, open-source Mac menu-bar app for Claude Code, Codex, Grok and friends: waiting-agent notifications, phone answers, live quota, spend and sessions. No account, no relay.
 </p>
 
 <p align="center">
@@ -29,6 +29,20 @@
   </picture>
 </p>
 
+## What Toki does
+
+If you move between Claude Code, Codex, Grok Build, and half a dozen others during the day, each one keeps its own quota, its own bill, and its own idea of what is running. Toki puts all of it in one place.
+
+**Live sessions, and the ones stuck waiting.** Agent discovery across every supported tool, with navigation to the terminal tab or app hosting each one. A session parked on a permission prompt or a question gets a red dot and the question itself, on the card, the tab, and the menu bar, so you find out now rather than twenty minutes later. Since 3.4.10 (currently in beta), Toki also sends a native macOS notification the moment an agent starts waiting, with the question itself in the banner; detection takes up to about a minute. Discovery is not limited to processes: an agent that runs inside an editor, like Zed's agent panel, is read from that editor's own session store instead.
+
+**Remote Control, with no middleman.** Follow a running agent's transcript from another room and answer it: send a message, approve or reject a prompt, pick an option, switch its model, or mirror its terminal and drive whatever is on screen. There is a server, but it is **your Mac** — no relay, no account, no service of ours in the path. Replies land in the session already running, delivered to the agent's own TTY, so the agent cannot tell the difference. Agents with no terminal behind them are shown but read-only. Off by default. See [Remote Control](docs/remote-control.md).
+
+**Usage across every harness.** Live quota for Claude Code, Codex, Grok Build, and Antigravity, with local token and spend tracking for OpenCode, Pi, Sarvam Code, and Vercel's fx. Whichever provider you are actively running sorts to the top. Multiple Claude Code accounts are discovered and switchable in one click.
+
+**Analytics that go back further than the install.** Spend and token counts across today, this week, this month, and all time, plus a thirty-day heatmap filterable by provider. Both are read from each tool's own session history, so they cover work you did before Toki existed. Reported currencies are preserved.
+
+Also: on-device Apple Intelligence summaries on macOS 26+, low-quota notifications with cooldowns and DND, desktop widgets, provider-colored quota rings, and an experimental notch mode.
+
 ## 3.4.10 - Waiting-agent notifications
 
 - **Waiting-agent notifications:** a native macOS notification fires when an agent parks on a question or a permission prompt, with the agent's own words as the body. Click it to land on that agent's terminal or app, or on the Agents tab if it has already gone.
@@ -36,20 +50,6 @@
 - **Honest latency:** agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, so expect up to about a minute between an agent stopping and the notification arriving. Agents already waiting when Toki launches do not notify; their next episode does.
 
 See the [full 3.4.10 changelog](CHANGELOG.md#3410---2026-12-17) for details.
-
-## What Toki does
-
-If you move between Claude Code, Codex, Grok Build, and half a dozen others during the day, each one keeps its own quota, its own bill, and its own idea of what is running. Toki puts all of it in one place.
-
-**Usage across every harness.** Live quota for Claude Code, Codex, Grok Build, and Antigravity, with local token and spend tracking for OpenCode, Pi, Sarvam Code, and Vercel's fx. Whichever provider you are actively running sorts to the top. Multiple Claude Code accounts are discovered and switchable in one click.
-
-**Analytics that go back further than the install.** Spend and token counts across today, this week, this month, and all time, plus a thirty-day heatmap filterable by provider. Both are read from each tool's own session history, so they cover work you did before Toki existed. Reported currencies are preserved.
-
-**Live sessions, and the ones stuck waiting.** Agent discovery across every supported tool, with navigation to the terminal tab or app hosting each one. A session parked on a permission prompt or a question gets a red dot and the question itself, on the card, the tab, and the menu bar, and a native notification when it starts waiting, so you find out now rather than twenty minutes later. Discovery is not limited to processes: an agent that runs inside an editor, like Zed's agent panel, is read from that editor's own session store instead.
-
-**Remote Control, with no middleman.** Follow a running agent's transcript from another room and answer it: send a message, approve or reject a prompt, pick an option, switch its model, or mirror its terminal and drive whatever is on screen. There is a server, but it is **your Mac** — no relay, no account, no service of ours in the path. Replies land in the session already running, delivered to the agent's own TTY, so the agent cannot tell the difference. Agents with no terminal behind them are shown but read-only. Off by default. See [Remote Control](docs/remote-control.md).
-
-Also: on-device Apple Intelligence summaries on macOS 26+, notifications for low quota, session burn, and an agent starting to wait on you (click one to land on that agent), with DND, desktop widgets, provider-colored quota rings, and an experimental notch mode.
 
 ## Supported tools
 
@@ -62,6 +62,8 @@ Also: on-device Apple Intelligence summaries on macOS 26+, notifications for low
 Toki works especially well with [`claude-swap`](https://github.com/realiti4/claude-swap): it reads the same Claude Code account registry, so accounts switch without either tool reimplementing the other's credential handling.
 
 ## Install
+
+> **Heads-up:** Toki is ad-hoc signed and not notarized yet, so first install needs one Terminal step (shown below) before macOS will open it. Notarization is next. Waiting-agent notifications are in the [3.4.10 beta](https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.2); stable is 3.4.9.
 
 ### Homebrew
 
