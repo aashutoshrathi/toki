@@ -889,8 +889,15 @@ final class UpdateChecker: ObservableObject {
         // Honour time already elapsed since the last check so a relaunch doesn't restart the
         // full interval; subsequent firings then settle onto the regular cadence.
         let elapsed = Date().timeIntervalSince(lastCheckedAt ?? .distantPast)
-        timer.fireDate = Date().addingTimeInterval(max(updateCheckInterval - elapsed, 1))
-        timer.tolerance = TimerCoalescing.tolerance(forInterval: updateCheckInterval)
+        let delay = max(updateCheckInterval - elapsed, 1)
+        timer.fireDate = Date().addingTimeInterval(delay)
+        // Slack scaled to the time until this firing, not the full interval:
+        // an overdue check firing in a second must not also take the
+        // five-minute interval's thirty seconds of tolerance.
+        timer.tolerance = min(
+            TimerCoalescing.tolerance(forInterval: updateCheckInterval),
+            delay / 10
+        )
         RunLoop.main.add(timer, forMode: .common)
         checkTimer = timer
     }

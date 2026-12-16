@@ -335,12 +335,14 @@ struct SarvamCodeUsageClient {
         // Bounded for the same reason as the Pi aggregate cache: an
         // always-running app must not retain every session file it has ever
         // parsed. Evicted files are re-parsed if read again.
-        for key in BoundedCachePolicy.keysToEvict(
-            entries: cache.files.map { (key: $0.key, modified: $0.value.modified) },
-            limit: fileAggregateCacheLimit,
-            keeping: path
-        ) {
-            cache.files.removeValue(forKey: key)
+        if cache.files.count > fileAggregateCacheLimit {
+            for key in BoundedCachePolicy.keysToEvict(
+                entries: cache.files.map { (key: $0.key, modified: $0.value.modified) },
+                limit: fileAggregateCacheLimit,
+                keeping: path
+            ) {
+                cache.files.removeValue(forKey: key)
+            }
         }
         cache.lock.unlock()
         return aggregate

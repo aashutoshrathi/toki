@@ -130,26 +130,38 @@ enum AgentSessionResolver {
     }
 
     // One sqlite3 process for everything the OpenCode row needs, where the
-    // per-field lookups spawned four. Each subquery keeps the exact semantics
-    // of the query it replaces: title from the newest titled session, usage
-    // and attention from the newest session, activity as the newest write.
+    // per-field lookups spawned four. Title comes from the newest titled
+    // session and activity is the newest write, as before. Usage and the
+    // running part each come from a single joined row (the newest session,
+    // its newest running part), not one subquery per column: separate
+    // ORDER BY ... LIMIT 1 subqueries could pick different rows when
+    // time_updated ties, mixing one session's cost with another's tokens.
+    // The rowid tie-breaker makes the newest-session pick identical in the
+    // usage join and the running-part lookup.
+    // Title and tool are sanitised of the unit separator and newline so a
+    // stray control character cannot shift the fields and discard the row,
+    // attention included.
     private static func openCodeFields(cwd: String?, now: Date) -> SessionFields {
         guard let cwd, let safe = safeSQLPath(cwd) else { return SessionFields() }
-        let latestSession = "(SELECT id FROM session WHERE directory='\(safe)' ORDER BY time_updated DESC LIMIT 1)"
-        let runningPart = """
-        FROM part WHERE session_id = \(latestSession) \
-        AND json_extract(data,'$.state.status') = 'running' \
-        ORDER BY time_updated DESC LIMIT 1
-        """
         let query = """
         SELECT \
-        COALESCE((SELECT title FROM session WHERE directory='\(safe)' AND title != '' ORDER BY time_updated DESC LIMIT 1), ''), \
+        COALESCE(replace(replace(titled.title, char(31), ' '), char(10), ' '), ''), \
         COALESCE((SELECT MAX(time_updated) FROM session WHERE directory='\(safe)'), ''), \
-        COALESCE((SELECT cost FROM session WHERE directory='\(safe)' ORDER BY time_updated DESC LIMIT 1), ''), \
-        COALESCE((SELECT tokens_input FROM session WHERE directory='\(safe)' ORDER BY time_updated DESC LIMIT 1), ''), \
-        COALESCE((SELECT tokens_output FROM session WHERE directory='\(safe)' ORDER BY time_updated DESC LIMIT 1), ''), \
-        COALESCE((SELECT json_extract(data,'$.tool') \(runningPart)), ''), \
-        COALESCE((SELECT time_updated \(runningPart)), '');
+        COALESCE(latest.cost, ''), \
+        COALESCE(latest.tokens_input, ''), \
+        COALESCE(latest.tokens_output, ''), \
+        COALESCE(replace(replace(json_extract(running.data,'$.tool'), char(31), ' '), char(10), ' '), ''), \
+        COALESCE(running.time_updated, '') \
+        FROM (SELECT 1) AS anchor \
+        LEFT JOIN (SELECT title FROM session WHERE directory='\(safe)' AND title != '' \
+        ORDER BY time_updated DESC, rowid DESC LIMIT 1) AS titled ON 1 = 1 \
+        LEFT JOIN (SELECT id, cost, tokens_input, tokens_output FROM session \
+        WHERE directory='\(safe)' ORDER BY time_updated DESC, rowid DESC LIMIT 1) AS latest ON 1 = 1 \
+        LEFT JOIN (SELECT data, time_updated FROM part \
+        WHERE session_id = (SELECT id FROM session WHERE directory='\(safe)' \
+        ORDER BY time_updated DESC, rowid DESC LIMIT 1) \
+        AND json_extract(data,'$.state.status') = 'running' \
+        ORDER BY time_updated DESC, rowid DESC LIMIT 1) AS running ON 1 = 1;
         """
         guard let raw = OpenCodeUsageClient.queryRow(query) else { return SessionFields() }
         return openCodeFields(fromRow: raw, now: now)
@@ -159,8 +171,16 @@ enum AgentSessionResolver {
     /// tokens out, running tool, running-part ms, unit-separated so a title
     /// containing a pipe or comma cannot shift the fields.
     static func openCodeFields(fromRow raw: String, now: Date) -> SessionFields {
-        let parts = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false)
+        var parts = raw.split(separator: "\u{1f}", omittingEmptySubsequences: false)
             .map { String($0).trimmingCharacters(in: .whitespaces) }
+        // The query sanitises separators out of title and tool, but parse
+        // defensively anyway: extra separators can only have come from the
+        // title, so fold them back into it and keep the trailing six fields
+        // (activity through running-part time) aligned from the right.
+        if parts.count > 7 {
+            let title = parts[..<(parts.count - 6)].joined(separator: " ")
+            parts = [title] + Array(parts.suffix(6))
+        }
         guard parts.count == 7 else { return SessionFields() }
         var fields = SessionFields()
         fields.title = parts[0].isEmpty ? nil : parts[0]
@@ -462,12 +482,14 @@ enum AgentSessionResolver {
         sarvamAttentionCache[session.path] = SarvamAttentionEntry(
             modified: modified, size: size, attention: attention
         )
-        for key in BoundedCachePolicy.keysToEvict(
-            entries: sarvamAttentionCache.map { (key: $0.key, modified: $0.value.modified) },
-            limit: sarvamAttentionCacheLimit,
-            keeping: session.path
-        ) {
-            sarvamAttentionCache.removeValue(forKey: key)
+        if sarvamAttentionCache.count > sarvamAttentionCacheLimit {
+            for key in BoundedCachePolicy.keysToEvict(
+                entries: sarvamAttentionCache.map { (key: $0.key, modified: $0.value.modified) },
+                limit: sarvamAttentionCacheLimit,
+                keeping: session.path
+            ) {
+                sarvamAttentionCache.removeValue(forKey: key)
+            }
         }
         sarvamAttentionCacheLock.unlock()
         return attention
@@ -750,12 +772,14 @@ enum AgentSessionResolver {
         )
         grokSummaryCacheLock.lock()
         grokSummaryCache[path] = entry
-        for key in BoundedCachePolicy.keysToEvict(
-            entries: grokSummaryCache.map { (key: $0.key, modified: $0.value.modified) },
-            limit: grokSummaryCacheLimit,
-            keeping: path
-        ) {
-            grokSummaryCache.removeValue(forKey: key)
+        if grokSummaryCache.count > grokSummaryCacheLimit {
+            for key in BoundedCachePolicy.keysToEvict(
+                entries: grokSummaryCache.map { (key: $0.key, modified: $0.value.modified) },
+                limit: grokSummaryCacheLimit,
+                keeping: path
+            ) {
+                grokSummaryCache.removeValue(forKey: key)
+            }
         }
         grokSummaryCacheLock.unlock()
         return entry
@@ -1281,5 +1305,15 @@ struct HostApp: Hashable, Sendable {
 
     static func match(comm: String) -> HostApp? {
         all.first { $0.matchers.contains { comm.contains($0) } }
+    }
+
+    /// Same earliest-matcher-wins precedence as `match(comm:)`, for callers
+    /// holding a raw command they would otherwise lowercase a copy of.
+    static func match(command: String) -> HostApp? {
+        all.first { host in
+            host.matchers.contains {
+                command.range(of: $0, options: .caseInsensitive) != nil
+            }
+        }
     }
 }

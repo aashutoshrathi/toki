@@ -588,9 +588,11 @@ enum ActiveAgentScanner {
     }
 
     static func isT3Application(command: String) -> Bool {
-        HostApp.t3Code.matchers.contains {
-            command.range(of: $0, options: .caseInsensitive) != nil
-        }
+        // Same precedence as HostApp.match: the earliest host whose matcher
+        // appears wins, so a command mentioning an earlier host as well as
+        // T3 is that host's process, not T3's. Case-insensitive search
+        // avoids lowercasing a copy of every command, which was the point.
+        HostApp.match(command: command) == HostApp.t3Code
     }
 
     // The main app process, not its server child or helpers, so activation finds the running app.

@@ -55,6 +55,22 @@ final class ResourcePolicyTests: XCTestCase {
         )
     }
 
+    func testCacheEvictionDropsToLowWaterMark() {
+        // One pass over the limit evicts a batch, so a folder with more
+        // files than the limit does not re-sort the cache on every insert.
+        XCTAssertEqual(BoundedCachePolicy.lowWaterMark(limit: 512), 448)
+        XCTAssertEqual(BoundedCachePolicy.lowWaterMark(limit: 256), 224)
+        XCTAssertEqual(BoundedCachePolicy.lowWaterMark(limit: 64), 56)
+        XCTAssertEqual(BoundedCachePolicy.lowWaterMark(limit: 8), 8)
+        let entries: [(key: String, modified: Date?)] = (0..<513).map {
+            (key: "k\($0)", modified: now.addingTimeInterval(TimeInterval($0)))
+        }
+        let evicted = BoundedCachePolicy.keysToEvict(entries: entries, limit: 512, keeping: "k512")
+        XCTAssertEqual(evicted.count, 513 - 448)
+        XCTAssertEqual(evicted.first, "k0")
+        XCTAssertFalse(evicted.contains("k512"))
+    }
+
     func testCacheTreatsMissingDateAsOldest() {
         let entries: [(key: String, modified: Date?)] = [
             (key: "dated", modified: now),
@@ -103,8 +119,18 @@ final class ResourcePolicyTests: XCTestCase {
     }
 
     func testAppendOnlyArrayReverses() {
+        // Equal timestamps keep insertion order, matching the stable sort
+        // this replaces: e2 was appended before e3 at the same time, so it
+        // stays ahead of it in newest-first order.
         let sorted = NewestFirst.sorted(entries([0, 10, 20, 20])) { $0.timestamp }
-        XCTAssertEqual(sorted.map(\.name), ["e3", "e2", "e1", "e0"])
+        XCTAssertEqual(sorted.map(\.name), ["e2", "e3", "e1", "e0"])
+    }
+
+    func testEqualTimestampGroupsKeepInsertionOrder() {
+        let sorted = NewestFirst.sorted(entries([0, 0, 10, 10, 10, 20])) { $0.timestamp }
+        XCTAssertEqual(sorted.map(\.name), ["e5", "e2", "e3", "e4", "e0", "e1"])
+        let allEqual = NewestFirst.sorted(entries([5, 5, 5])) { $0.timestamp }
+        XCTAssertEqual(allEqual.map(\.name), ["e0", "e1", "e2"])
     }
 
     func testAlreadyNewestFirstIsUnchanged() {
@@ -172,6 +198,21 @@ final class OpenCodeFieldsRowTests: XCTestCase {
         // A missing cost still yields usage, as the standalone query did.
         XCTAssertNil(fields.usage?.cost)
         XCTAssertEqual(fields.usage?.tokensInput, 10)
+    }
+
+    func testSeparatorInTitleDoesNotDiscardFields() {
+        // The query sanitises separators out of the title, but if one ever
+        // reaches the parser the trailing fields, attention included, must
+        // still land in the right places.
+        let staleMs = String(Int(now.timeIntervalSince1970 * 1000) - 60_000)
+        let fields = AgentSessionResolver.openCodeFields(
+            fromRow: row(["Fix\(separator)the parser", staleMs, "1.25", "1200", "340", "bash", staleMs]),
+            now: now
+        )
+        XCTAssertEqual(fields.title, "Fix the parser")
+        XCTAssertEqual(fields.usage?.cost, 1.25)
+        XCTAssertEqual(fields.usage?.tokensInput, 1200)
+        XCTAssertEqual(fields.attention?.prompt, "Allow bash?")
     }
 
     func testMalformedRowYieldsNoFields() {

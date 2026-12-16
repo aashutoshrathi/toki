@@ -803,10 +803,15 @@ final class RemoteControlServer: ObservableObject {
             newData: data,
             now: now
         ) else { return }
-        lastSentUsageSnapshot = (data, now)
         var line = data
         line.append(0x0A)
-        try? inputPipe.fileHandleForWriting.write(contentsOf: line)
+        // Recorded only after the write lands, so a failed pipe write does
+        // not suppress the retry as an unchanged duplicate. Note the dedupe
+        // rarely triggers here: pace and deviation are computed from the
+        // current time, so the payload changes on almost every send.
+        if (try? inputPipe.fileHandleForWriting.write(contentsOf: line)) != nil {
+            lastSentUsageSnapshot = (data, now)
+        }
     }
 
     nonisolated static func remoteProviderName(for provider: Provider) -> String? {
@@ -881,10 +886,11 @@ final class RemoteControlServer: ObservableObject {
             newData: data,
             now: now
         ) else { return }
-        lastSentAgentSnapshot = (data, now)
         var line = data
         line.append(0x0A)
-        try? inputPipe.fileHandleForWriting.write(contentsOf: line)
+        if (try? inputPipe.fileHandleForWriting.write(contentsOf: line)) != nil {
+            lastSentAgentSnapshot = (data, now)
+        }
     }
 
     private func parseOutput(_ text: String) {

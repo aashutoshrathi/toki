@@ -22,24 +22,39 @@ enum TimerCoalescing {
     }
 }
 
-/// Which entries a size-bounded cache should drop: everything past the limit,
-/// oldest-modified first. The entry that was just written is never evicted,
-/// even if its timestamp is the oldest (a cache insert for an old file, such
-/// as a historical session being re-read, must not evict itself).
+/// Which entries a size-bounded cache should drop once it passes the limit:
+/// oldest-modified first, down to a low-water mark below the limit. The
+/// hysteresis matters because eviction sorts the whole cache: stopping
+/// exactly at the limit would re-sort on every subsequent insert into a
+/// folder with more files than the limit, while dropping a batch at once
+/// amortises that to one sort per batch of new entries. The entry that was
+/// just written is never evicted, even if its timestamp is the oldest (a
+/// cache insert for an old file, such as a historical session being re-read,
+/// must not evict itself). Callers guard on count before building the
+/// entries array, so an under-limit cache pays nothing per insert.
 enum BoundedCachePolicy {
+    /// How far below the limit an eviction pass drops the cache: an eighth
+    /// of the limit, capped at 64, and only for limits large enough that a
+    /// batch is worth more than the headroom it gives up.
+    static func lowWaterMark(limit: Int) -> Int {
+        guard limit >= 64 else { return limit }
+        return limit - min(64, limit / 8)
+    }
+
     static func keysToEvict<Key: Hashable>(
         entries: [(key: Key, modified: Date?)],
         limit: Int,
         keeping keptKey: Key? = nil
     ) -> [Key] {
         guard limit >= 0, entries.count > limit else { return [] }
+        let target = lowWaterMark(limit: limit)
         let oldestFirst = entries.sorted {
             ($0.modified ?? .distantPast) < ($1.modified ?? .distantPast)
         }
         var evict: [Key] = []
         var remaining = entries.count
         for entry in oldestFirst {
-            guard remaining > limit else { break }
+            guard remaining > target else { break }
             if entry.key == keptKey { continue }
             evict.append(entry.key)
             remaining -= 1
@@ -94,7 +109,25 @@ enum NewestFirst {
             if !ascending && !descending { break }
         }
         if descending { return elements }
-        if ascending { return Array(elements.reversed()) }
+        if ascending {
+            // Reverse equal-timestamp groups as units, preserving insertion
+            // order inside each group: the stable sort this replaces kept
+            // same-timestamp entries in their original relative order, and a
+            // plain reverse would flip them.
+            var result: [Element] = []
+            result.reserveCapacity(elements.count)
+            var groupEnd = elements.count
+            while groupEnd > 0 {
+                var groupStart = groupEnd - 1
+                while groupStart > 0,
+                      timestamp(elements[groupStart - 1]) == timestamp(elements[groupEnd - 1]) {
+                    groupStart -= 1
+                }
+                result.append(contentsOf: elements[groupStart..<groupEnd])
+                groupEnd = groupStart
+            }
+            return result
+        }
         return elements.sorted { timestamp($0) > timestamp($1) }
     }
 }

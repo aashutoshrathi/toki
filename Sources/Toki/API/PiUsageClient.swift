@@ -285,12 +285,14 @@ struct PiUsageClient {
         // every session file ever seen for the life of the process, which for
         // an always-running app is unbounded memory growth. Evicted files are
         // simply re-parsed if they are ever read again.
-        for key in BoundedCachePolicy.keysToEvict(
-            entries: fileAggregateCache.byPath.map { (key: $0.key, modified: $0.value.modified) },
-            limit: fileAggregateCacheLimit,
-            keeping: path
-        ) {
-            fileAggregateCache.byPath.removeValue(forKey: key)
+        if fileAggregateCache.byPath.count > fileAggregateCacheLimit {
+            for key in BoundedCachePolicy.keysToEvict(
+                entries: fileAggregateCache.byPath.map { (key: $0.key, modified: $0.value.modified) },
+                limit: fileAggregateCacheLimit,
+                keeping: path
+            ) {
+                fileAggregateCache.byPath.removeValue(forKey: key)
+            }
         }
         fileAggregateCache.lock.unlock()
         return aggregate
