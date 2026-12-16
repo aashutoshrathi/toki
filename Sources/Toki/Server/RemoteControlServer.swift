@@ -707,10 +707,12 @@ final class RemoteControlServer: ObservableObject {
         sendUsageSnapshot()
 
         // The companion expires both snapshots after 90 seconds, even when nothing changes.
+        // The heartbeat forces the send: the dedupe exists to drop scan-driven republishes
+        // whose payload did not change, not to let the companion's copy expire.
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sendActiveAgentSnapshot()
-                self?.sendUsageSnapshot()
+                self?.sendActiveAgentSnapshot(force: true)
+                self?.sendUsageSnapshot(force: true)
             }
         }
         // The companion expires snapshots after 90 seconds; a few seconds of
@@ -790,19 +792,21 @@ final class RemoteControlServer: ObservableObject {
         return entry
     }
 
-    private func sendUsageSnapshot() {
+    private func sendUsageSnapshot(force: Bool = false) {
         guard let inputPipe else { return }
         let usage = Self.usagePayload(from: usageSnapshots, preferences: usagePreferences, now: Date())
         guard let data = try? JSONSerialization.data(withJSONObject: ["usage": usage], options: [.sortedKeys]) else {
             return
         }
         let now = Date()
-        guard SnapshotSendPolicy.shouldSend(
-            lastSent: lastSentUsageSnapshot?.data,
-            lastSentAt: lastSentUsageSnapshot?.at,
-            newData: data,
-            now: now
-        ) else { return }
+        if !force {
+            guard SnapshotSendPolicy.shouldSend(
+                lastSent: lastSentUsageSnapshot?.data,
+                lastSentAt: lastSentUsageSnapshot?.at,
+                newData: data,
+                now: now
+            ) else { return }
+        }
         var line = data
         line.append(0x0A)
         // Recorded only after the write lands, so a failed pipe write does
@@ -870,7 +874,7 @@ final class RemoteControlServer: ObservableObject {
         }
     }
 
-    private func sendActiveAgentSnapshot() {
+    private func sendActiveAgentSnapshot(force: Bool = false) {
         guard let inputPipe else { return }
         let agents = Self.agentPayload(from: activeAgents)
         guard let data = try? JSONSerialization.data(withJSONObject: ["agents": agents], options: [.sortedKeys]) else {
@@ -880,12 +884,14 @@ final class RemoteControlServer: ObservableObject {
         // which is in this payload, so most of these encodes are identical to
         // the previous send and can be dropped until the heartbeat is due.
         let now = Date()
-        guard SnapshotSendPolicy.shouldSend(
-            lastSent: lastSentAgentSnapshot?.data,
-            lastSentAt: lastSentAgentSnapshot?.at,
-            newData: data,
-            now: now
-        ) else { return }
+        if !force {
+            guard SnapshotSendPolicy.shouldSend(
+                lastSent: lastSentAgentSnapshot?.data,
+                lastSentAt: lastSentAgentSnapshot?.at,
+                newData: data,
+                now: now
+            ) else { return }
+        }
         var line = data
         line.append(0x0A)
         if (try? inputPipe.fileHandleForWriting.write(contentsOf: line)) != nil {
