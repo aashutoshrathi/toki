@@ -18,6 +18,13 @@ final class UsageStore: ObservableObject {
     @Published var session: SessionState?
     @Published var activeAgents: [ActiveAgent] = []
     @Published var dailyActivity: [DailyActivity] = []
+    /// Last loaded local spend totals (Pi/OpenCode/Sarvam/fx), cached at store
+    /// level so the Analytics tab renders them immediately on open and
+    /// revalidates behind them. The panel view itself is recreated on every
+    /// tab switch, so view state could never hold this. See
+    /// UsageStore+Analytics.swift.
+    @Published var localSpendSnapshot: LocalSpendSnapshot?
+    @Published var isLoadingLocalSpend = false
     /// Providers whose session history could not be read on the last scan.
     @Published var unreadableActivityProviders: [Provider] = []
     @Published var aiInsight: UsageInsight?
@@ -53,6 +60,12 @@ final class UsageStore: ObservableObject {
     // Published: the heatmap shows a loading state off this, so the view has to observe it.
     @Published var isScanningActivity = false
     var dailyActivityScannedAt: Date?
+    var localSpendLoadedAt: Date?
+    var localSpendLoadedProviders: Set<Provider> = []
+    /// Bumped whenever the published history actually changes, so memoised
+    /// history aggregates can key on it instead of re-scanning the array.
+    var historyVersion = 0
+    var quotaChartCache: [QuotaChartCacheKey: CachedQuotaChart] = [:]
     var eventGeneration = 0
     var insightGeneration = 0
     /// Last status read back from macOS, so the checklist can report it without asking again.
@@ -65,6 +78,7 @@ final class UsageStore: ObservableObject {
     var agentPopoverVisible = false
     var agentRefreshAfterCurrent = false
     let agentScan: @MainActor () async -> [ActiveAgent]
+    let localSpendLoader: @MainActor (Set<Provider>) async -> LocalSpendSnapshot
     let agentRemoteControlIsRunning: @MainActor () -> Bool
     // The store owns this subscription; its weak capture does not keep the store alive.
     var agentRemoteControlCancellable: AnyCancellable?
@@ -92,9 +106,13 @@ final class UsageStore: ObservableObject {
     init(
         agentScan: @escaping @MainActor () async -> [ActiveAgent] = { await ActiveAgentScanner.scan() },
         agentRemoteControlIsRunning: (@MainActor () -> Bool)? = nil,
+        localSpendLoader: (@MainActor (Set<Provider>) async -> LocalSpendSnapshot)? = nil,
         startsAutomatically: Bool = true
     ) {
         self.agentScan = agentScan
+        self.localSpendLoader = localSpendLoader ?? { providers in
+            await SpendReportService.loadLocalTotals(providers: providers)
+        }
         self.agentRemoteControlIsRunning = agentRemoteControlIsRunning ?? { RemoteControlServer.shared.isRunning }
         guard startsAutomatically else { return }
         reloadConfig()
@@ -146,10 +164,24 @@ final class UsageStore: ObservableObject {
     }
 
     func syncPublishedState() {
-        preferences = usageState.preferences
-        events = usageState.events.sorted { $0.timestamp > $1.timestamp }
-        history = usageState.history.sorted { $0.timestamp > $1.timestamp }
-        session = usageState.session
+        // Guarded assignments: publishing an identical array still invalidates
+        // every observing view, and this runs on paths (event recording,
+        // refresh) that often change only one of these.
+        if preferences != usageState.preferences {
+            preferences = usageState.preferences
+        }
+        let sortedEvents = usageState.events.sorted { $0.timestamp > $1.timestamp }
+        if events != sortedEvents {
+            events = sortedEvents
+        }
+        let sortedHistory = usageState.history.sorted { $0.timestamp > $1.timestamp }
+        if history != sortedHistory {
+            history = sortedHistory
+            historyVersion += 1
+        }
+        if session != usageState.session {
+            session = usageState.session
+        }
     }
 
     func setNeedsOnboarding(_ value: Bool) {

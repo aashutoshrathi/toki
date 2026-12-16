@@ -13,6 +13,10 @@ One Line: Get a native notification the moment an agent starts waiting on you.
 - A CLI-triggered agent refresh (`toki agents list --refresh`) no longer repeats a waiting-agent notification or skips the next episode.
 - Settings and Events copy now name waiting-agent alerts, and the notification cooldown row says it does not apply to them.
 
+### Improved
+
+- **The Analytics tab opens instantly.** Spend totals for Pi, OpenCode, Sarvam Code and fx are now cached and shown immediately when you switch to Analytics, then refreshed in the background - no more placeholder flash and full rescan of the local stores on every tab switch. Rapid tab switching no longer rescans at all, the four provider scans run in parallel when they do refresh, and the quota-history chart and daily-usage heatmap no longer recompute on every render.
+
 ## 3.4.9 - 2026-12-13
 
 One Line: Check quota and spend from your terminal, follow guided macOS setup, and see both Grok Build usage pools.
