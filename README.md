@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 3.4.9" src="https://img.shields.io/badge/version-3.4.9-2f80ed">
+  <img alt="Version 3.4.10" src="https://img.shields.io/badge/version-3.4.10-2f80ed">
   <img alt="Downloads" src="https://img.shields.io/github/downloads/aashutoshrathi/toki/total">
   <img alt="Stars" src="https://img.shields.io/github/stars/aashutoshrathi/toki">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111">
@@ -29,15 +29,13 @@
   </picture>
 </p>
 
-## 3.4.9 - CLI, guided setup, and Grok Build
+## 3.4.10 - Waiting-agent notifications
 
-- **Terminal CLI and Agent Skill:** check quotas, reset credits, spend, running agents, Remote Control, and updates from the `toki` CLI, which talks to the running app over a private socket and supports deterministic `--json` output. Install the Agent Skill with `npx skills add aashutoshrathi/toki --skill toki -g`.
-- **Guided setup:** a dedicated setup window connects accounts and walks through every macOS permission, including an Accessibility guide that stays beside System Settings.
-- **Grok Build:** replaces the separate Cursor provider, carries over Cursor quota history and menu-bar pins, fixes monthly plans, and shows **Cursor Models** and **Other Models** as separate pools on supported team plans.
-- **Remote Control and update security:** Terminal.app tabs are read-only unless the agent runs in tmux, concurrent connections and stalled requests are bounded, Local Network mode warns about unencrypted HTTP, and developer-signed builds require a readable publisher signing requirement before updating.
-- **Automatic updates:** on by default now, while respecting an existing choice. Change it in **Settings → Updates**.
+- **Waiting-agent notifications:** a native macOS notification fires when an agent parks on a question or a permission prompt, with the agent's own words as the body. Click it to land on that agent's terminal or app, or on the Agents tab if it has already gone.
+- **One notification per episode:** an agent that stays blocked does not repeat, and a second agent blocking minutes later is not silenced by the quota-notification cooldown. DND and the notifications toggle still apply, and every announcement is recorded in Events.
+- **Honest latency:** agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, so expect up to about a minute between an agent stopping and the notification arriving. Agents already waiting when Toki launches do not notify; their next episode does.
 
-See the [full 3.4.9 changelog](CHANGELOG.md#349---2026-12-13) for details.
+See the [full 3.4.10 changelog](CHANGELOG.md#3410---2026-12-17) for details.
 
 ## What Toki does
 
