@@ -176,6 +176,9 @@ final class WaitingAgentNotificationStoreTests: XCTestCase {
         preferences.notificationsEnabled = false
         preferences.notificationCooldownMinutes = 90
         store.preferences = preferences
+        // appendEvent resyncs the published preferences from usageState, so set both
+        // copies or the first recorded event silently restores the defaults.
+        store.usageState.preferences = preferences
 
         let start = Date()
         // Seeding scan, then the first episode.
@@ -207,6 +210,9 @@ final class WaitingAgentNotificationStoreTests: XCTestCase {
         preferences.notificationsEnabled = true
         preferences.dndEnabled = true
         store.preferences = preferences
+        // appendEvent resyncs the published preferences from usageState, so set both
+        // copies or the first recorded event silently restores the defaults.
+        store.usageState.preferences = preferences
 
         store.notifyNewlyWaitingAgents(in: [agent(pid: 1, waiting: false)])
         store.notifyNewlyWaitingAgents(in: [agent(pid: 1, waiting: true)])
