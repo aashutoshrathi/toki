@@ -8,28 +8,36 @@ permalink: /
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Toki · A little clarity for your AI workflow</title>
+    <title>Toki — Know what's waiting. Know what's left.</title>
     <meta
       name="description"
-      content="Your AI coding agents, together at last. Track quotas, spend, and live sessions from your Mac's menu bar. Free, open source, and local by default."
+      content="Free, open-source Mac menu-bar app for Claude Code, Codex and Grok: waiting-agent notifications, phone answers, and live quota and spend. No account, no relay."
     />
     <meta name="theme-color" content="#f4f1ea" />
     <link rel="canonical" href="https://toki.aashutosh.dev/" />
     <meta property="og:type" content="website" />
     <meta
       property="og:title"
-      content="Toki · Your agents. One little menu bar."
+      content="Toki · Know what's waiting. Know what's left."
     />
     <meta
       property="og:description"
-      content="Track AI usage, see where the money goes, and keep your agents moving. A native macOS app. Free and open source."
+      content="Waiting-agent pings, phone answers, quota & spend for your AI coding agents — in your Mac menu bar. No account, no relay."
     />
     <meta property="og:url" content="https://toki.aashutosh.dev/" />
     <meta
       property="og:image"
       content="https://toki.aashutosh.dev/docs/og.png"
     />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Toki — Know what's waiting. Know what's left. Waiting-agent notification, usage bars and phone answering for AI coding agents."
+    />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:site" content="@AashutoshRathi" />
+    <meta name="twitter:creator" content="@AashutoshRathi" />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -73,23 +81,19 @@ permalink: /
         <div class="hero-copy">
           <a
             class="release-link"
-            href="https://github.com/aashutoshrathi/toki/blob/main/CHANGELOG.md#349---2026-12-13"
-            ><span class="status-dot"></span> 3.4.9 · CLI, guided setup &amp; Grok Build
+            href="https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.1"
+            ><span class="status-dot"></span> 3.4.10 beta · waiting-agent
+            notifications
             <span aria-hidden="true">↗</span></a
           >
           <h1 id="hero-title">
-            Your agents.<br />One little<br /><span class="serif"
-              >menu bar.</span
-            >
+            Know what's waiting.<br /><span class="serif">Know what's left.</span>
           </h1>
           <p class="hero-description">
-            Less checking dashboards. More making things.<br
-              class="desktop-break"
-            />
-            Keep your AI usage, spend, and running agents<br
-              class="desktop-break"
-            />
-            in one quiet corner of your Mac.
+            Toki is a free, open-source Mac menu-bar app for Claude Code,
+            Codex and Grok. It pings you the moment an agent needs your OK,
+            lets you answer from your phone, and keeps your quota and spend
+            in view. No account, no relay.
           </p>
           <div class="hero-actions">
             <a
@@ -111,17 +115,50 @@ permalink: /
           </div>
           <p class="compatibility">
             macOS 14+ <span>·</span> Apple silicon &amp; Intel
-            <span>·</span> Free &amp; open source
+            <span>·</span> Free &amp; open source <span>·</span> No account
+            <span>·</span> No telemetry
+          </p>
+          <p class="hero-note">
+            Download opens GitHub Releases — pick the Apple Silicon, Intel or
+            Universal DMG. Not notarized yet: one Terminal step on first
+            install (shown below). Notarization is next.
+          </p>
+          <p class="hero-note">
+            <a
+              class="text-link"
+              href="https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.1"
+              >Want waiting-agent notifications now? Get the 3.4.10 beta
+              <span aria-hidden="true">→</span></a
+            >
           </p>
         </div>
         <div class="hero-stage" data-testid="ProductPreview">
           <div class="stage-topline">
-            <span>YOUR MAC, AT A GLANCE</span><span aria-hidden="true">◌</span>
+            <span>WAITING + USAGE, AT A GLANCE</span><span aria-hidden="true">◌</span>
           </div>
           <div class="menu-bar" aria-hidden="true">
             <span>Finder <b>File</b> <b>Edit</b></span
-            ><span class="menu-reading">✳ 72% <span>◈ 45%</span></span
+            ><span class="menu-reading">✳ 1 waiting <span>◈ 45%</span></span
             ><span>◒ &nbsp; ⏚</span>
+          </div>
+          <p class="sr-only">
+            Example notification: Toki — Claude Code is waiting. Allow this
+            agent to run the tests?
+          </p>
+          <div class="notification-banner" aria-hidden="true">
+            <img
+              src="Sources/Toki/Resources/toki-logo.svg"
+              width="34"
+              height="34"
+              alt=""
+            />
+            <div>
+              <p class="banner-head"><strong>Toki</strong><span>now</span></p>
+              <p class="banner-body">
+                <strong>Claude Code is waiting</strong><br />Allow this agent
+                to run the tests?
+              </p>
+            </div>
           </div>
           <div class="demo-window">
             <div class="demo-header">
@@ -143,23 +180,23 @@ permalink: /
               aria-label="Explore the Toki preview"
             >
               <button
-                id="tab-usage"
-                role="tab"
-                aria-selected="true"
-                aria-controls="panel-usage"
-                type="button"
-              >
-                Usage
-              </button>
-              <button
                 id="tab-agents"
                 role="tab"
-                aria-selected="false"
+                aria-selected="true"
                 aria-controls="panel-agents"
-                tabindex="-1"
                 type="button"
               >
                 Agents <span class="tab-count">3</span>
+              </button>
+              <button
+                id="tab-usage"
+                role="tab"
+                aria-selected="false"
+                aria-controls="panel-usage"
+                tabindex="-1"
+                type="button"
+              >
+                Usage
               </button>
               <button
                 id="tab-activity"
@@ -178,6 +215,7 @@ permalink: /
               role="tabpanel"
               aria-labelledby="tab-usage"
               tabindex="0"
+              hidden
             >
               <div class="provider-row">
                 <div class="provider-label">
@@ -238,7 +276,6 @@ permalink: /
               role="tabpanel"
               aria-labelledby="tab-agents"
               tabindex="0"
-              hidden
             >
               <p class="panel-eyebrow">3 sessions · 1 needs you</p>
               <div class="session">
@@ -302,13 +339,13 @@ permalink: /
               </p>
             </div>
             <div class="demo-footer">
-              <span class="status-dot"></span> A little clarity. Right where you
-              need it.
+              <span class="status-dot"></span> A little ping. Right when it
+              matters.
             </div>
           </div>
           <div class="stage-caption">
-            <span class="sketch-arrow" aria-hidden="true">↖</span> Small
-            footprint. Whole picture.
+            <span class="sketch-arrow" aria-hidden="true">↖</span> The question, before 20 minutes
+            disappear.
           </div>
           <p class="demo-disclaimer">
             Interactive illustration · example data · try the tabs
@@ -319,7 +356,11 @@ permalink: /
         class="provider-strip section-shell"
         aria-label="Supported providers"
       >
-        <p>MANY TOOLS.<br /><strong>ONE PLACE TO LOOK.</strong></p>
+        <p>
+          CLAUDE CODE · CODEX · GROK BUILD · ANTIGRAVITY<br /><strong
+            >WATCHED, SO YOU DON'T HAVE TO.</strong
+          >
+        </p>
         <div class="provider-logos">
           <span
             ><img
@@ -366,7 +407,7 @@ permalink: /
       >
         <div class="section-heading">
           <div>
-            <p class="eyebrow">LESS TAB HOPPING. MORE FLOW.</p>
+            <p class="eyebrow">AN AGENT NEEDS YOUR OK. YOUR COFFEE NEEDS YOU.</p>
             <h2 id="features-title">
               Keep the work moving.<br /><span class="serif"
                 >Toki keeps an eye on the rest.</span
@@ -374,45 +415,73 @@ permalink: /
             </h2>
           </div>
           <p>
-            Built for the way you actually work:<br />a few tools, a few
-            projects,<br />and a lot going on.
+            A few tools, a few projects, and<br />one agent quietly blocked
+            on<br />a question only you can answer.
           </p>
         </div>
         <div class="feature-grid">
-          <article class="feature feature-usage">
+          <article class="feature feature-waiting">
             <div>
-              <span class="feature-number">01 / THE WHOLE PICTURE</span>
-              <h3>Your limits.<br />Without the guesswork.</h3>
+              <span class="feature-number">01 / THE PING</span>
+              <h3>Blocked agents,<br />surfaced in seconds.</h3>
               <p>
-                Live quotas for Claude Code, Codex, and Grok Build. Spend
-                tracking for OpenCode, Pi, and more. See what's left before you
-                hit a wall.
+                When a session parks on a permission prompt or a question,
+                Toki sends a native macOS notification with the question
+                itself — on the banner, the agent card, and the menu bar.
+                Detection takes about 15–30 seconds, not instant: a safety
+                net for coffee breaks, so 20 minutes don't disappear.
               </p>
               <a
                 class="text-link"
-                href="https://github.com/aashutoshrathi/toki/blob/main/docs/providers.md"
-                >Explore supported tools <span aria-hidden="true">↗</span></a
+                href="https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.1"
+                >Waiting-agent notifications are in the 3.4.10 beta
+                <span aria-hidden="true">↗</span></a
               >
             </div>
-            <figure class="real-screenshot">
-              <img
-                src="docs/screenshot.png"
-                alt="Actual Toki menu bar popover showing Claude Code, Codex, Grok Build, and OpenCode usage"
-                width="844"
-                height="1102"
-                loading="lazy"
-              />
-              <figcaption>
-                At home in your menu bar. Actual app screenshot.
-              </figcaption>
-            </figure>
+            <div class="waiting-illustration" aria-hidden="true">
+              <div class="notification-banner banner-static">
+                <img
+                  src="Sources/Toki/Resources/toki-logo.svg"
+                  width="34"
+                  height="34"
+                  alt=""
+                />
+                <div>
+                  <p class="banner-head">
+                    <strong>Toki</strong><span>now</span>
+                  </p>
+                  <p class="banner-body">
+                    <strong>Claude Code is waiting</strong><br />Allow this
+                    agent to run the tests?
+                  </p>
+                </div>
+              </div>
+              <div class="session">
+                <span class="session-dot amber"></span>
+                <div>
+                  <strong>Landing page polish</strong
+                  ><small>Claude Code · waiting for permission</small>
+                </div>
+                <span>↗</span>
+              </div>
+              <div class="prompt-preview">
+                Allow this agent to run the tests?<span
+                  >Catch the question before the work stalls.</span
+                >
+              </div>
+            </div>
+            <span class="visual-caption"
+              >Illustrative notification and agent card.</span
+            >
           </article>
           <article class="feature feature-remote">
-            <span class="feature-number">02 / A LITTLE FREEDOM</span>
-            <h3>Step away.<br />Stay in the loop.</h3>
+            <span class="feature-number">02 / ANSWER FROM ANYWHERE</span>
+            <h3>Answer from your phone.<br />No relay in between.</h3>
             <p>
-              An agent needs your OK. Your coffee needs you. Follow the
-              transcript and answer from your phone, directly to your Mac.
+              <strong>An agent needs your OK. Your coffee needs you.</strong>
+              Follow the transcript and answer from your phone, directly to
+              your Mac — over your own Tailscale, with no account and no
+              middleman.
             </p>
             <div
               class="remote-illustration"
@@ -443,24 +512,41 @@ permalink: /
               >Meet Remote Control <span aria-hidden="true">↗</span></a
             >
           </article>
-          <article class="feature feature-history">
-            <span class="feature-number">03 / FOLLOW THE TOKENS</span>
-            <h3>Know where it all goes.</h3>
-            <p>
-              Daily spend, token counts, and a thirty-day heatmap. Your existing
-              session history is there from day one.
-            </p>
-            <div class="heatmap" aria-hidden="true">
-              <span></span><span></span><span></span><span></span><span></span
-              ><span></span><span></span><span></span><span></span><span></span
-              ><span></span><span></span><span></span><span></span><span></span
-              ><span></span><span></span><span></span><span></span><span></span
-              ><span></span><span></span><span></span><span></span><span></span
-              ><span></span><span></span><span></span><span></span><span></span>
+          <article class="feature feature-quota">
+            <div>
+              <span class="feature-number">03 / THE RECEIPTS</span>
+              <h3>Your limits.<br />Without the guesswork.</h3>
+              <p>
+                Live quotas for Claude Code, Codex, Grok Build, and
+                Antigravity. Daily spend, token counts, and a thirty-day
+                heatmap for OpenCode, Pi, and more — read from your existing
+                session history, so it's there from day one. See what's left
+                before you hit a wall.
+              </p>
+              <div class="heatmap" aria-hidden="true">
+                <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+              </div>
+              <span class="visual-caption"
+                >A rhythm you can see. Illustrative activity.</span
+              >
+              <a
+                class="text-link"
+                href="https://github.com/aashutoshrathi/toki/blob/main/docs/providers.md"
+                >Explore supported tools <span aria-hidden="true">↗</span></a
+              >
             </div>
-            <span class="visual-caption"
-              >A rhythm you can see. Illustrative activity.</span
-            >
+            <figure class="real-screenshot">
+              <img
+                src="docs/screenshot.png"
+                alt="Actual Toki menu bar popover showing Claude Code, Codex, Grok Build, and OpenCode usage"
+                width="844"
+                height="1102"
+                loading="lazy"
+              />
+              <figcaption>
+                At home in your menu bar. Actual app screenshot.
+              </figcaption>
+            </figure>
           </article>
         </div>
         <div class="privacy-note" id="privacy">
@@ -491,15 +577,22 @@ permalink: /
               >
             </h2>
             <p>
-              Install Toki, open your favorite tools, and let the bigger picture
-              come to you.
+              Install Toki, and the next time an agent stops to ask you
+              something, you'll know — wherever you are.
             </p>
             <a
               class="button"
               href="https://github.com/aashutoshrathi/toki/releases/latest"
               >Download for macOS <span aria-hidden="true">↓</span></a
             ><span class="download-caption"
-              >Apple Silicon, Intel &amp; Universal DMGs · macOS 14 or later</span
+              >Opens GitHub Releases: pick the Apple Silicon, Intel or
+              Universal DMG · macOS 14 or later · Not notarized yet, one
+              Terminal step below</span
+            ><a
+              class="text-link"
+              href="https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.1"
+              >Want waiting-agent notifications now? Get the 3.4.10 beta
+              <span aria-hidden="true">↗</span></a
             ><a class="text-link" href="https://github.com/aashutoshrathi/toki"
               >Or build it yourself on GitHub
               <span aria-hidden="true">↗</span></a
@@ -630,6 +723,50 @@ brew install --cask toki</code></pre>
               >.
             </p>
           </details>
+          <details>
+            <summary>
+              How fast will I know an agent is waiting?<span
+                aria-hidden="true"
+                >+</span
+              >
+            </summary>
+            <p>
+              Toki checks sessions every few seconds; in practice the
+              notification lands within about 15–30 seconds of the agent
+              stopping. It's a safety net for coffee breaks, not a real-time
+              interrupt. Waiting-agent notifications are in the 3.4.10 beta.
+            </p>
+          </details>
+          <details>
+            <summary>
+              Why does macOS warn me on first install?<span aria-hidden="true"
+                >+</span
+              >
+            </summary>
+            <p>
+              Toki is ad-hoc signed and not yet notarized, so macOS
+              quarantines it. One Terminal step (shown above) clears it,
+              including the widgets. Notarization is the next release
+              priority; the source is public if you'd rather build it
+              yourself.
+            </p>
+          </details>
+          <details>
+            <summary>
+              How is this different from CodexBar / ccusage?<span
+                aria-hidden="true"
+                >+</span
+              >
+            </summary>
+            <p>
+              They're excellent at quota and cost reporting across many
+              providers. Toki's focus is the blocked agent: it watches live
+              sessions, notifies you when one is waiting on you, and lets you
+              answer from your phone with no relay. It tracks quota and spend
+              for the agents it watches, but if you only want the widest
+              provider coverage, use them — they run fine alongside Toki.
+            </p>
+          </details>
         </div>
       </section>
       <section class="closing section-shell">
@@ -640,10 +777,24 @@ brew install --cask toki</code></pre>
           height="64"
         />
         <h2>A little app.<br /><span class="serif">A clearer head.</span></h2>
-        <p>Made for people who make things with AI.</p>
-        <a class="button" href="#get-started"
-          >Get started with Toki <span aria-hidden="true">→</span></a
+        <p>
+          Your agents are waiting on you. Toki tells you before 20 minutes
+          disappear — and lets you answer from your phone. No account, no
+          relay.
+        </p>
+        <a
+          class="button"
+          href="https://github.com/aashutoshrathi/toki/releases/latest"
+          >Download Toki for macOS <span aria-hidden="true">↓</span></a
         >
+        <p class="closing-beta">
+          <a
+            class="text-link"
+            href="https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.1"
+            >Or get the 3.4.10 beta with waiting-agent notifications
+            <span aria-hidden="true">→</span></a
+          >
+        </p>
       </section>
     </main>
     <footer class="site-footer section-shell">
@@ -651,7 +802,9 @@ brew install --cask toki</code></pre>
       ><span>Native to your Mac. Open to everyone.</span>
       <nav aria-label="Footer navigation">
         <a href="privacy/">Privacy</a>
-        <a href="https://github.com/aashutoshrathi/toki">GitHub ↗</a
+        <a href="https://x.com/AashutoshRathi">X ↗</a
+        ><a href="https://www.instagram.com/aashutoshrathi/">Instagram ↗</a
+        ><a href="https://github.com/aashutoshrathi/toki">GitHub ↗</a
         ><a href="https://github.com/aashutoshrathi/toki/releases">Releases</a
         ><a href="https://github.com/aashutoshrathi/toki/blob/main/LICENSE"
           >GPL-3.0</a
