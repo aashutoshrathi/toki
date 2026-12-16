@@ -1,6 +1,6 @@
 title: Toki
-tagline: One menu bar app for every AI coding agent you run
-description: A native macOS menu bar app that tracks usage and spend across Claude Code, Codex, Grok Build, and more, and lets you answer a waiting agent from your phone.
+tagline: Know when your coding agent is waiting on you
+description: Free, open-source Mac menu-bar app that notifies you when Claude Code, Codex or Grok is waiting for your OK, and lets you answer from your phone. No account, no relay. Quota and spend too.
 url: https://toki.aashutosh.dev
 logo: /Sources/Toki/Resources/webui/icon-512.png
 defaults:
@@ -11,4 +11,4 @@ defaults:
         path: /docs/og.png
         width: 1200
         height: 630
-        alt: The Toki menu bar popover with quota bars for Claude Code, Codex, Grok Build, and OpenCode
+        alt: Toki, a Mac menu-bar app for AI coding agents, with its quota popover
