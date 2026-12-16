@@ -113,7 +113,7 @@ Vercel's `fx`. Auto-detected from its local usage ledger (`~/.fx/usage.jsonl`); 
 
 ## Grok Build
 
-Auto-detected when the unified Grok Build / Cursor agent CLI (`grok` or `agent`, unified version `2.0.6` or later) is installed. Toki reads your weekly plan allowance, reset time, and any pay-as-you-go spend from `grok usage --json` (or `agent usage --json`), and reads the signed-in email from `whoami --format json`. API-key-only sessions (`XAI_API_KEY`) are shown without a subscription ring, and retired standalone Cursor account entries in existing configs are skipped automatically.
+Auto-detected when the unified Grok Build / Cursor agent CLI (`grok` or `agent`, unified version `2.0.6` or later) is installed. Toki reads your weekly or monthly plan allowance, plan name, reset time, and any pay-as-you-go spend from `grok usage --json` (or `agent usage --json`), and reads the signed-in email from `whoami --format json`. On supported team plans it also reads the Cursor Models allowance from the Grok session and shows it alongside the other pool as separate rings. API-key-only sessions (`XAI_API_KEY`) are shown without a subscription ring, and retired standalone Cursor account entries in existing configs are skipped automatically.
 
 ## Antigravity
 

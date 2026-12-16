@@ -2,8 +2,8 @@
 
 Remote Control lets you watch your running agents from your phone and reply to them: approve a
 permission prompt, answer a question, send a message, clear a session, change the model. Toki starts a small HTTP
-server on this Mac, your phone opens a web app, and the two talk directly. Nothing goes through a
-cloud service, and no transcript leaves your machine.
+server on this Mac, your phone opens a web app, and the two talk directly. Nothing passes through a
+Toki service, and transcripts travel directly between this Mac and your paired phone.
 
 **What this actually is:** replying from your phone means typing into the terminal your agent is
 running in. That is arbitrary command execution on your Mac. Everything below is about making sure
@@ -279,13 +279,14 @@ Requires `brew install cloudflared`.
 ### The phone remembers the link
 
 The connect link is stored on the phone so the installed app can reopen without rescanning. It is
-removed by tapping the home icon in the app. The session token is dropped when the browser tab
-closes.
+removed by tapping the home icon in the app. The session token stays in the browser's local storage
+until its lifetime expires or you revoke the device in Settings.
 
 ### Notifications need the app installed
 
-Web Push on iOS only works for a PWA added to the Home Screen (iOS 16.4+). In a normal Safari tab
-you get the UI but no notifications.
+Notifications on iOS only work for a PWA added to the Home Screen (iOS 16.4+). In a normal Safari
+tab you get the UI but no notifications. Toki shows them while the app is open; background push
+delivery when the app is closed is not implemented yet.
 
 ### Transcripts are shown in full
 
