@@ -57,8 +57,15 @@ struct UsageHeatmap: View {
 
     private var header: some View {
         HStack {
-            Text("Daily usage")
-                .font(.system(size: 11, weight: .semibold))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Daily usage")
+                    .font(.system(size: 11, weight: .semibold))
+                // The shade is a rank among your own days, not a scale with
+                // units; say what is being ranked and over what window.
+                Text("Tokens per day, last \(dayCount) days")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
             Spacer()
             Menu {
                 Button("All providers") { provider = nil }
@@ -66,9 +73,15 @@ struct UsageHeatmap: View {
                     Button(candidate.displayName) { provider = candidate }
                 }
             } label: {
-                Text(provider?.displayName ?? "All providers")
-                    .font(.system(size: 10, weight: .medium))
+                HStack(spacing: 3) {
+                    Text(provider?.displayName ?? "All providers")
+                        .font(.system(size: 10, weight: .medium))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
             }
+            .accessibilityLabel("Provider filter, \(provider?.displayName ?? "all providers")")
             .menuStyle(.borderlessButton)
             .fixedSize()
         }
@@ -144,10 +157,12 @@ struct UsageHeatmap: View {
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
                     .stroke(
                         // Ringed so the detail line below has a visible anchor.
+                        // Today keeps a firmer edge so the grid has an obvious
+                        // "you are here" without hovering to find it.
                         hoveredDay?.id == day.id
                             ? Color.primary.opacity(0.85)
-                            : Color.primary.opacity(day.isPlaceholder ? 0 : 0.18),
-                        lineWidth: hoveredDay?.id == day.id ? 1.5 : 1
+                            : Color.primary.opacity(day.isPlaceholder ? 0 : (isToday(day) ? 0.55 : 0.18)),
+                        lineWidth: hoveredDay?.id == day.id ? 1.5 : (isToday(day) ? 1.5 : 1)
                     )
             )
             .opacity(day.isPlaceholder ? 0 : 1)
@@ -162,6 +177,8 @@ struct UsageHeatmap: View {
                 }
             }
             // Not colour-alone: VoiceOver gets the same figures.
+            .accessibilityElement(children: .ignore)
+            .accessibilityHidden(day.isPlaceholder)
             .accessibilityLabel(day.tooltip)
     }
 
@@ -214,6 +231,10 @@ struct UsageHeatmap: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func isToday(_ day: HeatmapDay) -> Bool {
+        !day.isPlaceholder && Calendar.current.isDateInToday(day.date)
     }
 
     // MARK: - Colour

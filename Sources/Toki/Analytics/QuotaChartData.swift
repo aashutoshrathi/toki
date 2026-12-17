@@ -25,6 +25,9 @@ struct QuotaChartAccount: Hashable, Sendable {
     let name: String
     let provider: Provider
     let isError: Bool
+    /// Hidden accounts are passed explicitly so their history can be
+    /// excluded, rather than remapped onto a visible sibling.
+    var isHidden: Bool = false
 }
 
 /// Pure quota-history aggregation, extracted from the view so the store can
@@ -38,13 +41,22 @@ enum QuotaChartDataBuilder {
         now: Date
     ) -> [QuotaChartPoint] {
         let cutoff = rangeDays.flatMap { Calendar.current.date(byAdding: .day, value: -$0, to: now) }
-        let aliasMap = Dictionary(accounts.map { ($0.id, $0.name) }, uniquingKeysWith: { _, last in last })
-        // When a provider has exactly one active account, remap all its history entries to
-        // that account's ID. This prevents old auto-detected IDs (e.g. "claude-code") and
-        // configured IDs (e.g. "claude-1-user@gmail.com") from appearing as separate lines.
-        let activeByProvider = Dictionary(grouping: accounts.filter { !$0.isError }, by: \.provider)
+        let visibleAccounts = accounts.filter { !$0.isHidden }
+        let hiddenAccountIDs = Set(accounts.filter(\.isHidden).map(\.id))
+        let aliasMap = Dictionary(visibleAccounts.map { ($0.id, $0.name) }, uniquingKeysWith: { _, last in last })
+        // When a provider has exactly one active visible account, remap its
+        // legacy history entries to that account's ID. This prevents old
+        // auto-detected IDs (e.g. "claude-code") and configured IDs (e.g.
+        // "claude-1-user@gmail.com") from appearing as separate lines.
+        // Entries belonging to a hidden account are never remapped: they
+        // would otherwise be attributed to the visible sibling.
+        let activeByProvider = Dictionary(
+            grouping: visibleAccounts.filter { !$0.isError },
+            by: \.provider
+        )
         let remapTable: [String: String] = history.reduce(into: [:]) { table, entry in
             guard table[entry.accountID] == nil,
+                  !hiddenAccountIDs.contains(entry.accountID),
                   let active = activeByProvider[entry.provider],
                   active.count == 1, let sole = active.first,
                   sole.id != entry.accountID else { return }
@@ -56,12 +68,15 @@ enum QuotaChartDataBuilder {
                 return entry.timestamp >= cutoff
             }
             .compactMap { entry -> QuotaChartPoint? in
-                guard let ratio = entry.remainingRatio else { return nil }
+                guard let ratio = entry.remainingRatio, ratio.isFinite else { return nil }
                 let resolvedID = remapTable[entry.accountID] ?? entry.accountID
+                // Only accounts the panel passed as visible render, apart
+                // from legacy IDs remapped onto a sole visible account.
+                guard let accountName = aliasMap[resolvedID] else { return nil }
                 return QuotaChartPoint(
                     timestamp: entry.timestamp,
                     accountID: resolvedID,
-                    accountName: aliasMap[resolvedID] ?? entry.accountName,
+                    accountName: accountName,
                     remainingRatio: ratio
                 )
             }
