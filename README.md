@@ -33,7 +33,7 @@
 
 If you move between Claude Code, Codex, Grok Build, and half a dozen others during the day, each one keeps its own quota, its own bill, and its own idea of what is running. Toki puts all of it in one place.
 
-**Live sessions, and the ones stuck waiting.** Agent discovery across every supported tool, with navigation to the terminal tab or app hosting each one. A session parked on a permission prompt or a question gets a red dot and the question itself, on the card, the tab, and the menu bar, so you find out now rather than twenty minutes later. Since 3.4.10 (currently in beta), Toki also sends a native macOS notification the moment an agent starts waiting, with the question itself in the banner; detection takes about 15–30 seconds. Discovery is not limited to processes: an agent that runs inside an editor, like Zed's agent panel, is read from that editor's own session store instead.
+**Live sessions, and the ones stuck waiting.** Agent discovery across every supported tool, with navigation to the terminal tab or app hosting each one. A session parked on a permission prompt or a question gets a red dot and the question itself, on the card, the tab, and the menu bar, so you find out now rather than twenty minutes later. Since 3.4.10 (currently in beta), Toki also sends a native macOS notification the moment an agent starts waiting, with the question itself in the banner; detection takes up to about a minute. Discovery is not limited to processes: an agent that runs inside an editor, like Zed's agent panel, is read from that editor's own session store instead.
 
 **Remote Control, with no middleman.** Follow a running agent's transcript from another room and answer it: send a message, approve or reject a prompt, pick an option, switch its model, or mirror its terminal and drive whatever is on screen. There is a server, but it is **your Mac** — no relay, no account, no service of ours in the path. Replies land in the session already running, delivered to the agent's own TTY, so the agent cannot tell the difference. Agents with no terminal behind them are shown but read-only. Off by default. See [Remote Control](docs/remote-control.md).
 
@@ -65,7 +65,7 @@ Toki works especially well with [`claude-swap`](https://github.com/realiti4/clau
 
 ## Install
 
-> **Heads-up:** Toki is ad-hoc signed and not notarized yet, so first install needs one Terminal step (shown below) before macOS will open it. Notarization is next. Waiting-agent notifications are in the [3.4.10 beta](https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.1); stable is 3.4.9.
+> **Heads-up:** Toki is ad-hoc signed and not notarized yet, so first install needs one Terminal step (shown below) before macOS will open it. Notarization is next. Waiting-agent notifications are in the [3.4.10 beta](https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.3); stable is 3.4.9.
 
 ### Homebrew
 
