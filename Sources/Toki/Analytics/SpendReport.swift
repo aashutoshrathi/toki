@@ -49,6 +49,32 @@ struct LocalSpendSnapshot: Equatable, Sendable {
         return copy
     }
 
+    /// Requested providers that produced no totals. The loader only asks a
+    /// provider to aggregate when it was requested, and each aggregate
+    /// throws (absent or unreadable store) into a nil, so a requested nil
+    /// is a failed scan, not a provider with nothing to report.
+    func failedProviders(requested: Set<Provider>) -> Set<Provider> {
+        var failed: Set<Provider> = []
+        if requested.contains(.pi), pi == nil { failed.insert(.pi) }
+        if requested.contains(.openCode), openCode == nil { failed.insert(.openCode) }
+        if requested.contains(.sarvamCode), sarvam == nil { failed.insert(.sarvamCode) }
+        if requested.contains(.fx), fx == nil { failed.insert(.fx) }
+        return failed
+    }
+
+    /// Fresh totals merged over this cached snapshot, per provider: a
+    /// requested provider whose scan failed keeps its cached totals instead
+    /// of vanishing from the aggregate, and providers that were not
+    /// requested are dropped, as a wholesale replacement would drop them.
+    func mergingFresh(_ fresh: LocalSpendSnapshot, requested: Set<Provider>) -> LocalSpendSnapshot {
+        var merged = LocalSpendSnapshot()
+        if requested.contains(.pi) { merged.pi = fresh.pi ?? pi }
+        if requested.contains(.openCode) { merged.openCode = fresh.openCode ?? openCode }
+        if requested.contains(.sarvamCode) { merged.sarvam = fresh.sarvam ?? sarvam }
+        if requested.contains(.fx) { merged.fx = fresh.fx ?? fx }
+        return merged
+    }
+
     var rows: [LocalSpendRow] {
         SpendReportService.spendRows(pi: pi, openCode: openCode, fx: fx, sarvam: sarvam)
     }

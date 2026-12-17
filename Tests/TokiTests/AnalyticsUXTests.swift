@@ -142,6 +142,20 @@ final class AnalyticsUXTests: XCTestCase {
         ))
     }
 
+    func testHiddenAccountsFootnoteScopesToRows() {
+        // Totals, session costs and the heatmap still include hidden
+        // accounts' providers, so the footnote must not claim the
+        // accounts are absent from Analytics altogether.
+        XCTAssertEqual(
+            SpendAnalyticsPanel.hiddenAccountsFootnote(count: 1),
+            "1 hidden account's rows are not shown; totals still include every provider"
+        )
+        XCTAssertEqual(
+            SpendAnalyticsPanel.hiddenAccountsFootnote(count: 3),
+            "3 hidden accounts' rows are not shown; totals still include every provider"
+        )
+    }
+
     func testQuotaChartExcludesHiddenAccountHistory() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func entry(accountID: String, ratio: Double) -> UsageHistoryEntry {

@@ -17,6 +17,7 @@ One Line: Get a native notification the moment an agent starts waiting on you.
 
 ### Fixes
 
+- Analytics spend no longer drops a provider's totals when its local store cannot be read during a refresh. The last good totals for that provider stay in the aggregate, the tab retries on the next open instead of serving the incomplete total as fresh, and a failed first load retries instead of caching an empty tab. The hidden-accounts footnote in Analytics now says rows are hidden while totals still include every provider.
 - A CLI-triggered agent refresh (`toki agents list --refresh`) no longer repeats a waiting-agent notification or skips the next episode.
 - Settings and Events copy now name waiting-agent alerts, and the notification cooldown row says it does not apply to them.
 

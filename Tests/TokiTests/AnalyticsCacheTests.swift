@@ -74,6 +74,9 @@ final class LocalSpendStoreCacheTests: XCTestCase {
         var requestedProviders: [Set<Provider>] = []
         var delay: Duration = .zero
         var returnsEmpty = false
+        /// Requested providers whose scan "fails": omitted from the result,
+        /// as a throwing aggregate is omitted by the real loader.
+        var failingProviders: Set<Provider> = []
 
         func load(_ providers: Set<Provider>) async -> LocalSpendSnapshot {
             calls += 1
@@ -83,10 +86,18 @@ final class LocalSpendStoreCacheTests: XCTestCase {
             }
             guard !returnsEmpty else { return LocalSpendSnapshot() }
             var snapshot = LocalSpendSnapshot()
-            var pi = PiUsageClient.Totals()
-            pi.todayCost = Double(calls)
-            pi.allTimeCost = Double(calls)
-            snapshot.pi = pi
+            if providers.contains(.pi), !failingProviders.contains(.pi) {
+                var pi = PiUsageClient.Totals()
+                pi.todayCost = Double(calls)
+                pi.allTimeCost = Double(calls)
+                snapshot.pi = pi
+            }
+            if providers.contains(.openCode), !failingProviders.contains(.openCode) {
+                var openCode = OpenCodeUsageClient.Totals()
+                openCode.todayCost = Double(calls * 10)
+                openCode.allTimeCost = Double(calls * 10)
+                snapshot.openCode = openCode
+            }
             return snapshot
         }
     }
@@ -205,6 +216,70 @@ final class LocalSpendStoreCacheTests: XCTestCase {
         await settle()
         XCTAssertEqual(loader.calls, 3)
         XCTAssertEqual(store.localSpendSnapshot?.pi?.todayCost, 3)
+    }
+
+    func testPartialFailureKeepsCachedProviderAndRetriesNextOpen() async {
+        let loader = FakeLoader()
+        let store = makeStore(loader: loader)
+        store.snapshots.append(snapshot(provider: .openCode))
+        let start = Date()
+        store.refreshLocalSpend(now: start)
+        await settle()
+        XCTAssertEqual(store.localSpendSnapshot?.pi?.todayCost, 1)
+        XCTAssertEqual(store.localSpendSnapshot?.openCode?.todayCost, 10)
+        XCTAssertEqual(store.localSpendLoadedAt, start)
+
+        // Pi's store becomes unreadable while OpenCode still scans: Pi's
+        // cached totals must stay in the aggregate, OpenCode's must update,
+        // and the merged copy must not be stamped fresh.
+        loader.failingProviders = [.pi]
+        store.refreshLocalSpend(now: start.addingTimeInterval(120))
+        await settle()
+        XCTAssertEqual(loader.calls, 2)
+        XCTAssertEqual(
+            store.localSpendSnapshot?.pi?.todayCost, 1,
+            "a failed provider scan must not drop its cached spend"
+        )
+        XCTAssertEqual(store.localSpendSnapshot?.openCode?.todayCost, 20)
+        XCTAssertEqual(
+            store.localSpendLoadedAt, start,
+            "a partial failure must not stamp the cache fresh"
+        )
+        XCTAssertEqual(store.localSpendLoadedProviders, [.openCode])
+
+        // The next open inside the TTL retries instead of serving the
+        // merged copy as fresh.
+        loader.failingProviders = []
+        store.refreshLocalSpend(now: start.addingTimeInterval(130))
+        await settle()
+        XCTAssertEqual(loader.calls, 3)
+        XCTAssertEqual(store.localSpendSnapshot?.pi?.todayCost, 3)
+        XCTAssertEqual(store.localSpendSnapshot?.openCode?.todayCost, 30)
+        XCTAssertEqual(store.localSpendLoadedAt, start.addingTimeInterval(130))
+    }
+
+    func testFirstLoadFailureIsNotCachedAsFreshEmpty() async {
+        let loader = FakeLoader()
+        loader.returnsEmpty = true
+        let store = makeStore(loader: loader)
+        let start = Date()
+
+        store.refreshLocalSpend(now: start)
+        await settle()
+        XCTAssertEqual(loader.calls, 1)
+        XCTAssertNil(
+            store.localSpendSnapshot,
+            "a failed first load must not cache an empty snapshot"
+        )
+        XCTAssertNil(store.localSpendLoadedAt)
+
+        // The next open retries rather than waiting out a freshness TTL.
+        loader.returnsEmpty = false
+        store.refreshLocalSpend(now: start.addingTimeInterval(10))
+        await settle()
+        XCTAssertEqual(loader.calls, 2)
+        XCTAssertEqual(store.localSpendSnapshot?.pi?.todayCost, 2)
+        XCTAssertEqual(store.localSpendLoadedAt, start.addingTimeInterval(10))
     }
 
     func testFilteredSnapshotDropsRemovedProviders() {
