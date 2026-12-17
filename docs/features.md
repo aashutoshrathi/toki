@@ -78,6 +78,8 @@ Toki reads the public Statuspage summaries that Claude, OpenAI, and GitHub publi
 
 Off by default, notched Macs only. Puts the readout at the display notch instead of the menu bar, in one of three resting positions — hanging below, sideways beside it, or spread around both sides — expanding on hover. Clicking opens the popover anchored to the pill, so it appears on the side you actually clicked.
 
+The notch and rail do not yet change state when an agent starts waiting, and there is no mini-notch resting state; both are tracked in [#150](https://github.com/aashutoshrathi/toki/issues/150). The waiting-agent signal that shipped in 3.4.10 is the native notification described below.
+
 ## Insights
 
 A single card on the overview. On macOS 26+ with Apple Intelligence available it generates a natural-language summary with suggestions, marked by a purple sparkle. On older systems it shows the same deterministic recommendation with a lightbulb. Steer the prompt with `aiInstructions`, or the Settings page for custom instructions, which takes priority over the default tone and format. The whole card can be hidden from Settings, which also stops its background generation.
