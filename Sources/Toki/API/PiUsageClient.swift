@@ -247,6 +247,7 @@ struct PiUsageClient {
     }
 
     private static let fileAggregateCache = FileAggregateCache()
+    private static let fileAggregateCacheLimit = 512
 
     // Parses a session file into its per-message contributions, caching the result keyed by the
     // file's size and modification date. Session logs are append-only, so an unchanged (size,
@@ -280,6 +281,19 @@ struct PiUsageClient {
         let aggregate = FileAggregate(modified: modified, size: size, hasSession: hasSession, contributions: contributions)
         fileAggregateCache.lock.lock()
         fileAggregateCache.byPath[path] = aggregate
+        // Bounded: without a cap this retained the parsed contributions of
+        // every session file ever seen for the life of the process, which for
+        // an always-running app is unbounded memory growth. Evicted files are
+        // simply re-parsed if they are ever read again.
+        if fileAggregateCache.byPath.count > fileAggregateCacheLimit {
+            for key in BoundedCachePolicy.keysToEvict(
+                entries: fileAggregateCache.byPath.map { (key: $0.key, modified: $0.value.modified) },
+                limit: fileAggregateCacheLimit,
+                keeping: path
+            ) {
+                fileAggregateCache.byPath.removeValue(forKey: key)
+            }
+        }
         fileAggregateCache.lock.unlock()
         return aggregate
     }

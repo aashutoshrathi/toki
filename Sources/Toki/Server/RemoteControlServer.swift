@@ -223,6 +223,10 @@ final class RemoteControlServer: ObservableObject {
     private var retiringProcess: Process?
     private var inputPipe: Pipe?
     private var snapshotHeartbeatTimer: Timer?
+    // Last payload actually written to the companion, per snapshot kind, so an
+    // unchanged republish can be skipped. See SnapshotSendPolicy.
+    private var lastSentAgentSnapshot: (data: Data, at: Date)?
+    private var lastSentUsageSnapshot: (data: Data, at: Date)?
     private var outputBuffer = ""
     private var activeAgents: [ActiveAgent] = []
     private var usageSnapshots: [AccountSnapshot] = []
@@ -697,16 +701,23 @@ final class RemoteControlServer: ObservableObject {
         snapshotHeartbeatTimer = nil
         _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         inputPipe = pipe
+        lastSentAgentSnapshot = nil
+        lastSentUsageSnapshot = nil
         sendActiveAgentSnapshot()
         sendUsageSnapshot()
 
         // The companion expires both snapshots after 90 seconds, even when nothing changes.
+        // The heartbeat forces the send: the dedupe exists to drop scan-driven republishes
+        // whose payload did not change, not to let the companion's copy expire.
         let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sendActiveAgentSnapshot()
-                self?.sendUsageSnapshot()
+                self?.sendActiveAgentSnapshot(force: true)
+                self?.sendUsageSnapshot(force: true)
             }
         }
+        // The companion expires snapshots after 90 seconds; a few seconds of
+        // slack still lands two heartbeats inside that window.
+        timer.tolerance = TimerCoalescing.tolerance(forInterval: 30)
         RunLoop.main.add(timer, forMode: .common)
         snapshotHeartbeatTimer = timer
         return timer
@@ -716,6 +727,8 @@ final class RemoteControlServer: ObservableObject {
         snapshotHeartbeatTimer?.invalidate()
         snapshotHeartbeatTimer = nil
         inputPipe = nil
+        lastSentAgentSnapshot = nil
+        lastSentUsageSnapshot = nil
     }
 
     func updateUsage(_ snapshots: [AccountSnapshot]) {
@@ -779,17 +792,30 @@ final class RemoteControlServer: ObservableObject {
         return entry
     }
 
-    private func sendUsageSnapshot() {
+    private func sendUsageSnapshot(force: Bool = false) {
         guard let inputPipe else { return }
         let usage = Self.usagePayload(from: usageSnapshots, preferences: usagePreferences, now: Date())
-        guard
-            let data = try? JSONSerialization.data(withJSONObject: ["usage": usage]),
-            var line = String(data: data, encoding: .utf8)
-        else {
+        guard let data = try? JSONSerialization.data(withJSONObject: ["usage": usage], options: [.sortedKeys]) else {
             return
         }
-        line.append("\n")
-        try? inputPipe.fileHandleForWriting.write(contentsOf: Data(line.utf8))
+        let now = Date()
+        if !force {
+            guard SnapshotSendPolicy.shouldSend(
+                lastSent: lastSentUsageSnapshot?.data,
+                lastSentAt: lastSentUsageSnapshot?.at,
+                newData: data,
+                now: now
+            ) else { return }
+        }
+        var line = data
+        line.append(0x0A)
+        // Recorded only after the write lands, so a failed pipe write does
+        // not suppress the retry as an unchanged duplicate. Note the dedupe
+        // rarely triggers here: pace and deviation are computed from the
+        // current time, so the payload changes on almost every send.
+        if (try? inputPipe.fileHandleForWriting.write(contentsOf: line)) != nil {
+            lastSentUsageSnapshot = (data, now)
+        }
     }
 
     nonisolated static func remoteProviderName(for provider: Provider) -> String? {
@@ -848,17 +874,29 @@ final class RemoteControlServer: ObservableObject {
         }
     }
 
-    private func sendActiveAgentSnapshot() {
+    private func sendActiveAgentSnapshot(force: Bool = false) {
         guard let inputPipe else { return }
         let agents = Self.agentPayload(from: activeAgents)
-        guard
-            let data = try? JSONSerialization.data(withJSONObject: ["agents": agents]),
-            var line = String(data: data, encoding: .utf8)
-        else {
+        guard let data = try? JSONSerialization.data(withJSONObject: ["agents": agents], options: [.sortedKeys]) else {
             return
         }
-        line.append("\n")
-        try? inputPipe.fileHandleForWriting.write(contentsOf: Data(line.utf8))
+        // Agent scans republish whenever runtime or memory moves, neither of
+        // which is in this payload, so most of these encodes are identical to
+        // the previous send and can be dropped until the heartbeat is due.
+        let now = Date()
+        if !force {
+            guard SnapshotSendPolicy.shouldSend(
+                lastSent: lastSentAgentSnapshot?.data,
+                lastSentAt: lastSentAgentSnapshot?.at,
+                newData: data,
+                now: now
+            ) else { return }
+        }
+        var line = data
+        line.append(0x0A)
+        if (try? inputPipe.fileHandleForWriting.write(contentsOf: line)) != nil {
+            lastSentAgentSnapshot = (data, now)
+        }
     }
 
     private func parseOutput(_ text: String) {

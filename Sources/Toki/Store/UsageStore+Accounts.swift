@@ -492,12 +492,14 @@ extension UsageStore {
         guard let nextCheck else {
             return
         }
-        expiringResetTimer = Timer.scheduledTimer(withTimeInterval: nextCheck.timeIntervalSince(date), repeats: false) { [weak self] _ in
+        let scheduled = Timer.scheduledTimer(withTimeInterval: nextCheck.timeIntervalSince(date), repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.autoRedeemResets(in: self.snapshots, at: Date())
             }
         }
+        scheduled.tolerance = min(10, TimerCoalescing.tolerance(forInterval: nextCheck.timeIntervalSince(date)))
+        expiringResetTimer = scheduled
     }
 
     private func resetCapableAccount(for snapshot: AccountSnapshot) -> AccountConfig? {
