@@ -50,9 +50,7 @@ struct SpendAnalyticsPanel: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if hiddenAccountCount > 0 {
-                    Text(hiddenAccountCount == 1
-                         ? "1 hidden account is not shown in Analytics"
-                         : "\(hiddenAccountCount) hidden accounts are not shown in Analytics")
+                    Text(Self.hiddenAccountsFootnote(count: hiddenAccountCount))
                         .font(.system(size: 9))
                         .foregroundStyle(.tertiary)
                 }
@@ -667,6 +665,16 @@ struct SpendAnalyticsPanel: View {
         if clamped > 0 && rounded == 0 { return "<1%" }
         if clamped < 1 && rounded == 100 { return ">99%" }
         return "\(rounded)%"
+    }
+
+    /// Footnote for hidden accounts. Scoped to rows and the quota chart:
+    /// aggregate spend totals, session costs and the heatmap are
+    /// provider-level and still include hidden accounts' providers, so
+    /// claiming the accounts are absent from Analytics would overstate it.
+    nonisolated static func hiddenAccountsFootnote(count: Int) -> String {
+        count == 1
+            ? "1 hidden account's rows are not shown; totals still include every provider"
+            : "\(count) hidden accounts' rows are not shown; totals still include every provider"
     }
 
     /// Unique donut series key per agent. Titles repeat across agents, so

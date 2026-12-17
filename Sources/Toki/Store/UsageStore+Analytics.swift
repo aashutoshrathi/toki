@@ -73,20 +73,38 @@ extension UsageStore {
         Task {
             let fresh = await loader(requested)
             isLoadingLocalSpend = false
+            let failed = fresh.failedProviders(requested: requested)
             // A scan that read nothing at all (every store unreadable) must
             // not clobber good stale data with an empty tab, and must not
             // stamp the cache fresh either - the next tab open retries.
-            // Mirrors refreshDailyActivity's complete-failure handling.
-            if fresh.isEmpty, let cached = localSpendSnapshot, !cached.isEmpty {
+            // With nothing cached, storing the empty result would stamp a
+            // first-load failure as fresh and suppress that retry, so leave
+            // the snapshot nil and let the next open load again. Mirrors
+            // refreshDailyActivity's complete-failure handling.
+            if fresh.isEmpty, !requested.isEmpty {
+                if !localSpendProviders.isSubset(of: requested) {
+                    refreshLocalSpend()
+                }
                 return
             }
-            if fresh != localSpendSnapshot {
-                localSpendSnapshot = fresh
+            // Partial failure: keep each failed provider's cached totals
+            // rather than dropping its spend from the aggregate, and do not
+            // stamp the cache fresh, so the next tab open retries the
+            // failed stores instead of serving the merged copy for a TTL.
+            let merged = (localSpendSnapshot ?? LocalSpendSnapshot())
+                .mergingFresh(fresh, requested: requested)
+            if merged != localSpendSnapshot {
+                localSpendSnapshot = merged
             }
-            // Stamped with the load's start, so a slow scan does not extend
-            // its own freshness window.
-            localSpendLoadedAt = now
-            localSpendLoadedProviders = requested
+            if failed.isEmpty {
+                // Stamped with the load's start, so a slow scan does not
+                // extend its own freshness window.
+                localSpendLoadedAt = now
+            }
+            // Failed providers are not recorded as loaded, so the next tab
+            // open revalidates for them even inside the freshness TTL (the
+            // new-provider case, where the previous stamp is still fresh).
+            localSpendLoadedProviders = requested.subtracting(failed)
             // A provider that appeared while the scan was running was not in
             // it; revalidate once more rather than waiting out the TTL.
             if !localSpendProviders.isSubset(of: requested) {
