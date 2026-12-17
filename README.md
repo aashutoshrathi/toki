@@ -67,7 +67,7 @@ Toki works especially well with [`claude-swap`](https://github.com/realiti4/clau
 
 ## Install
 
-> **Heads-up:** Toki is ad-hoc signed and not notarized yet, so first install needs one Terminal step (shown below) before macOS will open it. Notarization is next. Waiting-agent notifications are in the [3.4.10 beta](https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.2); stable is 3.4.9.
+> **Heads-up:** Toki is ad-hoc signed and not notarized yet, so first install needs one Terminal step (shown below) before macOS will open it. Notarization is next. Waiting-agent notifications are in the [3.4.10 beta](https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10-beta.3); stable is 3.4.9.
 
 ### Homebrew
 
