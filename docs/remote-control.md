@@ -2,8 +2,8 @@
 
 Remote Control lets you watch your running agents from your phone and reply to them: approve a
 permission prompt, answer a question, send a message, clear a session, change the model. Toki starts a small HTTP
-server on this Mac, your phone opens a web app, and the two talk directly. Nothing goes through a
-cloud service, and no transcript leaves your machine.
+server on this Mac, your phone opens a web app, and the two talk directly. Nothing passes through a
+Toki service, and transcripts travel directly between this Mac and your paired phone.
 
 **What this actually is:** replying from your phone means typing into the terminal your agent is
 running in. That is arbitrary command execution on your Mac. Everything below is about making sure
@@ -13,7 +13,7 @@ only you can do it.
 
 1. Open **Settings → Remote Control Server** and turn it on.
 2. Pick a **Reach**:
-   - **On my network** — the phone must be on the same Wi-Fi. No setup.
+   - **On my network** — works over plain HTTP on the same network. Use it only on a trusted network.
    - **From anywhere** — [Tailscale](https://tailscale.com/download). This is the recommended
      path and the one the rest of this page assumes.
 3. Click **Connect**. Toki shows a QR code and a six-digit verification code.
@@ -74,6 +74,10 @@ on this Mac is relaying for someone else.
 
 The single exception is **Cloudflare Tunnel**, where relaying the public internet to your Mac is
 the thing you asked for.
+
+**Local network mode uses unencrypted HTTP.** Someone who can read the traffic can see pairing
+credentials, session tokens, and transcripts. A captured session token can control the paired
+session until it expires or you revoke it. Use Tailscale with HTTPS on shared networks.
 
 **Changing the Host restarts the server.** That is deliberate: a narrowed setting has to take
 effect immediately, and it also invalidates every paired session. You will need to reconnect your
@@ -275,13 +279,14 @@ Requires `brew install cloudflared`.
 ### The phone remembers the link
 
 The connect link is stored on the phone so the installed app can reopen without rescanning. It is
-removed by tapping the home icon in the app. The session token is dropped when the browser tab
-closes.
+removed by tapping the home icon in the app. The session token stays in the browser's local storage
+until its lifetime expires or you revoke the device in Settings.
 
 ### Notifications need the app installed
 
-Web Push on iOS only works for a PWA added to the Home Screen (iOS 16.4+). In a normal Safari tab
-you get the UI but no notifications.
+Notifications on iOS only work for a PWA added to the Home Screen (iOS 16.4+). In a normal Safari
+tab you get the UI but no notifications. Toki shows them while the app is open; background push
+delivery when the app is closed is not implemented yet.
 
 ### Transcripts are shown in full
 

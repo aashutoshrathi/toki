@@ -24,6 +24,7 @@ cask "toki-beta" do
   depends_on macos: :sonoma
 
   app "Toki.app"
+  binary "#{appdir}/Toki.app/Contents/MacOS/Toki", target: "toki"
 
   conflicts_with cask: "toki"
 

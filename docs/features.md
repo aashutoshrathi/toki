@@ -10,7 +10,7 @@ Clicking an agent with a terminal TTY selects its exact surface in iTerm2, Ghost
 
 ## Remote Control
 
-Follow a running agent from your phone and answer it: send a message, approve or reject a permission prompt, tap one of the options it offered, send a bare terminal key, or clear the session. Claude Code, Codex, OpenCode, Vercel's fx, and Google's Antigravity sessions are supported, each with its transcript on the phone. Off by default; turn it on in Settings.
+Follow a running agent from your phone and answer it: send a message, approve or reject a permission prompt, tap one of the options it offered, send a bare terminal key, or clear the session. Claude Code, Codex, OpenCode, Sarvam Code, Vercel's fx, and Google's Antigravity sessions are supported, each with its transcript on the phone. Off by default; turn it on in Settings.
 
 **Replies go to the agent's TTY.** The same terminal discovery the Agents tab uses to jump to a session is what delivers input to it, in order of preference:
 
@@ -18,7 +18,8 @@ Follow a running agent from your phone and answer it: send a message, approve or
 2. iTerm2, addressed by tty through AppleScript, which does not steal focus or disturb the window you are looking at.
 3. Ghostty, addressed by tty through AppleScript. This focuses the selected surface.
 4. Rex, addressed by its `REX_BLOCK` id through the local `rex` CLI, which does not steal focus and needs no macOS Automation or Accessibility permission.
-5. Terminal.app, by selecting the tab with that tty and sending keystrokes through System Events.
+
+Bare Terminal.app tabs are read-only. Run the agent inside tmux in Terminal.app to reply from your phone.
 
 The text and the submitting Return are sent as two events with a short gap. Sent together, a TUI like Claude Code reads the trailing carriage return as part of the paste and inserts a newline instead of submitting.
 
@@ -46,28 +47,38 @@ The scale runs through 64 interpolated shades. Adjacent shades are deliberately 
 
 Days Toki could not read are distinguished from days with no activity. The first is a failure and says so; the second says "No usage".
 
+The Analytics tab leads with spend (today, this week, this month, all time, with an updated/refreshing indicator in the header), then quota remaining per account, tightest first, with a remaining-quota history chart whose 24h / 7d / 30d / All range is remembered between visits. Hidden accounts are omitted from the per-account rows and the quota chart, as in the Accounts list; aggregate spend totals still cover every provider. The daily-usage heatmap sits below both.
+
+The Analytics tab as a whole is stale-while-revalidate: spend totals, the heatmap and the quota-history chart render from the last computed values the moment the tab opens, and refresh behind them. Local spend stores are rescanned at most once a minute (a newly detected local provider forces a refresh). A scan that reads nothing leaves the previous totals in place rather than blanking the tab, a provider whose store cannot be read keeps its last good totals in the aggregate, and neither failure is stamped fresh, so the next tab open retries.
+
 ## Desktop widgets
 
 Two macOS WidgetKit widgets, each in small and medium sizes, live on the desktop or in Notification Center:
 
 - **Toki Usage** shows account quota, a badge counting agents awaiting input, and — when every tracked account is exhausted — a break suggestion.
-- **Toki Quota Rings** draws concentric provider-colored rings for percentage-based accounts (Claude Code, Codex), with the Toki mark at the center.
+- **Toki Quota Rings** draws concentric provider-colored rings for percentage-based accounts (Claude Code, Codex, Grok Build, Antigravity), with the Toki mark at the center.
 
-Toki writes a compact, privacy-safe snapshot (provider labels and percentages only — never account names or emails) and asks WidgetKit to reload after usage or attention changes. A widget whose snapshot is older than five minutes falls back to an "Open Toki" prompt, so the readout is never silently stale. Properly signed release builds share the snapshot through the App Group; ad-hoc local builds route it through Toki's Application Support folder instead, which the extension reads with narrowly scoped read-only access.
+Toki writes a compact, privacy-safe snapshot (provider labels and percentages only — never account names or emails) and asks WidgetKit to reload after usage or attention changes. A widget whose snapshot is older than thirty minutes falls back to an "Open Toki" prompt, so the readout is never silently stale. Properly signed release builds share the snapshot through the App Group; ad-hoc local builds route it through Toki's Application Support folder instead, which the extension reads with narrowly scoped read-only access.
 
 ## Quota rings
 
 On by default. The same provider-colored rings render inside the Accounts panel, showing remaining percentage at a glance and revealing the provider and live percentage on hover. Hide them with the button on the panel or the toggle in Settings. The standalone macOS widget above is enabled independently through the system widget gallery.
 
+## Hidden account cards
+
+Every account card in the Accounts list has a small eye button in its header. Hiding a card folds it under a **Hidden (n)** chevron at the bottom of the list; expanding that section shows the hidden cards, each with an eye button to bring it back. A provider with several accounts hides per account from each sub-card, or all at once from the group header, and hidden accounts also leave the quota rings. The choice persists across relaunch. Hiding is display only: the account keeps refreshing, keeps any menu-bar pin, and still sends notifications.
+
 ## Provider outages
 
 When a provider reports trouble on its own status page, the account card says so: a coloured dot on the account logo, and, once the card is open, a line naming what is down with a link to the page. A provider that is operational shows nothing.
 
-Toki reads the public Statuspage summaries that Claude, OpenAI, GitHub, and Cursor publish, unauthenticated and at most once every five minutes, and only for providers you actually have, so a Claude-only install never calls OpenAI's page. Each provider is matched to its own components (Codex covers Codex API, Codex Web, and Codex in ChatGPT Desktop), so an unrelated outage elsewhere on the same page, Sora for instance, is never reported as yours. A provider the page does not break out falls back to that page's overall state. Every change lands in the Events tab.
+Toki reads the public Statuspage summaries that Claude, OpenAI, and GitHub publish, unauthenticated and at most once every five minutes, and only for providers you actually have, so a Claude-only install never calls OpenAI's page. Each provider is matched to its own components (Codex covers Codex API, Codex Web, and Codex in ChatGPT Desktop), so an unrelated outage elsewhere on the same page, Sora for instance, is never reported as yours. A provider the page does not break out falls back to that page's overall state. Every change lands in the Events tab.
 
 ## Live in the notch (experimental)
 
 Off by default, notched Macs only. Puts the readout at the display notch instead of the menu bar, in one of three resting positions — hanging below, sideways beside it, or spread around both sides — expanding on hover. Clicking opens the popover anchored to the pill, so it appears on the side you actually clicked.
+
+The notch and rail do not yet change state when an agent starts waiting, and there is no mini-notch resting state; both are tracked in [#150](https://github.com/aashutoshrathi/toki/issues/150). The waiting-agent signal that shipped in 3.4.10 is the native notification described below.
 
 ## Insights
 
@@ -75,7 +86,9 @@ A single card on the overview. On macOS 26+ with Apple Intelligence available it
 
 ## Notifications and session mode
 
-Native low-quota and session warnings with cooldowns and a DND mode. DND suppresses delivery but still records events, so you can audit what would have fired — the Events tab shows this.
+Native notifications for low quota, session warnings, and an agent starting to wait on you. A waiting-agent notification carries the agent's question or permission prompt as its body, fires once per waiting episode (not on every scan, and not silenced by the quota-notification cooldown), and clicking it lands on that agent's terminal or app — or on the Agents tab if the agent has already gone. Agents already waiting when Toki launches do not notify; their next episode does. Detection takes up to about a minute: agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, and a session must sit quiet for 10 seconds before it counts as blocked rather than busy.
+
+Quota and session warnings keep their cooldowns. DND suppresses delivery of all of these but still records events, so you can audit what would have fired — the Events tab shows this.
 
 Session mode records starting quota for visible accounts, then shows a banner with a live stopwatch and per-account burn, logging warnings when quota drops sharply or crosses your threshold. Its toggle sits next to refresh in the header.
 
@@ -98,6 +111,18 @@ time, with Accessibility last because answering that one means a trip to System 
 any of them only turns off what it was for. The list stays until you have worked through it or
 put it away, so connecting an account does not sweep it off screen halfway through.
 
+A fresh install also gets a **setup window** with the account connect rows and the same checklist,
+so the whole first run fits in one place instead of a menu-bar popover that closes the moment you
+click System Settings. It can be reopened from **More › Set up Toki…** at any time.
+
+Accessibility gets a **guide beside System Settings** rather than a bare pane. Toki opens the
+right list and floats a panel next to it with the app as a tile: drag the tile into the list, and
+the guide closes once the grant lands. The panel follows the Settings window, hides when another
+app is in front, and reopens the pane if it was closed before the permission was granted. On
+macOS 27.3, where the list stops accepting dropped tiles, the guide says to use the pane's own
+`+` control instead. A grant made while Toki is running is visible to the check but not to the
+AX connection Toki already opened, so the checklist offers the restart that makes it usable.
+
 Afterwards the same list becomes a status board under Settings, and shows only what applies to
 this Mac right now: Automation lists the terminals you actually have installed, Accessibility
 appears while an editor whose windows Toki raises is running, Local Network while Remote Control
@@ -106,6 +131,12 @@ is on.
 Local network is the one Toki cannot bring forward: macOS asks for it when the server first
 answers a device, so the checklist explains when to expect it rather than offering a button that
 could not do anything.
+
+## CLI and Agent Skill
+
+The `toki` CLI talks to the running menu-bar app over a private Unix socket (`~/.toki/run/toki.sock`) instead of launching a second GUI process, and falls back to standalone mode when the app is closed. Every command supports `--json` with deterministic exit codes and safety guards (`--dry-run`, `--yes`), covering quotas, reset windows and credits, active agents, daily and spend analytics, Remote Control, configuration, updates, and UI focus (`toki open`, `toki highlight`).
+
+Toki also ships a default Agent Skill at `skills/toki/SKILL.md`, installable globally via `npx skills add aashutoshrathi/toki --skill toki -g`. See [Toki CLI](cli.md).
 
 On a fresh install Toki no longer reads Claude Code's sign-in out of the Keychain until the
 checklist's Keychain row is used, so opening the menu for the first time raises no dialog. A Mac
@@ -122,6 +153,6 @@ Toki checks the latest public GitHub release every five minutes while running; S
 
 Settings > Updates also has a channel picker. Stable (the default) only ever offers full releases. Beta additionally offers GitHub pre-releases — early builds of the next version, published for testing before they ship. When a beta version is finalized as a stable release, beta users are offered that release like everyone else, so staying on the Beta channel never strands you on an abandoned build.
 
-Automatic updates are off by default. When enabled, Toki installs newer releases and restarts without asking. Homebrew installs update through their cask. Direct installs download the DMG, verify bundle identity, version, and code signature, and replace the app after Toki exits. Automatic installs follow the selected Stable or Beta channel; after restart, Toki shows a dismissible success notice. When automatic updates are off, use the banner's Update button. Set `TOKI_MOCK_UPDATE_VERSION=9.9.9` to preview the banner while developing; the mock never installs automatically.
+Automatic updates are on by default, and an existing choice from earlier versions is kept. When enabled, Toki installs newer releases and restarts without asking. Homebrew installs update through their cask. Direct installs download the DMG, verify bundle identity, version, and code signature, and replace the app after Toki exits. Automatic installs follow the selected Stable or Beta channel; after restart, Toki shows a dismissible success notice. When automatic updates are off, use the banner's Update button. Set `TOKI_MOCK_UPDATE_VERSION=9.9.9` to preview the banner while developing; the mock never installs automatically.
 
 Rotating diagnostics go to `~/.toki/logs/toki.log` — error categories and status codes only, never credentials, config, prompts, session titles, workspace names, or full paths. "Send debug report" creates a local attachment and opens the share picker; nothing is sent automatically.

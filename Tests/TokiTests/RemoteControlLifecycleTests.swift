@@ -304,7 +304,14 @@ final class RemoteControlLifecycleTests: XCTestCase {
         queue.runPending()
 
         XCTAssertTrue(server.isRunning, "A replaced process exiting must not stop the current server")
-        server.updateActiveAgents([])
+        // A non-empty list changes the payload. An identical republish is now
+        // deduped, so the empty list this used to pass would send nothing.
+        server.updateActiveAgents([ActiveAgent(
+            id: 42, provider: .claudeCode, directory: "/tmp", chatTitle: "Test",
+            hostApp: nil, hostProcessID: nil, lastActivity: nil, processID: 42,
+            runtime: "1:00", terminalTTY: nil, memoryKB: 1000, command: "claude",
+            sessionUsage: nil, attention: nil
+        )])
         XCTAssertFalse(
             readAvailable(newInput.fileHandleForReading).isEmpty,
             "The current snapshot pipe must still receive frames"

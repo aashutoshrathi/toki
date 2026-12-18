@@ -131,10 +131,7 @@ struct QuotaRingsPanel: View {
         let alias = snapshot.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let sameProviderCount = ringSnapshots.filter { $0.provider == snapshot.provider }.count
         if sameProviderCount > 1, !alias.isEmpty {
-            return snapshot.sharedDisplayName(among: snapshots)
-        }
-        if snapshot.provider == .cursor, snapshot.sessionProviders(among: snapshots).contains(.grok) {
-            return "Cursor & Grok"
+            return snapshot.name
         }
         return snapshot.provider.displayName
     }
@@ -262,10 +259,6 @@ func ringColor(_ snapshot: AccountSnapshot, colorScheme: ColorScheme = .dark) ->
         return Color(red: 0.55, green: 0.45, blue: 0.95)
     case .pi:
         return Color(red: 0.94, green: 0.36, blue: 0.55)
-    case .cursor:
-        return colorScheme == .dark
-            ? Color(red: 0.74, green: 0.72, blue: 0.67)
-            : Color(red: 0.45, green: 0.43, blue: 0.39)
     case .antigravity:
         return colorScheme == .dark
             ? Color(red: 0.68, green: 0.78, blue: 0.25)

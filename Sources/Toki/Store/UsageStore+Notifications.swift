@@ -3,11 +3,34 @@ import Foundation
 
 extension UsageStore {
     func updatePreferences(_ next: AppPreferences) {
+        let previous = preferences
         preferences = next
         usageState.preferences = next
         StateLoader.save(usageState)
         updateDerivedState(for: snapshots)
-        autoRedeemResets(in: snapshots, at: Date())
+        if autoResetSettingsChanged(from: previous, to: next) {
+            autoRedeemResets(in: snapshots, at: Date())
+        }
+    }
+
+    func updatePreferencesThrowing(_ next: AppPreferences) throws {
+        let previous = preferences
+        var nextState = usageState
+        nextState.preferences = next
+        try StateLoader.saveThrowing(nextState)
+        usageState = nextState
+        preferences = next
+        updateDerivedState(for: snapshots)
+        if autoResetSettingsChanged(from: previous, to: next) {
+            autoRedeemResets(in: snapshots, at: Date())
+        }
+    }
+
+    private func autoResetSettingsChanged(from previous: AppPreferences, to next: AppPreferences) -> Bool {
+        previous.autoResetEnabled != next.autoResetEnabled
+            || previous.autoResetWeeklyPercentLeft != next.autoResetWeeklyPercentLeft
+            || previous.autoResetWeeklyMinHoursRemaining != next.autoResetWeeklyMinHoursRemaining
+            || previous.autoResetMinutesBeforeExpiry != next.autoResetMinutesBeforeExpiry
     }
 
     func setDND(_ isEnabled: Bool) {
@@ -116,18 +139,68 @@ extension UsageStore {
         )
     }
 
-    func notifyOrRecord(key: String, kind: TokiEventKind, title: String, detail: String, at date: Date) {
-        let cooldown = TimeInterval(max(preferences.notificationCooldownMinutes, 5) * 60)
-        let canAttemptDelivery = preferences.notificationsEnabled && !preferences.dndEnabled
-        // DND records the event but must not spend the delivery cooldown: otherwise turning
-        // DND off leaves the user waiting out a window in which nothing was delivered.
-        let cooldownKey = canAttemptDelivery ? key : "dnd:\(key)"
-        if let last = usageState.eventLastRecordedAt[cooldownKey],
-           date.timeIntervalSince(last) < cooldown {
-            return
+    /// Announces agents that have just started waiting, one notification per episode.
+    ///
+    /// These bypass the notification cooldown on purpose: the cooldown exists to stop quota
+    /// warnings repeating, while a waiting agent is deduped by episode in the tracker. A
+    /// 90-minute window here would silence the second agent to block in an hour, which is
+    /// the exact interruption this is meant to prevent. DND and the notifications toggle
+    /// still apply, and every announcement - delivered or suppressed - lands in Events.
+    func notifyNewlyWaitingAgents(in agents: [ActiveAgent], at date: Date = Date()) {
+        for notification in agentAttentionTracker.newlyWaiting(in: agents) {
+            notifyOrRecord(
+                key: "agentAttention:\(notification.identity.rawValue)",
+                kind: .agentAttention,
+                title: notification.title,
+                detail: notification.body,
+                at: date,
+                bypassesCooldown: true,
+                userInfo: [NotificationDelivery.agentIdentityUserInfoKey: notification.identity.rawValue],
+                categoryIdentifier: NotificationDelivery.agentAttentionCategoryIdentifier,
+                threadIdentifier: notification.identity.rawValue
+            )
         }
+    }
 
-        usageState.eventLastRecordedAt[cooldownKey] = date
+    /// Lands a notification click on its agent. Returns false when the agent is no longer
+    /// in the scan - it finished, was closed, or Toki has only just launched and has not
+    /// scanned yet - so the caller can show the Agents tab instead of doing nothing. A
+    /// fresh scan is kicked off either way, since the click is evidence the list matters.
+    @discardableResult
+    func openWaitingAgent(identityRawValue: String) -> Bool {
+        refreshActiveAgents()
+        guard let agent = activeAgents.first(where: {
+            AgentAttentionIdentity(agent: $0).rawValue == identityRawValue
+        }) else {
+            return false
+        }
+        ActiveAgentNavigator.navigate(to: agent)
+        return true
+    }
+
+    func notifyOrRecord(
+        key: String,
+        kind: TokiEventKind,
+        title: String,
+        detail: String,
+        at date: Date,
+        bypassesCooldown: Bool = false,
+        userInfo: [String: String] = [:],
+        categoryIdentifier: String? = nil,
+        threadIdentifier: String? = nil
+    ) {
+        let canAttemptDelivery = preferences.notificationsEnabled && !preferences.dndEnabled
+        if !bypassesCooldown {
+            let cooldown = TimeInterval(max(preferences.notificationCooldownMinutes, 5) * 60)
+            // DND records the event but must not spend the delivery cooldown: otherwise turning
+            // DND off leaves the user waiting out a window in which nothing was delivered.
+            let cooldownKey = canAttemptDelivery ? key : "dnd:\(key)"
+            if let last = usageState.eventLastRecordedAt[cooldownKey],
+               date.timeIntervalSince(last) < cooldown {
+                return
+            }
+            usageState.eventLastRecordedAt[cooldownKey] = date
+        }
         guard canAttemptDelivery else {
             appendEvent(
                 kind: kind,
@@ -140,7 +213,13 @@ extension UsageStore {
         }
 
         let generation = eventGeneration
-        deliverNotification(title: title, detail: detail) { delivered, failureDetail in
+        deliverNotification(
+            title: title,
+            detail: detail,
+            userInfo: userInfo,
+            categoryIdentifier: categoryIdentifier,
+            threadIdentifier: threadIdentifier
+        ) { delivered, failureDetail in
             guard generation == self.eventGeneration else { return }
             self.appendEvent(
                 kind: kind,
@@ -155,10 +234,19 @@ extension UsageStore {
     private func deliverNotification(
         title: String,
         detail: String,
+        userInfo: [String: String] = [:],
+        categoryIdentifier: String? = nil,
+        threadIdentifier: String? = nil,
         completion: @escaping @MainActor (Bool, String?) -> Void
     ) {
         Task { @MainActor in
-            let failure = await NotificationDelivery.deliver(title: title, body: detail)
+            let failure = await NotificationDelivery.deliver(
+                title: title,
+                body: detail,
+                userInfo: userInfo,
+                categoryIdentifier: categoryIdentifier,
+                threadIdentifier: threadIdentifier
+            )
             // Cached so the checklist and the next delivery can read where things stand
             // without another round trip to macOS.
             notificationAuthorization = await NotificationDelivery.authorizationStatus()

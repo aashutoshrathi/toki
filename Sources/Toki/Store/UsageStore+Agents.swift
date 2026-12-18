@@ -18,11 +18,15 @@ extension UsageStore {
         // A scan or unrelated state change must not restart the current interval.
         guard agentTimer?.timeInterval != interval else { return }
         agentTimer?.invalidate()
-        agentTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let scheduled = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshActiveAgents(manual: false)
             }
         }
+        // A second or few of slack so the scan wakeup can coalesce; the scan
+        // interval itself is the notification latency budget and is unchanged.
+        scheduled.tolerance = TimerCoalescing.tolerance(forInterval: interval)
+        agentTimer = scheduled
     }
 
     func refreshActiveAgents(manual: Bool = true) {
@@ -43,6 +47,9 @@ extension UsageStore {
                 activeAgents = scanned
             }
             isScanningAgents = false
+            // Every scan feeds the tracker, changed or not: the tracker, not the published
+            // array, is what knows whether this waiting episode has already been announced.
+            notifyNewlyWaitingAgents(in: scanned)
             if scanned.filter(\.needsInput).count != previousAwaitingInput {
                 writeWidgetData(for: snapshots)
             }

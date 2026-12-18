@@ -5,12 +5,12 @@
 </p>
 
 <p align="center">
-  <strong>One menu bar app for every AI coding agent you run.</strong><br>
-  Track usage across all of them, see where the money goes, watch live sessions, and answer a waiting agent from your phone.
+  <strong>Know what's waiting. Know what's left.</strong><br>
+  Free, open-source Mac menu-bar app for Claude Code, Codex, Grok and friends: waiting-agent notifications, phone answers, live quota, spend and sessions. No account, no relay.
 </p>
 
 <p align="center">
-  <img alt="Version 3.4.8" src="https://img.shields.io/badge/version-3.4.8-2f80ed">
+  <img alt="Version 3.4.10" src="https://img.shields.io/badge/version-3.4.10-2f80ed">
   <img alt="Downloads" src="https://img.shields.io/github/downloads/aashutoshrathi/toki/total">
   <img alt="Stars" src="https://img.shields.io/github/stars/aashutoshrathi/toki">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111">
@@ -25,46 +25,49 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-    <img src="docs/screenshot.png" alt="Toki menu bar popover with quota bars for Claude Code, Codex, Cursor, and OpenCode" width="420">
+    <img src="docs/screenshot.png" alt="Toki menu bar popover with quota bars for Claude Code, Codex, Grok Build, and OpenCode" width="420">
   </picture>
 </p>
 
-## 3.4.8 - Security and reliability hardening
-
-Four security and reliability hardening updates across Remote Control, updates, account state, and agent discovery:
-
-- **Remote Control hardening:** strict `X-Forwarded-For` and Origin scheme validation, mandatory `closeToken` on `/api/close`, base64-encoded `Terminal.app` launches, `--` before `tmux send-keys`, isolated `stderr` IPC, and explicit per-document opt-in for legacy query-token fallback.
-- **Self-updater provenance and timeouts:** GitHub repo and redirect-host checks, SHA-256 asset verification, `--install-update` helper re-verification and PID bounds, plus bounded `brew` timeouts and recovery.
-- **Store and Claude Code accuracy:** preserves the onboarding Keychain gate on local-only setups, guards refresh/reload/manual-reset races, scopes Claude 429 rollbacks per account, and matches org-specific labels cleanly.
-- **Web UI, agents, and secret hygiene:** synthetic negative-PID endpoints, upload socket deadlines, sentinel-safe Markdown, `lsof`/process-arg cwd & `CODEX_HOME` fixes, bounded `Shell.run`, and `0o600` private log/config writes with broader token redaction.
-
-See the [full 3.4.8 changelog](CHANGELOG.md#348---2026-12-01) for details.
-
 ## What Toki does
 
-If you move between Claude Code, Codex, Cursor, and half a dozen others during the day, each one keeps its own quota, its own bill, and its own idea of what is running. Toki puts all of it in one place.
+If you move between Claude Code, Codex, Grok Build, and half a dozen others during the day, each one keeps its own quota, its own bill, and its own idea of what is running. Toki puts all of it in one place.
 
-**Usage across every harness.** Live quota for Claude Code, Codex, Cursor, Grok Build, and Antigravity, with local token and spend tracking for OpenCode, Pi, Sarvam Code, and Vercel's fx. Whichever provider you are actively running sorts to the top. Multiple Claude Code accounts are discovered and switchable in one click.
-
-**Analytics that go back further than the install.** Spend and token counts across today, this week, this month, and all time, plus a thirty-day heatmap filterable by provider. Both are read from each tool's own session history, so they cover work you did before Toki existed. Reported currencies are preserved.
-
-**Live sessions, and the ones stuck waiting.** Agent discovery across every supported tool, with navigation to the terminal tab or app hosting each one. A session parked on a permission prompt or a question gets a red dot and the question itself, on the card, the tab, and the menu bar, so you find out now rather than twenty minutes later. Discovery is not limited to processes: an agent that runs inside an editor, like Zed's agent panel, is read from that editor's own session store instead.
+**Live sessions, and the ones stuck waiting.** Agent discovery across every supported tool, with navigation to the terminal tab or app hosting each one. A session parked on a permission prompt or a question gets a red dot and the question itself, on the card, the tab, and the menu bar, so you find out now rather than twenty minutes later. Since 3.4.10, Toki also sends a native macOS notification the moment an agent starts waiting, with the question itself in the banner; detection takes up to about a minute. Discovery is not limited to processes: an agent that runs inside an editor, like Zed's agent panel, is read from that editor's own session store instead.
 
 **Remote Control, with no middleman.** Follow a running agent's transcript from another room and answer it: send a message, approve or reject a prompt, pick an option, switch its model, or mirror its terminal and drive whatever is on screen. There is a server, but it is **your Mac** — no relay, no account, no service of ours in the path. Replies land in the session already running, delivered to the agent's own TTY, so the agent cannot tell the difference. Agents with no terminal behind them are shown but read-only. Off by default. See [Remote Control](docs/remote-control.md).
 
-Also: on-device Apple Intelligence summaries on macOS 26+, low-quota and session notifications with cooldowns and DND, desktop widgets, provider-colored quota rings, and an experimental notch mode.
+**Usage across every harness.** Live quota for Claude Code, Codex, Grok Build, and Antigravity, with local token and spend tracking for OpenCode, Pi, Sarvam Code, and Vercel's fx. Whichever provider you are actively running sorts to the top. Multiple Claude Code accounts are discovered and switchable in one click.
+
+**Analytics that go back further than the install.** Spend and token counts across today, this week, this month, and all time, plus a thirty-day heatmap filterable by provider. Both are read from each tool's own session history, so they cover work you did before Toki existed. Reported currencies are preserved.
+
+Also: on-device Apple Intelligence summaries on macOS 26+, low-quota notifications with cooldowns and DND, desktop widgets, provider-colored quota rings, and an experimental notch mode.
+
+## 3.4.10 - Waiting-agent notifications, hidden cards, faster Analytics
+
+- **Waiting-agent notifications:** a native macOS notification fires when an agent parks on a question or a permission prompt, with the agent's own words as the body. Click it to land on that agent's terminal or app, or on the Agents tab if it has already gone.
+- **One notification per episode:** an agent that stays blocked does not repeat, and a second agent blocking minutes later is not silenced by the quota-notification cooldown. DND and the notifications toggle still apply, and every announcement is recorded in Events.
+- **Honest latency:** agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, so expect up to about a minute between an agent stopping and the notification arriving. Agents already waiting when Toki launches do not notify; their next episode does.
+- **Hide the cards you don't look at:** every account card has an eye button that folds it under a **Hidden** chevron at the bottom of the Accounts list. Multi-account providers hide per account or all at once from the group header, and the choice survives relaunch. Hiding is display only: the account keeps refreshing, keeps its menu-bar pin, and still notifies.
+- **Analytics leads with the answers:** spend comes first, then quota remaining with the tightest account on top, and the daily-usage heatmap moves last. The spend header says when totals last updated (or that a refresh is running), the quota range is remembered between visits, and hidden accounts stay out of the per-account rows and the quota chart.
+- **Faster Analytics:** spend totals for Pi, OpenCode, Sarvam Code and fx render immediately from a cache and refresh behind you, so switching to Analytics no longer flashes a placeholder or rescans the local stores. The quota-history chart and heatmap no longer recompute on every render.
+- **Cheaper at idle:** background timers now carry slack so macOS can batch wakeups, each agent scan queries the OpenCode, Grok, Zed and fx session stores once instead of once per field, unchanged Remote Control snapshots are no longer re-sent, and the parsed-session caches are bounded instead of growing for the life of the app. What Toki shows and its scan intervals are unchanged.
+
+See the [full 3.4.10 changelog](CHANGELOG.md#3410---2026-12-17) for details.
 
 ## Supported tools
 
 | | |
 |---|---|
-| **Quota tracked** | Claude Code (multi-account), Codex, Cursor, Grok Build, Antigravity |
-| **Spend tracked** | Cursor, OpenCode, Pi, Sarvam Code, Vercel's fx |
+| **Quota tracked** | Claude Code (multi-account), Codex, Grok Build, Antigravity |
+| **Spend tracked** | OpenCode, Pi, Sarvam Code, Vercel's fx |
 | **Sessions detected** | All of the above, plus Copilot CLI, Zed's agent panel, and ChatGPT-hosted Codex |
 
 Toki works especially well with [`claude-swap`](https://github.com/realiti4/claude-swap): it reads the same Claude Code account registry, so accounts switch without either tool reimplementing the other's credential handling.
 
 ## Install
+
+> **Heads-up:** Toki is ad-hoc signed and not notarized yet, so first install needs one Terminal step (shown below) before macOS will open it. Notarization is next. Waiting-agent notifications shipped in [3.4.10](https://github.com/aashutoshrathi/toki/releases/tag/v3.4.10).
 
 ### Homebrew
 
@@ -101,6 +104,20 @@ swift run Toki                # run in place
 scripts/install-app.sh        # build a bundle and install to ~/Applications
 ```
 
+### CLI & Agent Skill
+
+Homebrew installs link `toki` automatically. For DMG or source builds, install the CLI link with:
+
+```sh
+/Applications/Toki.app/Contents/MacOS/Toki cli install
+```
+
+Install the built-in Toki Agent Skill globally for Claude Code, Codex, Cursor, OpenCode, Antigravity, and other compatible agents via [skills.sh](https://skills.sh/):
+
+```sh
+npx skills add aashutoshrathi/toki --skill toki -g
+```
+
 ### Windows preview
 
 A native Windows 11 x64 preview is in progress. It is not a released installer yet. Builds come from GitHub Actions. See [Windows preview](docs/windows.md) for setup, the tester checklist, and current limits.
@@ -109,8 +126,9 @@ A native Windows 11 x64 preview is in progress. It is not a released installer y
 
 | | |
 |---|---|
+| [CLI & Agent Skill](docs/cli.md) | `toki` CLI commands, `--json` contract, single-instance IPC, and Agent Skill (`skills/toki`) |
 | [Configuration](docs/configuration.md) | Config file, accounts, labels, refresh cadence, state |
-| [Providers](docs/providers.md) | Claude Code, Codex, Cursor, Pi, Sarvam Code, OpenCode, fx, and the detection-only ones |
+| [Providers](docs/providers.md) | Claude Code, Codex, Grok Build, Pi, Sarvam Code, OpenCode, fx, and the detection-only ones |
 | [Features](docs/features.md) | Agents, Remote Control, heatmap, widgets, quota rings, notch mode, insights, notifications, updates |
 | [Remote Control](docs/remote-control.md) | Answering agents from your phone over Tailscale: setup, the three gates, paired devices, gotchas |
 | [Development](docs/development.md) | Building, concurrency checking, conventions, troubleshooting |

@@ -35,7 +35,6 @@ enum ProviderDetection {
             if let openCode = detectOpenCode() { detected.append(openCode) }
             if let pi = detectPi() { detected.append(pi) }
             if let grok = detectGrok() { detected.append(grok) }
-            if let cursor = detectCursor() { detected.append(cursor) }
             if let antigravity = detectAntigravity() { detected.append(antigravity) }
             if let fx = detectFx() { detected.append(fx) }
             if let sarvam = detectSarvamCode() { detected.append(sarvam) }
@@ -216,25 +215,15 @@ enum ProviderDetection {
     }
 
     private static func detectGrok() -> DetectedProvider? {
-        guard let credentials = try? GrokCredentialReader.readCredentials() else { return nil }
+        guard let cli = GrokUsageClient.resolvedCLI(),
+              let auth = GrokUsageClient.checkAuthentication(for: cli),
+              auth.isAuthenticated else { return nil }
         return DetectedProvider(
             provider: .grok,
-            title: "Grok",
-            detail: credentials.email.map { "Signed in as \($0)" } ?? "Signed in",
+            title: "Grok Build",
+            detail: auth.email.map { "Signed in as \($0)" } ?? "Signed in via \(cli.commandName)",
             makeAccount: {
-                AccountConfig(id: "grok", name: "Grok", provider: .grok)
-            }
-        )
-    }
-
-    private static func detectCursor() -> DetectedProvider? {
-        guard UsageFetcher.cursorIsInstalled() else { return nil }
-        return DetectedProvider(
-            provider: .cursor,
-            title: "Cursor",
-            detail: "Cursor detected",
-            makeAccount: {
-                AccountConfig(id: "cursor", name: "Cursor", provider: .cursor)
+                AccountConfig(id: "grok", name: "Grok Build", provider: .grok)
             }
         )
     }

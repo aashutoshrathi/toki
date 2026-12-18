@@ -48,8 +48,7 @@ struct AccountCard: View {
         for snapshot: AccountSnapshot,
         among snapshots: [AccountSnapshot]
     ) -> [ActiveAgent] {
-        let providers = snapshot.sessionProviders(among: snapshots)
-        let agents = activeAgents.filter { providers.contains($0.provider) }
+        let agents = activeAgents.filter { $0.provider == snapshot.provider }
         if snapshot.provider == .codex {
             return codexAttributedAgents(agents, for: snapshot, among: snapshots)
         }
@@ -164,6 +163,12 @@ struct AccountCard: View {
                 Spacer(minLength: 8)
 
                 collapsedSummary
+
+                HideCardButton(isHidden: isHiddenCard, subject: displayedAccountIdentifier, isHovered: isHovered) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        store.setAccountsHidden([snapshot.id], hidden: !isHiddenCard)
+                    }
+                }
 
                 if let switchTarget = snapshot.switchTarget {
                     VStack(alignment: .trailing, spacing: 4) {
@@ -450,6 +455,10 @@ struct AccountCard: View {
         }
     }
 
+    private var isHiddenCard: Bool {
+        store.preferences.isAccountHidden(snapshot.id)
+    }
+
     private var rowBackground: Color {
         if isExpanded { return Color.accentColor.opacity(0.075) }
         if snapshot.isError { return Color.red.opacity(0.035) }
@@ -511,7 +520,7 @@ struct AccountCard: View {
     // The provider logo and alias are already on the group header, so this is the part that
     // actually distinguishes one account from its sibling.
     private var compactIdentityTitle: String {
-        let raw = emailAddress(in: snapshot) ?? snapshot.sharedDisplayName(among: store.snapshots)
+        let raw = emailAddress(in: snapshot) ?? snapshot.name
         return store.hidesSensitiveInfo ? SensitiveText.redactingEmails(raw) : raw
     }
 
@@ -525,7 +534,7 @@ struct AccountCard: View {
            accountIdentifier == "Claude - \(email)" {
             displayName = snapshot.provider.displayName
         } else {
-            displayName = snapshot.sharedDisplayName(among: store.snapshots)
+            displayName = snapshot.name
         }
         return store.hidesSensitiveInfo ? SensitiveText.redactingEmails(displayName) : displayName
     }
@@ -739,8 +748,7 @@ struct AccountCard: View {
 
     @ViewBuilder
     private var accountSessions: some View {
-        let shared = snapshot.sessionProviders(among: store.snapshots).count > 1
-        let title = shared ? "Cursor & Grok" : snapshot.provider.displayName
+        let title = snapshot.provider.displayName
         if accountAgents.isEmpty {
             Text("No active \(title) sessions")
                 .font(.system(size: 10))
@@ -770,7 +778,7 @@ struct AccountCard: View {
                                 }
                             }
                             Spacer()
-                            if let source = shared ? agent.provider.displayName : agent.hostApp?.displayName {
+                            if let source = agent.hostApp?.displayName {
                                 Text(source)
                                     .font(.system(size: 9))
                                     .foregroundStyle(.tertiary)

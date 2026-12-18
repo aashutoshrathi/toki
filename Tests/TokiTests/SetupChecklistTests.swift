@@ -122,6 +122,19 @@ final class SetupChecklistTests: XCTestCase {
         XCTAssertNil(step(.accessibility, in: facts))
     }
 
+    // The check can see a grant made after launch, but the AX connection this process already
+    // opened cannot. The row has to offer the restart instead of disappearing.
+    func testAGrantThatArrivedAfterLaunchOffersARestart() {
+        var facts = SetupFacts()
+        facts.accessibilityGranted = true
+        facts.accessibilityNeedsRestart = true
+
+        let row = step(.accessibility, in: facts)
+        XCTAssertEqual(row?.status, .pending)
+        XCTAssertEqual(row?.actionLabel, "Restart Toki")
+        XCTAssertTrue(row?.detail.contains("restart Toki") ?? false)
+    }
+
     func testBareGhosttyScreenCaptureExplainsItsAccessibilityRequirement() {
         var facts = SetupFacts()
         facts.ghosttyScreenCaptureNeeded = true
@@ -132,14 +145,10 @@ final class SetupChecklistTests: XCTestCase {
         XCTAssertTrue(row?.detail.contains("replies only needs Ghostty Automation") ?? false)
     }
 
-    func testTerminalRemoteControlExplainsItsAccessibilityRequirement() {
+    func testRemoteControlAloneDoesNotRequireAccessibility() {
         var facts = SetupFacts()
-        facts.terminalInputAccessibilityNeeded = true
-
-        let row = step(.accessibility, in: facts)
-        XCTAssertEqual(row?.status, .pending)
-        XCTAssertTrue(row?.detail.contains("Terminal") ?? false)
-        XCTAssertTrue(row?.detail.contains("System Events") ?? false)
+        facts.remoteControlRunning = true
+        XCTAssertNil(step(.accessibility, in: facts))
     }
 
     func testRexDoesNotRequireAutomationPermission() {

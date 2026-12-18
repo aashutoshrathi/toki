@@ -6,6 +6,11 @@ import SwiftUI
 struct OnboardingView: View {
     @ObservedObject var store: UsageStore
     var openConfigEditor: () -> Void
+    /// The standalone onboarding window shows the checklist as its own section, so the
+    /// embedded copy can be turned off there.
+    var showsSetupChecklist = true
+    /// The window has no in-app config editor behind it; the menu popover keeps the link.
+    var showsManualConfigLink = true
 
     private var connectable: [DetectedProvider] {
         store.addableProviders.filter(\.isConnectable)
@@ -64,20 +69,22 @@ struct OnboardingView: View {
                     .foregroundStyle(.red)
             }
 
-            Button {
-                openConfigEditor()
-            } label: {
-                Text("Or edit config.json manually")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+            if showsManualConfigLink {
+                Button {
+                    openConfigEditor()
+                } label: {
+                    Text("Or edit config.json manually")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .pointerOnHover()
             }
-            .buttonStyle(.plain)
-            .pointerOnHover()
 
             // Second half of a first run: the permissions Toki would otherwise ask for one dialog
             // at a time, listed with what each one buys and nothing requested until it is. It can
             // be put away from here, and stays available in Settings afterwards.
-            if !store.preferences.setupChecklistCompleted {
+            if showsSetupChecklist, !store.preferences.setupChecklistCompleted {
                 Divider()
                     .padding(.vertical, 2)
                 SetupChecklistView(store: store, mode: .firstRun, showsDismiss: true)

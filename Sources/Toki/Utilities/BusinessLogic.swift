@@ -177,12 +177,8 @@ private func pinnedMenuBarEntries(
             preferActive: provider.isClaudeAccount
         )
         guard let match else { return nil }
-        var representative = match.sharedWithCursorID.flatMap { id in
-            snapshots.first { $0.id == id && $0.provider == .cursor }
-        } ?? match
-        guard displayed.insert("\(representative.provider.rawValue):\(representative.id)").inserted else { return nil }
-        representative.name = representative.sharedDisplayName(among: snapshots)
-        return menuBarEntry(for: representative, preferredWindow: quotaWindows[representative.provider.rawValue])
+        guard displayed.insert("\(match.provider.rawValue):\(match.id)").inserted else { return nil }
+        return menuBarEntry(for: match, preferredWindow: quotaWindows[match.provider.rawValue])
     }
 
     // The density owns the cap, so what the settings panel promises and what the bar draws
@@ -744,13 +740,34 @@ struct AccountGroup: Identifiable {
 /// this keeps the provider's place in the list while collecting its siblings beside it.
 func accountGroups(for snapshots: [AccountSnapshot]) -> [AccountGroup] {
     snapshots.reduce(into: []) { groups, snapshot in
-        guard snapshot.sharedWithCursorID == nil else { return }
         if let index = groups.firstIndex(where: { $0.provider == snapshot.provider }) {
             groups[index].snapshots.append(snapshot)
         } else {
             groups.append(AccountGroup(provider: snapshot.provider, snapshots: [snapshot]))
         }
     }
+}
+
+/// Splits the accounts list into the cards shown inline and the ones folded under the
+/// Hidden chevron, preserving the incoming order in both halves so a card keeps its place
+/// relative to its neighbours whichever side it is on. Hidden ids with no matching snapshot
+/// (the account was removed, or has not loaded yet) simply match nothing.
+func partitionHiddenAccounts(
+    _ snapshots: [AccountSnapshot],
+    hiddenAccountIDs: [String]
+) -> (visible: [AccountSnapshot], hidden: [AccountSnapshot]) {
+    guard !hiddenAccountIDs.isEmpty else { return (snapshots, []) }
+    let hiddenIDs = Set(hiddenAccountIDs)
+    var visible: [AccountSnapshot] = []
+    var hidden: [AccountSnapshot] = []
+    for snapshot in snapshots {
+        if hiddenIDs.contains(snapshot.id) {
+            hidden.append(snapshot)
+        } else {
+            visible.append(snapshot)
+        }
+    }
+    return (visible, hidden)
 }
 
 struct BreakSuggestion {

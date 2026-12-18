@@ -1,5 +1,49 @@
 # Changelog
 
+## 3.4.10 - 2026-12-17
+
+One Line: Get a native notification the moment an agent starts waiting on you.
+
+### What's new
+
+- **Toki now tells you when an agent starts waiting.** A native macOS notification fires when a session parks on a question or a permission prompt, with the agent's own words as the body, and clicking it lands on that agent's terminal or app. One notification per waiting episode - an agent that stays blocked does not repeat, and a second agent blocking minutes later is not silenced by the quota-notification cooldown. DND and the notifications toggle still apply, and every announcement is recorded in Events. Detection is not instant: agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, and a session has to sit quiet for 10 seconds before it counts as blocked rather than busy, so expect up to about a minute between an agent stopping and the notification arriving. Agents already waiting when Toki launches do not notify; the next episode does.
+- **Hide the account cards you don't look at.** Every card in the Accounts list has a small eye button; hiding a card folds it under a **Hidden** chevron at the bottom of the list, where it can be expanded and restored. Multi-account providers hide per account - or all at once from the group header - and the choice survives relaunch. Hiding is display only: the account keeps refreshing, keeps any menu-bar pin, and still notifies.
+
+### Improved
+
+- **The Analytics tab leads with the answers.** Spend comes first, then quota remaining (tightest account first, labelled as percent left), and the daily-usage heatmap moves last. Spend blocks say "This week" and "This month" because those are calendar windows, the spend header shows when totals last updated (or that a refresh is running), the quota range (24h / 7d / 30d / All) is remembered between visits, session-cost rows carry the donut's colour dots and each agent's share, and hidden accounts no longer appear in Analytics rows or the quota chart, matching the Accounts list. Aggregate spend totals still include every provider.
+- **The Analytics tab opens instantly.** Spend totals for Pi, OpenCode, Sarvam Code and fx are now cached and shown immediately when you switch to Analytics, then refreshed in the background - no more placeholder flash and full rescan of the local stores on every tab switch. Rapid tab switching no longer rescans at all, the four provider scans run in parallel when they do refresh, and the quota-history chart and daily-usage heatmap no longer recompute on every render.
+- **Toki uses less CPU and memory while it sits in your menu bar.** Background timers now carry slack so macOS can batch their wakeups instead of waking the processor for Toki alone, each agent scan queries the OpenCode, Grok, Zed and fx session stores once instead of once per field it displays (OpenCode went from four database processes per agent to one), unchanged Remote Control snapshots are no longer re-sent on every scan, and the parsed-session caches that previously grew for as long as the app ran are now bounded. What Toki shows is unchanged, and agent-scan intervals are unchanged; timer slack can only let a tick land a second or a few seconds late when macOS batches wakeups.
+
+### Fixes
+
+- Analytics spend no longer drops a provider's totals when its local store cannot be read during a refresh. The last good totals for that provider stay in the aggregate, the tab retries on the next open instead of serving the incomplete total as fresh, and a failed first load retries instead of caching an empty tab. The hidden-accounts footnote in Analytics now says rows are hidden while totals still include every provider.
+- A CLI-triggered agent refresh (`toki agents list --refresh`) no longer repeats a waiting-agent notification or skips the next episode.
+- Settings and Events copy now name waiting-agent alerts, and the notification cooldown row says it does not apply to them.
+
+## 3.4.9 - 2026-12-13
+
+One Line: Check quota and spend from your terminal, follow guided macOS setup, and see both Grok Build usage pools.
+
+### What's new
+
+- Check quota, spend, running agents, and updates from your terminal with the new `toki` CLI. It talks to the running menu-bar app without opening a second instance, and read-only commands can run on their own. Homebrew installs the command automatically. See the [CLI guide](https://github.com/aashutoshrathi/toki/blob/v3.4.9/docs/cli.md) for direct-download setup and JSON output.
+- Give your coding agent the Toki Agent Skill with `npx skills add aashutoshrathi/toki --skill toki -g`.
+- Follow a dedicated setup window to connect accounts and grant macOS permissions. The Accessibility guide opens System Settings and explains when to restart. Reopen it anytime from **More → Set up Toki**.
+- Grok Build replaces the separate Cursor provider and carries over existing Cursor quota history and menu-bar pins. Monthly plans load successfully, and supported team plans show **Cursor Models** and **Other Models** in separate rings.
+- Automatic updates are on by default. Toki respects your existing choice, and you can change it in **Settings → Updates**.
+
+### Remote Control and update security
+
+- Terminal.app tabs are read-only from your phone. Run the agent in tmux inside Terminal.app to send replies to its pane.
+- Remote Control limits simultaneous connections and times out stalled requests before pairing. Local Network mode also warns when pairing and session traffic uses unencrypted HTTP.
+- Developer ID builds require a readable publisher signing requirement to verify updates before installing them.
+
+### Fixes
+
+- The first-run setup window stays dismissed after you continue, and `toki config edit` can save your first config file.
+- CLI update status stays pending while the installer is running and reports the result after Toki restarts.
+
 ## 3.4.8 - 2026-12-01
 
 One Line: Security and reliability hardening across Remote Control, the self-updater, multi-account Claude state, and agent discovery.

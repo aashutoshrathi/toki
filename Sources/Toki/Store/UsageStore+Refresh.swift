@@ -77,9 +77,9 @@ extension UsageStore {
             for key in response.apiCallKeys {
                 usageState.apiLastCalledAt[key] = response.fetchedAt
             }
-            if !response.apiCallKeys.isEmpty {
-                StateLoader.save(usageState)
-            }
+            // No save here: the whole state (history included) is encoded and
+            // written unconditionally a few lines below, and encoding it twice
+            // per refresh was pure main-actor work.
             let sorted = sortedByAvailability(response.snapshots, activeProviders: Set(activeAgents.map(\.provider)))
             let errorCount = sorted.filter(\.isError).count
             logDebug("Refresh complete: \(sorted.count) accounts (\(errorCount) errors)")
@@ -108,6 +108,29 @@ extension UsageStore {
             }
             refreshServiceStatus(for: sorted)
         }
+    }
+
+    func fetchObservationalSnapshots(forceRefresh: Bool) async -> (snapshots: [AccountSnapshot], observedAt: Date?, freshness: String) {
+        if !forceRefresh {
+            let ready = snapshots.filter { !$0.isLoadingPlaceholder }
+            if !ready.isEmpty {
+                return (ready, lastUpdated, "cached")
+            }
+        }
+        guard isNetworkAvailable, let config else {
+            return (snapshots.filter { !$0.isLoadingPlaceholder }, lastUpdated, "cached")
+        }
+        let response = await UsageFetcher.fetch(
+            config: config,
+            state: usageState,
+            previousSnapshots: snapshots,
+            minimumRefreshInterval: forceRefresh ? 0 : 60,
+            allowsKeychain: allowsKeychainReads,
+            allowsKeyCommands: true
+        )
+        let sorted = sortedByAvailability(response.snapshots, activeProviders: Set(activeAgents.map(\.provider)))
+        let allCached = !sorted.isEmpty && sorted.allSatisfy(\.isCached)
+        return (sorted, response.fetchedAt, allCached ? "cached" : "fresh")
     }
 
     func updateDerivedState(for snapshots: [AccountSnapshot]) {

@@ -8,9 +8,9 @@ description: Add support for a new AI coding agent/provider to Toki (e.g. Cursor
 Toki knows two kinds of provider:
 
 - **Agent-only** (Copilot, Zed): no usage/quota API. A running CLI is detected by scanning processes and shows as a row in the Agents tab. To also get a standing card on the main page (reading "No usage API available"), the provider needs either auto-detection when its host is installed (like Zed) or a configured account. A provider with neither (Copilot) only appears as an Agents row while a session runs. Most new providers are this kind, so start here.
-- **Usage-API** (Claude Code, Codex, Cursor, Grok, Antigravity, OpenCode, Pi): has a readable data source, a quota/credential API (Claude Code, Codex) or local session history (OpenCode, Pi), so it gets a dedicated client and a real percentage/spend card.
+- **Usage-API** (Claude Code, Codex, Grok Build, Antigravity, OpenCode, Pi): has a readable data source, a quota/credential API (Claude Code, Codex, Grok Build, Antigravity) or local session history (OpenCode, Pi), so it gets a dedicated client and a real percentage/spend card.
 
-The fastest reference is the **Cursor** implementation. Read commits `6345d66` (detection), `1743942` (auto-detected card), and `59be714` (logo, widget glyph, widget test); together they are the template for an agent-only provider.
+For a CLI-driven usage provider, look at `GrokUsageClient` and `AntigravityUsageClient`; for an agent-only provider, look at `Zed` (`ZedThreadStore`) and `Copilot`.
 
 ## Step 0a: get the logo
 
@@ -50,7 +50,7 @@ Adding the enum case makes the compiler flag every exhaustive `switch` you still
    - `snapshots(...)`: add the case alongside `.copilot, .zed`, returning `agentOnlySnapshot(for:)`.
    - `apiCacheKey(for:)`: add to the `nil` group.
    - `refreshInterval(for:)`: add to the `0` group.
-   - Optional but recommended, auto-detect as a card: if the provider should appear whenever its CLI is installed (like Cursor), add a clause to `accountsIncludingAutoDetected` plus a small `<provider>AutoDetectedAccount()` that checks the binary exists (mirror `cursorAutoDetectedAccount`). Without this (and without a configured/connected account from step 4), the provider only appears as an agent row while a session runs, not as a standing card.
+   - Optional but recommended, auto-detect as a card: if the provider should appear whenever its CLI is installed (like Grok Build or Antigravity), add a clause to `accountsIncludingAutoDetected` plus a small `<provider>AutoDetectedAccount()` that checks the binary exists (mirror `antigravityAutoDetectedAccount`). Without this (and without a configured/connected account from step 4), the provider only appears as an agent row while a session runs, not as a standing card.
 
 4. **`Sources/Toki/Discovery/ProviderDetection.swift`** (gives the provider a standing card via connect)
    - Add `detect<Provider>()` returning a `DetectedProvider` (its `makeAccount` closure returns an `AccountConfig`) and call it in `scan()`. `scan()` runs on popover open via `rescanProviders()`, and a connectable detection is persisted automatically, so this path alone can produce a standing card even without the step 3 auto-detect hook.

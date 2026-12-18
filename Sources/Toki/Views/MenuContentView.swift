@@ -3,44 +3,26 @@ import SwiftUI
 struct MenuContentView: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var updateChecker: UpdateChecker
+    @ObservedObject var navigation: MenuNavigation
+    var onShowOnboarding: () -> Void = {}
     @ObservedObject private var remoteServer = RemoteControlServer.shared
-    @State private var selectedTab: TokiTab = .accounts
-    @State private var showConfig = false
-    @State private var focusRemoteControlSettings = false
-    @State private var showChangelog = false
     @State private var showMoreActions = false
     @State private var hoveredMoreAction: String?
-
-    private enum TokiTab: String, CaseIterable, Identifiable {
-        case accounts = "Accounts"
-        case agents = "Agents"
-        case analytics = "Analytics"
-        case events = "Events"
-
-        var id: String { rawValue }
-
-        var systemImage: String {
-            switch self {
-            case .accounts: return "person.crop.circle"
-            case .events: return "bell.badge"
-            case .agents: return "terminal"
-            case .analytics: return "chart.bar.xaxis"
-            }
-        }
-    }
+    @State private var showHiddenCards = false
 
     var body: some View {
         Group {
-            if showConfig {
+            if navigation.showConfig {
                 ConfigPage(
                     store: store,
                     updateChecker: updateChecker,
-                    focusRemoteControl: focusRemoteControlSettings
+                    focusSection: navigation.focusSettingsSection,
+                    focusToken: navigation.settingsFocusToken
                 ) {
-                    showConfig = false
+                    navigation.showConfig = false
                 }
-            } else if showChangelog {
-                ChangelogPage { showChangelog = false }
+            } else if navigation.showChangelog {
+                ChangelogPage { navigation.showChangelog = false }
             } else {
                 mainContent
             }
@@ -83,7 +65,7 @@ struct MenuContentView: View {
                 // Nothing else is on screen during onboarding, so this is the one place the body
                 // itself can scroll without nesting inside a tab's own scroll view.
                 ScrollView(.vertical) {
-                    OnboardingView(store: store) { showConfig = true }
+                    OnboardingView(store: store) { navigation.navigate(to: .settings(nil)) }
                 }
                 .scrollBounceBehavior(.basedOnSize)
             } else {
@@ -179,8 +161,7 @@ struct MenuContentView: View {
         HStack(spacing: 8) {
             if remoteServer.isRunning {
                 Button {
-                    focusRemoteControlSettings = true
-                    showConfig = true
+                    navigation.navigate(to: .settings(.remote))
                 } label: {
                     Image(systemName: "arcade.stick")
                         .frame(width: 13, height: 13)
@@ -238,8 +219,7 @@ struct MenuContentView: View {
 
             HStack(spacing: 5) {
                 Button {
-                    focusRemoteControlSettings = false
-                    showConfig = true
+                    navigation.navigate(to: .settings(nil))
                 } label: {
                     Image(systemName: "gearshape")
                         .frame(width: 13, height: 13)
@@ -266,8 +246,11 @@ struct MenuContentView: View {
                 .pointerOnHover()
                 .popover(isPresented: $showMoreActions, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 2) {
+                        moreActionRow(title: "Set up Toki…", icon: "sparkles") {
+                            onShowOnboarding()
+                        }
                         moreActionRow(title: "What's New", icon: "doc.text") {
-                            showChangelog = true
+                            navigation.navigate(to: .changelog)
                         }
                         Divider()
                             .padding(.horizontal, 6)
@@ -323,7 +306,7 @@ struct MenuContentView: View {
         HStack(spacing: 2) {
             ForEach(TokiTab.allCases) { tab in
                 Button {
-                    selectedTab = tab
+                    navigation.selectedTab = tab
                 } label: {
                     Image(systemName: tab.systemImage)
                     .overlay(alignment: .topTrailing) {
@@ -342,14 +325,14 @@ struct MenuContentView: View {
                     .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(selectedTab == tab ? Color.primary : Color.secondary)
+                .foregroundStyle(navigation.selectedTab == tab ? Color.primary : Color.secondary)
                 .background(
-                    selectedTab == tab ? Color.accentColor.opacity(0.16) : Color.clear,
+                    navigation.selectedTab == tab ? Color.accentColor.opacity(0.16) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                 )
                 .help(tab.rawValue)
                 .accessibilityLabel(tab.rawValue)
-                .accessibilityValue(selectedTab == tab ? "Selected" : "")
+                .accessibilityValue(navigation.selectedTab == tab ? "Selected" : "")
                 .pointerOnHover()
             }
         }
@@ -361,7 +344,7 @@ struct MenuContentView: View {
 
     private var tabContent: some View {
         Group {
-            switch selectedTab {
+            switch navigation.selectedTab {
             case .accounts:
                 accountsContent
             case .agents:
@@ -392,9 +375,8 @@ struct MenuContentView: View {
     }
 
     private func latestActivity(for snapshot: AccountSnapshot) -> Date? {
-        let providers = snapshot.sessionProviders(among: store.snapshots)
         let agentActivity = store.activeAgents
-            .filter { providers.contains($0.provider) }
+            .filter { $0.provider == snapshot.provider }
             .compactMap { $0.lastActivity }
             .max()
         let cutoff = Date().addingTimeInterval(-Self.recentActivityWindow)
@@ -412,7 +394,10 @@ struct MenuContentView: View {
     private var accountsContent: some View {
         VStack(spacing: 0) {
             if showsQuotaRings {
-                QuotaRingsPanel(snapshots: store.snapshots, quotaWindows: store.preferences.quotaDisplayWindows) {
+                // Hidden accounts leave the rings too: hiding a provider and still seeing its
+                // ring at the top of the same panel would make the hide feel broken. The menu
+                // bar is a separate, explicit pin choice and is not touched.
+                QuotaRingsPanel(snapshots: visibleSnapshots, quotaWindows: store.preferences.quotaDisplayWindows) {
                     var next = store.preferences
                     next.quotaRingsEnabled = false
                     store.updatePreferences(next)
@@ -430,27 +415,15 @@ struct MenuContentView: View {
     private var accountList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                let groups = providerAccountGroups
+                let partitioned = partitionHiddenAccounts(
+                    sortedSnapshots,
+                    hiddenAccountIDs: store.preferences.hiddenAccountIDs
+                )
+                let groups = Toki.accountGroups(for: partitioned.visible)
+                let hiddenGroups = Toki.accountGroups(for: partitioned.hidden)
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(groups) { group in
-                        if group.snapshots.count == 1, let snapshot = group.snapshots.first {
-                            AccountCard(snapshot: snapshot, store: store) { id in
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        proxy.scrollTo(id, anchor: .top)
-                                    }
-                                }
-                            }
-                            .id(snapshot.id)
-                        } else {
-                            AccountGroupCard(snapshots: group.snapshots, store: store) { id in
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        proxy.scrollTo(id, anchor: .top)
-                                    }
-                                }
-                            }
-                        }
+                        accountGroupCard(group, proxy: proxy, idPrefix: "visible")
 
                         if group.id != groups.last?.id {
                             Divider()
@@ -458,23 +431,108 @@ struct MenuContentView: View {
                                 .padding(.vertical, 2)
                         }
                     }
+
+                    // The way back for hidden cards. Present whenever anything is hidden -
+                    // including when everything is, so hiding the last card never strands the
+                    // user with an empty list and no visible route to undo it.
+                    if !partitioned.hidden.isEmpty {
+                        if !groups.isEmpty {
+                            Divider()
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 2)
+                        }
+
+                        hiddenCardsHeader(count: partitioned.hidden.count)
+
+                        if showHiddenCards {
+                            ForEach(hiddenGroups) { group in
+                                accountGroupCard(group, proxy: proxy, idPrefix: "hidden")
+                                    .opacity(0.75)
+
+                                if group.id != hiddenGroups.last?.id {
+                                    Divider()
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
                 }
                 .padding(.trailing, 8)
+                .animation(.easeInOut(duration: 0.2), value: showHiddenCards)
+                .animation(.easeInOut(duration: 0.2), value: store.preferences.hiddenAccountIDs)
             }
             .frame(maxHeight: .infinity)
         }
     }
 
-    // Accounts of one provider are drawn as a single card once there is more than one, so the
-    // list groups by provider while keeping the provider's position from its first account.
-    private var providerAccountGroups: [AccountGroup] {
-        Toki.accountGroups(for: sortedSnapshots)
+    private func hiddenCardsHeader(count: Int) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showHiddenCards.toggle()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(showHiddenCards ? 90 : 0))
+                    .frame(width: 12)
+                Image(systemName: "eye.slash")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Hidden (\(count))")
+                    .font(.system(size: 11, weight: .semibold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(showHiddenCards ? "Collapse hidden accounts" : "Show hidden accounts")
+        .accessibilityLabel("Hidden accounts, \(count)")
+        .accessibilityValue(showHiddenCards ? "Expanded" : "Collapsed")
+        .pointerOnHover()
+    }
+
+    @ViewBuilder
+    private func accountGroupCard(_ group: AccountGroup, proxy: ScrollViewProxy, idPrefix: String) -> some View {
+        // Accounts of one provider are drawn as a single card once there is more than one, so
+        // the list groups by provider while keeping the provider's position from its first
+        // account. Grouping happens after the hidden partition, so hiding one of two accounts
+        // leaves the other as an ordinary single card.
+        if group.snapshots.count == 1, let snapshot = group.snapshots.first {
+            AccountCard(snapshot: snapshot, store: store) { id in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        proxy.scrollTo(id, anchor: .top)
+                    }
+                }
+            }
+            .id(snapshot.id)
+        } else {
+            AccountGroupCard(snapshots: group.snapshots, store: store) { id in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        proxy.scrollTo(id, anchor: .top)
+                    }
+                }
+            }
+            .id("\(idPrefix)-\(group.provider.rawValue)")
+        }
+    }
+
+    private var visibleSnapshots: [AccountSnapshot] {
+        partitionHiddenAccounts(
+            store.snapshots,
+            hiddenAccountIDs: store.preferences.hiddenAccountIDs
+        ).visible
     }
 
     private var showsQuotaRings: Bool {
         store.preferences.quotaRingsEnabled
-            && selectedTab == .accounts
-            && store.snapshots.contains(where: { !$0.isError && $0.remainingRatio != nil })
+            && navigation.selectedTab == .accounts
+            && visibleSnapshots.contains(where: { !$0.isError && $0.remainingRatio != nil })
     }
 
     private var debugPanel: some View {

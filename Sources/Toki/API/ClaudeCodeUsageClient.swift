@@ -4,24 +4,33 @@ struct ClaudeCodeUsageClient {
     let account: AccountConfig
     let labels: [AccountLabelConfig]
     let allowsKeychain: Bool
+    let allowsKeyCommands: Bool
 
-    init(account: AccountConfig, labels: [AccountLabelConfig], allowsKeychain: Bool = true) {
+    init(
+        account: AccountConfig,
+        labels: [AccountLabelConfig],
+        allowsKeychain: Bool = true,
+        allowsKeyCommands: Bool = true
+    ) {
         self.account = account
         self.labels = labels
         self.allowsKeychain = allowsKeychain
+        self.allowsKeyCommands = allowsKeyCommands
     }
 
     func snapshots() async throws -> [AccountSnapshot] {
         let records = ClaudeCodeAccountDiscovery.discover(
             config: account,
             labels: labels,
-            allowsKeychain: allowsKeychain
+            allowsKeychain: allowsKeychain,
+            allowsKeyCommands: allowsKeyCommands
         )
         if records.isEmpty {
             return [try await snapshot(for: ClaudeCodeAccountDiscovery.fallbackRecord(
                 config: account,
                 labels: labels,
-                allowsKeychain: allowsKeychain
+                allowsKeychain: allowsKeychain,
+                allowsKeyCommands: allowsKeyCommands
             ))]
         }
 
@@ -236,7 +245,8 @@ struct ClaudeCodeUsageClient {
         if source == "Config" || source == "Command" || source.hasPrefix("Env ") {
             bundle = try ClaudeCodeCredentialReader.readCredentials(
                 account: account,
-                allowsKeychain: allowsKeychain
+                allowsKeychain: allowsKeychain,
+                allowsKeyCommands: allowsKeyCommands
             )
         } else {
             bundle = try ClaudeCodeCredentialReader.reread(

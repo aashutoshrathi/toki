@@ -12,7 +12,6 @@ func providerAccent(_ provider: Provider) -> Color {
     case .claude, .claudeCode, .anthropic: return Color(red: 0.85, green: 0.47, blue: 0.34)
     case .openCode: return Color(red: 0.20, green: 0.72, blue: 0.48)
     case .copilot: return Color(red: 0.55, green: 0.45, blue: 0.95)
-    case .cursor: return Color(red: 0.40, green: 0.44, blue: 0.52)
     case .pi: return Color(red: 0.52, green: 0.42, blue: 0.90)
     case .grok: return Color(red: 0.55, green: 0.55, blue: 0.58)
     default: return .secondary
@@ -396,6 +395,36 @@ struct ErrorBanner: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(Color.orange.opacity(0.25), lineWidth: 1)
         )
+    }
+}
+
+// MARK: - HideCardButton
+
+/// The small eye toggle on an account card's header: eye.slash folds the card under the
+/// Hidden chevron at the bottom of the Accounts list, eye brings it back. Sized and styled
+/// like the alias pencil beside it so it reads as card chrome, not a call to action.
+struct HideCardButton: View {
+    var isHidden: Bool
+    var subject: String
+    /// Faint until the card is hovered, so headers that also carry a switch or
+    /// reset control do not read as a row of buttons. Always full strength on a
+    /// hidden card, where it is the way back.
+    var isHovered: Bool = false
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: isHidden ? "eye" : "eye.slash")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 16, height: 16)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(isHidden || isHovered ? 1 : 0.35)
+        .help(isHidden ? "Show \(subject) again" : "Hide \(subject). It moves under Hidden at the bottom")
+        .accessibilityLabel(isHidden ? "Show \(subject)" : "Hide \(subject)")
+        .pointerOnHover()
     }
 }
 

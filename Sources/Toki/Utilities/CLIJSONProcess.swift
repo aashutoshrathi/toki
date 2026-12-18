@@ -6,6 +6,16 @@ struct JSONRPCResponse {
     let error: [String: Any]?
 }
 
+struct CLICommandError: LocalizedError {
+    let label: String
+    let exitCode: Int32
+    let standardError: String
+
+    var errorDescription: String? {
+        "\(label) did not complete successfully"
+    }
+}
+
 final class CLIJSONProcess {
     final class Cancellation: @unchecked Sendable {
         private let lock = NSLock()
@@ -61,19 +71,22 @@ final class CLIJSONProcess {
     private let process: Process
     private let input: FileHandle
     private let output: FileHandle
+    private let errorOutput: FileHandle?
     private let cancellation: Cancellation
     private var buffer = Data()
     private var isClosed = false
 
     private static let maximumOutputSize = 1024 * 1024
+    private static let maximumErrorSize = 64 * 1024
 
-    init(process: Process, label: String, cancellation: Cancellation) throws {
+    init(process: Process, label: String, cancellation: Cancellation, captureStandardError: Bool = false) throws {
         try cancellation.check()
         let inputPipe = Pipe()
         let outputPipe = Pipe()
+        let errorPipe = captureStandardError ? Pipe() : nil
         process.standardInput = inputPipe
         process.standardOutput = outputPipe
-        process.standardError = FileHandle.nullDevice
+        process.standardError = errorPipe ?? FileHandle.nullDevice
         try process.run()
 
         self.process = process
@@ -81,8 +94,12 @@ final class CLIJSONProcess {
         self.cancellation = cancellation
         input = inputPipe.fileHandleForWriting
         output = outputPipe.fileHandleForReading
+        errorOutput = errorPipe?.fileHandleForReading
         _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
         _ = fcntl(output.fileDescriptor, F_SETFL, O_NONBLOCK)
+        if let errorOutput {
+            _ = fcntl(errorOutput.fileDescriptor, F_SETFL, O_NONBLOCK)
+        }
     }
 
     func request(id: Int, method: String, params: String, timeout: TimeInterval) throws -> JSONRPCResponse {
@@ -98,6 +115,7 @@ final class CLIJSONProcess {
         isClosed = true
         try? input.close()
         try? output.close()
+        try? errorOutput?.close()
         if process.isRunning {
             process.terminate()
             let deadline = ProcessInfo.processInfo.systemUptime + 1
@@ -145,20 +163,101 @@ final class CLIJSONProcess {
         try input.close()
         let deadline = Date().addingTimeInterval(timeout)
         var data = Data()
-        while let chunk = try readChunk(deadline: deadline) {
-            data.append(chunk)
-            guard data.count <= Self.maximumOutputSize else {
-                throw LocalizedErrorMessage("\(label) returned too much output")
+        var errorData = Data()
+        var stdoutOpen = true
+        var stderrOpen = errorOutput != nil
+
+        while stdoutOpen || stderrOpen {
+            guard Date() < deadline else {
+                throw LocalizedErrorMessage("\(label) timed out before replying")
+            }
+            try cancellation.check()
+
+            var descriptors: [pollfd] = []
+            if stdoutOpen {
+                descriptors.append(pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0))
+            }
+            if stderrOpen, let errorOutput {
+                descriptors.append(pollfd(fd: errorOutput.fileDescriptor, events: Int16(POLLIN), revents: 0))
+            }
+            let milliseconds = min(250, max(1, Int(deadline.timeIntervalSinceNow * 1_000)))
+            let ready = descriptors.withUnsafeMutableBufferPointer { buffer in
+                Darwin.poll(buffer.baseAddress, nfds_t(buffer.count), Int32(milliseconds))
+            }
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0 else {
+                throw LocalizedErrorMessage("\(label) output could not be read")
+            }
+
+            for descriptor in descriptors where descriptor.revents != 0 {
+                if descriptor.fd == output.fileDescriptor {
+                    let outcome = readNonBlocking(fd: output.fileDescriptor)
+                    switch outcome {
+                    case .bytes(let chunk):
+                        data.append(chunk)
+                        guard data.count <= Self.maximumOutputSize else {
+                            throw LocalizedErrorMessage("\(label) returned too much output")
+                        }
+                    case .eof:
+                        stdoutOpen = false
+                    case .wouldBlock:
+                        break
+                    case .failed:
+                        throw LocalizedErrorMessage("\(label) output could not be read")
+                    }
+                } else if let errorOutput, descriptor.fd == errorOutput.fileDescriptor {
+                    let outcome = readNonBlocking(fd: errorOutput.fileDescriptor)
+                    switch outcome {
+                    case .bytes(let chunk):
+                        let remaining = Self.maximumErrorSize - errorData.count
+                        if remaining > 0 {
+                            errorData.append(chunk.prefix(remaining))
+                        }
+                    case .eof, .failed:
+                        stderrOpen = false
+                    case .wouldBlock:
+                        break
+                    }
+                }
             }
         }
+
         while process.isRunning && Date() < deadline {
             try cancellation.check()
             Thread.sleep(forTimeInterval: 0.01)
         }
-        guard !process.isRunning, process.terminationStatus == 0 else {
-            throw LocalizedErrorMessage("\(label) did not complete successfully")
+        guard !process.isRunning else {
+            throw LocalizedErrorMessage("\(label) timed out before replying")
+        }
+        guard process.terminationStatus == 0 else {
+            let stderrText = String(decoding: errorData, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw CLICommandError(
+                label: label,
+                exitCode: process.terminationStatus,
+                standardError: stderrText
+            )
         }
         return data
+    }
+
+    private enum ReadOutcome {
+        case bytes(Data)
+        case eof
+        case wouldBlock
+        case failed
+    }
+
+    private func readNonBlocking(fd: Int32) -> ReadOutcome {
+        var chunk = Data(count: 64 * 1024)
+        let count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+        if count > 0 {
+            chunk.count = count
+            return .bytes(chunk)
+        }
+        if count == 0 { return .eof }
+        if errno == EAGAIN || errno == EINTR { return .wouldBlock }
+        return .failed
     }
 
     private func readChunk(deadline: Date) throws -> Data? {
@@ -170,14 +269,12 @@ final class CLIJSONProcess {
             if ready == 0 || (ready < 0 && errno == EINTR) { continue }
             guard ready > 0 else { break }
 
-            var chunk = Data(count: 64 * 1024)
-            let count = chunk.withUnsafeMutableBytes { Darwin.read(output.fileDescriptor, $0.baseAddress, $0.count) }
-            if count > 0 {
-                chunk.count = count
-                return chunk
+            switch readNonBlocking(fd: output.fileDescriptor) {
+            case .bytes(let chunk): return chunk
+            case .eof: return nil
+            case .wouldBlock: continue
+            case .failed: break
             }
-            if count == 0 { return nil }
-            if errno != EAGAIN && errno != EINTR { break }
         }
         throw LocalizedErrorMessage(Date() >= deadline
             ? "\(label) timed out before replying"

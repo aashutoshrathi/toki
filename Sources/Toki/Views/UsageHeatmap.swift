@@ -16,12 +16,17 @@ struct UsageHeatmap: View {
     }
 
     var body: some View {
+        // Computed once per render and threaded through: `days`/`weeks` as
+        // computed properties rebuilt the whole grid (including a date
+        // formatter per day) several times per body evaluation, and hover
+        // re-renders the body continuously.
+        let currentDays = days
         VStack(alignment: .leading, spacing: 6) {
             header
             // Without this the empty grid renders first, which reads as "no activity".
             if store.isScanningActivity, store.dailyActivity.isEmpty {
                 loadingGrid
-            } else if days.allSatisfy({ $0.level == nil }) {
+            } else if currentDays.allSatisfy({ $0.level == nil }) {
                 // A read failure is not an absence of work - say which one this is.
                 Text(store.unreadableActivityProviders.isEmpty
                      ? "No agent activity found in the last \(dayCount) days"
@@ -38,7 +43,7 @@ struct UsageHeatmap: View {
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
-                grid
+                grid(days: currentDays)
                 legend
             }
         }
@@ -52,8 +57,15 @@ struct UsageHeatmap: View {
 
     private var header: some View {
         HStack {
-            Text("Daily usage")
-                .font(.system(size: 11, weight: .semibold))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Daily usage")
+                    .font(.system(size: 11, weight: .semibold))
+                // The shade is a rank among your own days, not a scale with
+                // units; say what is being ranked and over what window.
+                Text("Tokens per day, last \(dayCount) days")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+            }
             Spacer()
             Menu {
                 Button("All providers") { provider = nil }
@@ -61,9 +73,15 @@ struct UsageHeatmap: View {
                     Button(candidate.displayName) { provider = candidate }
                 }
             } label: {
-                Text(provider?.displayName ?? "All providers")
-                    .font(.system(size: 10, weight: .medium))
+                HStack(spacing: 3) {
+                    Text(provider?.displayName ?? "All providers")
+                        .font(.system(size: 10, weight: .medium))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
             }
+            .accessibilityLabel("Provider filter, \(provider?.displayName ?? "all providers")")
             .menuStyle(.borderlessButton)
             .fixedSize()
         }
@@ -106,8 +124,9 @@ struct UsageHeatmap: View {
         .accessibilityLabel("Loading daily usage")
     }
 
-    private var grid: some View {
-        VStack(alignment: .leading, spacing: 3) {
+    private func grid(days: [HeatmapDay]) -> some View {
+        let weeks = weeks(from: days)
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 3) {
                 ForEach(weekdaySymbols, id: \.self) { symbol in
                     Text(symbol)
@@ -138,10 +157,12 @@ struct UsageHeatmap: View {
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
                     .stroke(
                         // Ringed so the detail line below has a visible anchor.
+                        // Today keeps a firmer edge so the grid has an obvious
+                        // "you are here" without hovering to find it.
                         hoveredDay?.id == day.id
                             ? Color.primary.opacity(0.85)
-                            : Color.primary.opacity(day.isPlaceholder ? 0 : 0.18),
-                        lineWidth: hoveredDay?.id == day.id ? 1.5 : 1
+                            : Color.primary.opacity(day.isPlaceholder ? 0 : (isToday(day) ? 0.55 : 0.18)),
+                        lineWidth: hoveredDay?.id == day.id ? 1.5 : (isToday(day) ? 1.5 : 1)
                     )
             )
             .opacity(day.isPlaceholder ? 0 : 1)
@@ -156,6 +177,8 @@ struct UsageHeatmap: View {
                 }
             }
             // Not colour-alone: VoiceOver gets the same figures.
+            .accessibilityElement(children: .ignore)
+            .accessibilityHidden(day.isPlaceholder)
             .accessibilityLabel(day.tooltip)
     }
 
@@ -208,6 +231,10 @@ struct UsageHeatmap: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func isToday(_ day: HeatmapDay) -> Bool {
+        !day.isPlaceholder && Calendar.current.isDateInToday(day.date)
     }
 
     // MARK: - Colour
@@ -274,7 +301,7 @@ struct UsageHeatmap: View {
     }
 
     // Padded to whole weeks; placeholders render blank, not as zero-usage days.
-    private var weeks: [[HeatmapDay]] {
+    private func weeks(from days: [HeatmapDay]) -> [[HeatmapDay]] {
         let calendar = Calendar.current
         let padding = calendar.component(.weekday, from: days.first?.date ?? Date()) - 1
         let padded = (0..<padding).map { HeatmapDay.placeholder(index: $0) } + days
@@ -360,6 +387,18 @@ struct AccountUsage: Hashable {
 }
 
 struct HeatmapDay: Identifiable {
+    // Shared: allocating a formatter per day per render was a measurable
+    // slice of the heatmap's render cost. Formatters are thread-safe for
+    // formatting once configured, and these are never reconfigured.
+    // nonisolated(unsafe) because neither type is Sendable and the
+    // initialisers that read them are not actor-isolated.
+    nonisolated(unsafe) private static let idFormatter = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let headlineFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "EEE, MMM d"
+        return formatter
+    }()
+
     let id: String
     let date: Date
     let level: Int?
@@ -370,7 +409,7 @@ struct HeatmapDay: Identifiable {
     let costs: MoneyTotals
 
     init(date: Date, level: Int?, accounts: [AccountUsage] = [], tokens: Int = 0, cost: Double = 0) {
-        self.id = ISO8601DateFormatter().string(from: date)
+        self.id = Self.idFormatter.string(from: date)
         self.date = date
         self.level = level
         self.isPlaceholder = false
@@ -382,7 +421,7 @@ struct HeatmapDay: Identifiable {
     }
 
     init(date: Date, level: Int?, accounts: [AccountUsage] = [], tokens: Int = 0, costs: MoneyTotals) {
-        self.id = ISO8601DateFormatter().string(from: date)
+        self.id = Self.idFormatter.string(from: date)
         self.date = date
         self.level = level
         self.isPlaceholder = false
@@ -408,9 +447,7 @@ struct HeatmapDay: Identifiable {
     /// e.g. "Mon, Jul 20"
     var headline: String {
         guard !isPlaceholder else { return "" }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE, MMM d"
-        return formatter.string(from: date)
+        return Self.headlineFormatter.string(from: date)
     }
 
     /// Absolute totals; the colour already carries the relative standing.
@@ -434,9 +471,7 @@ struct HeatmapDay: Identifiable {
     // Absolute tokens and cost, split per provider.
     var tooltip: String {
         guard !isPlaceholder else { return "" }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "EEE, MMM d"
-        let day = formatter.string(from: date)
+        let day = Self.headlineFormatter.string(from: date)
         guard level != nil else { return "\(day) - no activity" }
 
         // Absolute figures, not the relative shade: the colour already conveys "compared to

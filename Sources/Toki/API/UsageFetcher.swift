@@ -20,7 +20,8 @@ enum UsageFetcher {
         state: UsageState,
         previousSnapshots: [AccountSnapshot],
         minimumRefreshInterval: TimeInterval?,
-        allowsKeychain: Bool = true
+        allowsKeychain: Bool = true,
+        allowsKeyCommands: Bool = true
     ) async -> UsageFetchResponse {
         let accounts = accountsIncludingAutoDetected(config.accounts)
         // uniquingKeysWith (not uniqueKeysWithValues) so duplicate account ids never trap.
@@ -47,7 +48,8 @@ enum UsageFetcher {
                             lastCalledAt: state.apiLastCalledAt,
                             now: fetchedAt,
                             minimumRefreshInterval: minimumRefreshInterval,
-                            allowsKeychain: allowsKeychain
+                            allowsKeychain: allowsKeychain,
+                            allowsKeyCommands: allowsKeyCommands
                         )
                     )
                 }
@@ -64,34 +66,10 @@ enum UsageFetcher {
 
         let reconciled = reconcileCodexSnapshots(orderedResults.flatMap { $0.snapshots })
         return UsageFetchResponse(
-            snapshots: reconcileSharedWeeklyQuota(reconciled),
+            snapshots: reconciled,
             apiCallKeys: Set(orderedResults.flatMap { $0.apiCallKeys }),
             fetchedAt: fetchedAt
         )
-    }
-
-    static func reconcileSharedWeeklyQuota(_ snapshots: [AccountSnapshot]) -> [AccountSnapshot] {
-        let cursorAccounts = snapshots.filter { $0.provider == .cursor }
-        return snapshots.map { snapshot in
-            guard snapshot.provider == .grok, let grok = snapshot.weeklySubscriptionQuota else { return snapshot }
-            var result = snapshot
-            if let reset = grok.window.resetAt,
-               let cursor = cursorAccounts.first(where: {
-                   guard let quota = $0.weeklySubscriptionQuota else { return false }
-                   return quota.window.resetAt == reset && quota.email.caseInsensitiveCompare(grok.email) == .orderedSame
-               }) {
-                result.sharedWithCursorID = cursor.id
-                result.primaryWindow = nil
-                result.remainingRatio = nil
-            } else {
-                // Cached snapshots are already reconciled. Restore the CLI reading when a
-                // matching Cursor account is no longer available.
-                result.sharedWithCursorID = nil
-                result.primaryWindow = grok.window
-                result.remainingRatio = grok.ratio
-            }
-            return result
-        }
     }
 
     static func reconcileCodexSnapshots(_ snapshots: [AccountSnapshot]) -> [AccountSnapshot] {
@@ -157,8 +135,8 @@ enum UsageFetcher {
            let detected = PiUsageClient.autoDetectedAccount() {
             accounts.append(detected)
         }
-        if !configured.contains(where: { $0.provider == .cursor }),
-           let detected = cursorAutoDetectedAccount() {
+        if !configured.contains(where: { $0.provider == .grok }),
+           let detected = grokAutoDetectedAccount() {
             accounts.append(detected)
         }
         if !configured.contains(where: { $0.provider == .antigravity }),
@@ -180,16 +158,10 @@ enum UsageFetcher {
         return accounts
     }
 
-    private static func cursorAutoDetectedAccount() -> AccountConfig? {
-        guard cursorIsInstalled() else { return nil }
-        return AccountConfig(id: "cursor-auto", name: "Cursor", provider: .cursor)
-    }
-
-    static func cursorIsInstalled() -> Bool {
-        if cliIsInstalled(named: "cursor-agent") { return true }
-        return ["/Applications/Cursor.app", "~/Applications/Cursor.app"]
-            .map { ($0 as NSString).expandingTildeInPath }
-            .contains { FileManager.default.fileExists(atPath: $0) }
+    private static func grokAutoDetectedAccount() -> AccountConfig? {
+        guard let cli = GrokUsageClient.resolvedCLI(),
+              GrokUsageClient.checkAuthentication(for: cli)?.isAuthenticated == true else { return nil }
+        return AccountConfig(id: "grok-auto", name: "Grok Build", provider: .grok)
     }
 
     private static func zedAutoDetectedAccount() -> AccountConfig? {
@@ -206,11 +178,15 @@ enum UsageFetcher {
         installedCLI(named: name) != nil
     }
 
-    static func installedCLI(named name: String) -> URL? {
-        agentCommandSearchPath.split(separator: ":")
+    static func installedCLI(named name: String, searchPath: String = agentCommandSearchPath) -> URL? {
+        installedCLIs(named: name, searchPath: searchPath).first
+    }
+
+    static func installedCLIs(named name: String, searchPath: String = agentCommandSearchPath) -> [URL] {
+        searchPath.split(separator: ":")
             .map { URL(fileURLWithPath: $0.replacingOccurrences(of: "$HOME", with: NSHomeDirectory()), isDirectory: true)
                 .appendingPathComponent(name) }
-            .first { CodexBinaryResolver.isRegularExecutable($0.path) }
+            .filter { CodexBinaryResolver.isRegularExecutable($0.path) }
     }
 
     private static func snapshots(
@@ -221,12 +197,12 @@ enum UsageFetcher {
         lastCalledAt: [String: Date],
         now: Date,
         minimumRefreshInterval: TimeInterval?,
-        allowsKeychain: Bool
+        allowsKeychain: Bool,
+        allowsKeyCommands: Bool
     ) async -> AccountFetchResult {
         let cacheKey = apiCacheKey(for: account)
-        let cursorLogin = account.provider == .cursor ? CursorAuth.read() : nil
         if let cacheKey,
-           let previous = previousSnapshots(for: account, previousByID: previousByID, cursorLogin: cursorLogin),
+           let previous = previousSnapshots(for: account, previousByID: previousByID),
            !isDue(
                 account: account,
                 cacheKey: cacheKey,
@@ -245,7 +221,8 @@ enum UsageFetcher {
                 snapshots = try await ClaudeCodeUsageClient(
                     account: account,
                     labels: config.accountLabels ?? [],
-                    allowsKeychain: allowsKeychain
+                    allowsKeychain: allowsKeychain,
+                    allowsKeyCommands: allowsKeyCommands
                 ).snapshots()
             case .chatgpt, .claude, .manual:
                 snapshots = [consumerSnapshot(for: account, state: state)]
@@ -264,9 +241,6 @@ enum UsageFetcher {
                     recordFetchFailure(account, code: "quota_unavailable", detail: diagnosticErrorDetail(error))
                     snapshots = [agentOnlySnapshot(for: account, detail: error.localizedDescription)]
                 }
-            case .cursor:
-                snapshots = [try await CursorUsageClient(account: account)
-                    .snapshot(previous: previousByID[account.id], login: cursorLogin)]
             case .fx:
                 snapshots = [try await FxUsageClient(account: account).snapshot()]
             case .openCode:
@@ -276,11 +250,11 @@ enum UsageFetcher {
             case .sarvamCode:
                 snapshots = [try await SarvamCodeUsageClient(account: account).snapshot()]
             case .openai:
-                snapshots = [try await OpenAIUsageClient(account: account).snapshot()]
+                snapshots = [try await OpenAIUsageClient(account: account, allowsKeyCommands: allowsKeyCommands).snapshot()]
             case .codex:
-                snapshots = [try await CodexUsageClient(account: account).snapshot()]
+                snapshots = [try await CodexUsageClient(account: account, allowsKeychain: allowsKeychain, allowsKeyCommands: allowsKeyCommands).snapshot()]
             case .anthropic:
-                snapshots = [try await AnthropicUsageClient(account: account).snapshot()]
+                snapshots = [try await AnthropicUsageClient(account: account, allowsKeyCommands: allowsKeyCommands).snapshot()]
             }
             if containsRateLimit(snapshots),
                let previous = previousSnapshots(for: account, previousByID: previousByID) {
@@ -310,6 +284,8 @@ enum UsageFetcher {
         } catch is ClaudeSignInExpiredError {
             recordFetchFailure(account, code: "sign_in_expired", detail: "")
             return AccountFetchResult(snapshots: [expiredSnapshot(for: account)], apiCallKeys: [])
+        } catch let error as CredentialAccessRestrictedError {
+            return AccountFetchResult(snapshots: [errorSnapshot(for: account, error: error)], apiCallKeys: [])
         } catch let error as HTTPStatusError where error.statusCode == 429 {
             recordFetchFailure(account, code: "rate_limited", detail: diagnosticErrorDetail(error))
             if let previous = previousSnapshots(for: account, previousByID: previousByID) {
@@ -354,7 +330,7 @@ enum UsageFetcher {
         switch account.provider {
         case .chatgpt, .claude, .copilot, .openCode, .pi, .sarvamCode, .zed, .manual:
             return nil
-        case .claudeCode, .codex, .openai, .anthropic, .fx, .cursor, .grok, .antigravity:
+        case .claudeCode, .codex, .openai, .anthropic, .fx, .grok, .antigravity:
             return "\(account.provider.rawValue):\(account.id)"
         }
     }
@@ -374,15 +350,14 @@ enum UsageFetcher {
         switch provider {
         case .claudeCode:
             return claudeRefreshInterval
-        case .codex, .openai, .anthropic, .fx, .cursor, .grok, .antigravity:
+        case .codex, .openai, .anthropic, .fx, .grok, .antigravity:
             return defaultAPIRefreshInterval
         case .chatgpt, .claude, .copilot, .openCode, .pi, .sarvamCode, .zed, .manual:
             return 0
         }
     }
 
-    private static func previousSnapshots(for account: AccountConfig, previousByID: [String: AccountSnapshot],
-                                          cursorLogin: CursorAuth.Login? = nil) -> [AccountSnapshot]? {
+    private static func previousSnapshots(for account: AccountConfig, previousByID: [String: AccountSnapshot]) -> [AccountSnapshot]? {
         switch account.provider {
         case .claudeCode:
             let snapshots = previousByID.values
@@ -394,11 +369,6 @@ enum UsageFetcher {
                 .filter { !$0.isLoadingPlaceholder }
                 .sorted { $0.id < $1.id }
             return snapshots.isEmpty ? nil : snapshots
-        case .cursor:
-            guard let cursorLogin, let snapshot = CursorUsageClient.verifiedPrevious(previousByID[account.id], login: cursorLogin) else {
-                return nil
-            }
-            return [snapshot]
         default:
             guard let snapshot = previousByID[account.id], !snapshot.isLoadingPlaceholder else {
                 return nil
