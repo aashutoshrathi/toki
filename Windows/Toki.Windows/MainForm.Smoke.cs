@@ -176,7 +176,7 @@ internal sealed partial class MainForm {
                 new AgentAttention("permission", "Allow Bash?", "npm test", Array.Empty<AttentionQuestion>()))
         ];
         RenderWaitingAgents();
-        Require(_waitingMenuItem.Visible && _waitingMenuItem.Text == "1 agent waiting", "A waiting agent must surface in the tray menu.");
+        Require(_waitingMenuItem.Available && _waitingMenuItem.Text == "1 agent waiting", "A waiting agent must surface in the tray menu.");
         Require(_scanStatus.Text.Contains("1 agent waiting for input", StringComparison.Ordinal), "A waiting agent must surface in Conversations.");
         _settings = _settings with { NotificationsEnabled = false };
         DeliverAttentionNotifications(_waitingAgents);
@@ -186,7 +186,7 @@ internal sealed partial class MainForm {
             "Waiting alerts must not leak conversation titles.");
         _waitingAgents = [];
         RenderWaitingAgents();
-        Require(!_waitingMenuItem.Visible, "The waiting menu item must hide when nothing is waiting.");
+        Require(!_waitingMenuItem.Available, "The waiting menu item must hide when nothing is waiting.");
     }
 
     private void VerifyResetCredits() {

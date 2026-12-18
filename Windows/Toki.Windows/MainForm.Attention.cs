@@ -63,7 +63,8 @@ internal sealed partial class MainForm {
 
     private void RenderWaitingAgents() {
         var count = _waitingAgents.Count;
-        _waitingMenuItem.Visible = count > 0;
+        // Available, not Visible: a ToolStripItem reports Visible only while its menu is open.
+        _waitingMenuItem.Available = count > 0;
         _waitingMenuItem.Text = count == 1 ? "1 agent waiting" : $"{count} agents waiting";
         RenderSessionList();
     }

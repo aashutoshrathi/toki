@@ -157,7 +157,7 @@ internal sealed partial class MainForm : Form {
         quitMenuItem.Click += (_, _) => ExitApplication();
 
         _trayMenu = new ContextMenuStrip();
-        _waitingMenuItem = new ToolStripMenuItem("Agents waiting") { Visible = false };
+        _waitingMenuItem = new ToolStripMenuItem("Agents waiting") { Available = false };
         _waitingMenuItem.Click += (_, _) => {
             ShowDashboard();
             if (_workspaceTabs is not null) {
