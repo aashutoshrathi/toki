@@ -97,7 +97,21 @@ struct AccountGroupCard: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.red)
             }
+
+            // Hides or restores every account in the group at once. The list filters before
+            // grouping, so a group is always all-visible or all-hidden and this never has to
+            // guess which half the user meant; single accounts toggle from their own card
+            // inside the expanded group.
+            HideCardButton(isHidden: isHiddenGroup, subject: "\(provider.displayName) accounts", isHovered: isHovered) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    store.setAccountsHidden(snapshots.map(\.id), hidden: !isHiddenGroup)
+                }
+            }
         }
+    }
+
+    private var isHiddenGroup: Bool {
+        snapshots.allSatisfy { store.preferences.isAccountHidden($0.id) }
     }
 
     private var lowestPercentLeft: Int? {

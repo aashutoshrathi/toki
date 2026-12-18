@@ -47,6 +47,10 @@ The scale runs through 64 interpolated shades. Adjacent shades are deliberately 
 
 Days Toki could not read are distinguished from days with no activity. The first is a failure and says so; the second says "No usage".
 
+The Analytics tab leads with spend (today, this week, this month, all time, with an updated/refreshing indicator in the header), then quota remaining per account, tightest first, with a remaining-quota history chart whose 24h / 7d / 30d / All range is remembered between visits. Hidden accounts are omitted from the per-account rows and the quota chart, as in the Accounts list; aggregate spend totals still cover every provider. The daily-usage heatmap sits below both.
+
+The Analytics tab as a whole is stale-while-revalidate: spend totals, the heatmap and the quota-history chart render from the last computed values the moment the tab opens, and refresh behind them. Local spend stores are rescanned at most once a minute (a newly detected local provider forces a refresh). A scan that reads nothing leaves the previous totals in place rather than blanking the tab, a provider whose store cannot be read keeps its last good totals in the aggregate, and neither failure is stamped fresh, so the next tab open retries.
+
 ## Desktop widgets
 
 Two macOS WidgetKit widgets, each in small and medium sizes, live on the desktop or in Notification Center:
@@ -60,6 +64,10 @@ Toki writes a compact, privacy-safe snapshot (provider labels and percentages on
 
 On by default. The same provider-colored rings render inside the Accounts panel, showing remaining percentage at a glance and revealing the provider and live percentage on hover. Hide them with the button on the panel or the toggle in Settings. The standalone macOS widget above is enabled independently through the system widget gallery.
 
+## Hidden account cards
+
+Every account card in the Accounts list has a small eye button in its header. Hiding a card folds it under a **Hidden (n)** chevron at the bottom of the list; expanding that section shows the hidden cards, each with an eye button to bring it back. A provider with several accounts hides per account from each sub-card, or all at once from the group header, and hidden accounts also leave the quota rings. The choice persists across relaunch. Hiding is display only: the account keeps refreshing, keeps any menu-bar pin, and still sends notifications.
+
 ## Provider outages
 
 When a provider reports trouble on its own status page, the account card says so: a coloured dot on the account logo, and, once the card is open, a line naming what is down with a link to the page. A provider that is operational shows nothing.
@@ -70,13 +78,17 @@ Toki reads the public Statuspage summaries that Claude, OpenAI, and GitHub publi
 
 Off by default, notched Macs only. Puts the readout at the display notch instead of the menu bar, in one of three resting positions — hanging below, sideways beside it, or spread around both sides — expanding on hover. Clicking opens the popover anchored to the pill, so it appears on the side you actually clicked.
 
+The notch and rail do not yet change state when an agent starts waiting, and there is no mini-notch resting state; both are tracked in [#150](https://github.com/aashutoshrathi/toki/issues/150). The waiting-agent signal that shipped in 3.4.10 is the native notification described below.
+
 ## Insights
 
 A single card on the overview. On macOS 26+ with Apple Intelligence available it generates a natural-language summary with suggestions, marked by a purple sparkle. On older systems it shows the same deterministic recommendation with a lightbulb. Steer the prompt with `aiInstructions`, or the Settings page for custom instructions, which takes priority over the default tone and format. The whole card can be hidden from Settings, which also stops its background generation.
 
 ## Notifications and session mode
 
-Native low-quota and session warnings with cooldowns and a DND mode. DND suppresses delivery but still records events, so you can audit what would have fired — the Events tab shows this.
+Native notifications for low quota, session warnings, and an agent starting to wait on you. A waiting-agent notification carries the agent's question or permission prompt as its body, fires once per waiting episode (not on every scan, and not silenced by the quota-notification cooldown), and clicking it lands on that agent's terminal or app — or on the Agents tab if the agent has already gone. Agents already waiting when Toki launches do not notify; their next episode does. Detection takes up to about a minute: agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, and a session must sit quiet for 10 seconds before it counts as blocked rather than busy.
+
+Quota and session warnings keep their cooldowns. DND suppresses delivery of all of these but still records events, so you can audit what would have fired — the Events tab shows this.
 
 Session mode records starting quota for visible accounts, then shows a banner with a live stopwatch and per-account burn, logging warnings when quota drops sharply or crosses your threshold. Its toggle sits next to refresh in the header.
 

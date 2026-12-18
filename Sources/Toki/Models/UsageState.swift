@@ -246,6 +246,33 @@ struct AppPreferences: Codable, Equatable {
     var menuBarAccounts: [String: String] = [:]
     var quotaDisplayWindows: [String: String] = [:]
     var menuBarQuotaWindows: [String: String] = [:]
+    /// Account snapshot ids whose cards are hidden in the Accounts list, in the order they
+    /// were hidden. Keyed by snapshot id - the config account id, or the claude-swap record
+    /// id for a fanned-out Claude account - so hiding one of several accounts of a provider
+    /// leaves its siblings visible, and renaming an alias does not unhide it. Display only:
+    /// hidden accounts keep refreshing, keep their menu-bar pins, and still notify. An id
+    /// whose account no longer exists is inert; if the account comes back it is hidden again,
+    /// which is what the user asked for when they hid it.
+    var hiddenAccountIDs: [String] = []
+
+    func isAccountHidden(_ id: String) -> Bool {
+        hiddenAccountIDs.contains(id)
+    }
+
+    mutating func setAccountHidden(_ id: String, hidden: Bool) {
+        setAccountsHidden([id], hidden: hidden)
+    }
+
+    mutating func setAccountsHidden(_ ids: [String], hidden: Bool) {
+        if hidden {
+            for id in ids where !id.isEmpty && !hiddenAccountIDs.contains(id) {
+                hiddenAccountIDs.append(id)
+            }
+        } else {
+            let removing = Set(ids)
+            hiddenAccountIDs.removeAll { removing.contains($0) }
+        }
+    }
     // 30 days by default so the usage heatmap can fill its full window; it renders
     // min(30, retention), so a shorter retention silently shortens the chart.
     var historyRetentionDays = 30
@@ -291,6 +318,7 @@ struct AppPreferences: Codable, Equatable {
         case menuBarAccounts
         case quotaDisplayWindows
         case menuBarQuotaWindows
+        case hiddenAccountIDs
         case historyRetentionDays
         case sessionWarningThreshold
         case autoResetEnabled
@@ -347,6 +375,15 @@ struct AppPreferences: Codable, Equatable {
         menuBarAccounts = try container.decodeIfPresent([String: String].self, forKey: .menuBarAccounts) ?? [:]
         quotaDisplayWindows = try container.decodeIfPresent([String: String].self, forKey: .quotaDisplayWindows) ?? [:]
         menuBarQuotaWindows = try container.decodeIfPresent([String: String].self, forKey: .menuBarQuotaWindows) ?? [:]
+        // Missing in state files from before hideable cards: nothing hidden. Duplicates and
+        // empty ids are dropped rather than trusted, so a hand-edited file cannot make the
+        // Hidden count disagree with the cards actually shown under it.
+        hiddenAccountIDs = try container.decodeIfPresent([String].self, forKey: .hiddenAccountIDs)
+            .map { ids in
+                var seen: Set<String> = []
+                return ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+            }
+            ?? []
         historyRetentionDays = try container.decodeIfPresent(Int.self, forKey: .historyRetentionDays) ?? defaults.historyRetentionDays
         sessionWarningThreshold = try container.decodeIfPresent(Double.self, forKey: .sessionWarningThreshold) ?? defaults.sessionWarningThreshold
         autoResetEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoResetEnabled) ?? defaults.autoResetEnabled
@@ -373,6 +410,22 @@ enum TokiEventKind: String, Codable {
     case refresh
     case reset
     case serviceStatus
+    case agentAttention
+    /// A kind written by a newer build that this one does not know. Decoding it as a
+    /// fallback instead of throwing keeps one future event from invalidating the whole
+    /// state file - history, preferences and all - on a downgrade. The original raw value
+    /// is not preserved; the event's title and detail still say what happened.
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let rawValue = try decoder.singleValueContainer().decode(String.self)
+        self = TokiEventKind(rawValue: rawValue) ?? .unknown
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
 }
 
 struct TokiEvent: Codable, Identifiable, Hashable {

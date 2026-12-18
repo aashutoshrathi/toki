@@ -24,6 +24,17 @@ struct ResetRedeemOutcome: Sendable {
 }
 
 extension UsageStore {
+    /// Hides or restores account cards in the Accounts list. Display only: tracking,
+    /// menu-bar pins and notifications are untouched, so a pinned provider stays in the
+    /// menu bar even while its card is folded away - unpinning is Settings' job, and
+    /// silently changing it from a card button would be the surprising behaviour.
+    func setAccountsHidden(_ ids: [String], hidden: Bool) {
+        var next = preferences
+        next.setAccountsHidden(ids, hidden: hidden)
+        guard next != preferences else { return }
+        updatePreferences(next)
+    }
+
     func planResetRedeem(accountID: String, creditID: String?, selectNext: Bool) -> Result<ResetRedeemPlan, CLICommandFailure> {
         guard let snapshot = snapshots.first(where: { $0.id == accountID }) else {
             return .failure(CLICommandFailure(
@@ -481,12 +492,14 @@ extension UsageStore {
         guard let nextCheck else {
             return
         }
-        expiringResetTimer = Timer.scheduledTimer(withTimeInterval: nextCheck.timeIntervalSince(date), repeats: false) { [weak self] _ in
+        let scheduled = Timer.scheduledTimer(withTimeInterval: nextCheck.timeIntervalSince(date), repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.autoRedeemResets(in: self.snapshots, at: Date())
             }
         }
+        scheduled.tolerance = min(10, TimerCoalescing.tolerance(forInterval: nextCheck.timeIntervalSince(date)))
+        expiringResetTimer = scheduled
     }
 
     private func resetCapableAccount(for snapshot: AccountSnapshot) -> AccountConfig? {

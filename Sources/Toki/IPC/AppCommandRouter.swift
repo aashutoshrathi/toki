@@ -306,6 +306,11 @@ final class AppCommandRouter {
             if p["refresh"]?.boolValue == true {
                 let scanned = await ActiveAgentScanner.scan()
                 store.activeAgents = scanned
+                // The tracker, not the published array, is what knows whether a waiting
+                // episode has been announced, so a CLI-triggered scan has to feed it too.
+                // Otherwise the next timer scan compares against a set that skipped this
+                // scan and either repeats an announcement or misses the next episode.
+                store.notifyNewlyWaitingAgents(in: scanned)
             }
             let agents = store.activeAgents
                 .filter { providerFilter == nil || $0.provider == providerFilter }

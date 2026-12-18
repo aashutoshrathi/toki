@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 3.4.9" src="https://img.shields.io/badge/version-3.4.9-2f80ed">
+  <img alt="Version 3.4.10" src="https://img.shields.io/badge/version-3.4.10-2f80ed">
   <img alt="Downloads" src="https://img.shields.io/github/downloads/aashutoshrathi/toki/total">
   <img alt="Stars" src="https://img.shields.io/github/stars/aashutoshrathi/toki">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111">
@@ -43,15 +43,17 @@ If you move between Claude Code, Codex, Grok Build, and half a dozen others duri
 
 Also: on-device Apple Intelligence summaries on macOS 26+, low-quota notifications with cooldowns and DND, desktop widgets, provider-colored quota rings, and an experimental notch mode.
 
-## 3.4.9 - CLI, guided setup, and Grok Build
+## 3.4.10 - Waiting-agent notifications, hidden cards, faster Analytics
 
-- **Terminal CLI and Agent Skill:** check quotas, reset credits, spend, running agents, Remote Control, and updates from the `toki` CLI, which talks to the running app over a private socket and supports deterministic `--json` output. Install the Agent Skill with `npx skills add aashutoshrathi/toki --skill toki -g`.
-- **Guided setup:** a dedicated setup window connects accounts and walks through every macOS permission, including an Accessibility guide that stays beside System Settings.
-- **Grok Build:** replaces the separate Cursor provider, carries over Cursor quota history and menu-bar pins, fixes monthly plans, and shows **Cursor Models** and **Other Models** as separate pools on supported team plans.
-- **Remote Control and update security:** Terminal.app tabs are read-only unless the agent runs in tmux, concurrent connections and stalled requests are bounded, Local Network mode warns about unencrypted HTTP, and developer-signed builds require a readable publisher signing requirement before updating.
-- **Automatic updates:** on by default now, while respecting an existing choice. Change it in **Settings → Updates**.
+- **Waiting-agent notifications:** a native macOS notification fires when an agent parks on a question or a permission prompt, with the agent's own words as the body. Click it to land on that agent's terminal or app, or on the Agents tab if it has already gone.
+- **One notification per episode:** an agent that stays blocked does not repeat, and a second agent blocking minutes later is not silenced by the quota-notification cooldown. DND and the notifications toggle still apply, and every announcement is recorded in Events.
+- **Honest latency:** agents are scanned every 15 seconds while the Agents panel is open or Remote Control is running and every 60 seconds otherwise, so expect up to about a minute between an agent stopping and the notification arriving. Agents already waiting when Toki launches do not notify; their next episode does.
+- **Hide the cards you don't look at:** every account card has an eye button that folds it under a **Hidden** chevron at the bottom of the Accounts list. Multi-account providers hide per account or all at once from the group header, and the choice survives relaunch. Hiding is display only: the account keeps refreshing, keeps its menu-bar pin, and still notifies.
+- **Analytics leads with the answers:** spend comes first, then quota remaining with the tightest account on top, and the daily-usage heatmap moves last. The spend header says when totals last updated (or that a refresh is running), the quota range is remembered between visits, and hidden accounts stay out of the per-account rows and the quota chart.
+- **Faster Analytics:** spend totals for Pi, OpenCode, Sarvam Code and fx render immediately from a cache and refresh behind you, so switching to Analytics no longer flashes a placeholder or rescans the local stores. The quota-history chart and heatmap no longer recompute on every render.
+- **Cheaper at idle:** background timers now carry slack so macOS can batch wakeups, each agent scan queries the OpenCode, Grok, Zed and fx session stores once instead of once per field, unchanged Remote Control snapshots are no longer re-sent, and the parsed-session caches are bounded instead of growing for the life of the app. What Toki shows and its scan intervals are unchanged.
 
-See the [full 3.4.9 changelog](CHANGELOG.md#349---2026-12-13) for details.
+See the [full 3.4.10 changelog](CHANGELOG.md#3410---2026-12-17) for details.
 
 ## Supported tools
 

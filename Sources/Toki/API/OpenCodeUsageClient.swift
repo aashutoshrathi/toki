@@ -285,4 +285,15 @@ struct OpenCodeUsageClient {
         return (out?.isEmpty ?? true) ? nil : out
     }
 
+    // One row of several columns, unit-separated, in a single sqlite3 process.
+    // Unlike queryValue this returns the row even when every column is empty,
+    // because the caller distinguishes "no session" from "query failed" by
+    // field, and an all-empty row is the former.
+    static func queryRow(_ sql: String) -> String? {
+        let db = databasePath()
+        guard FileManager.default.fileExists(atPath: db) else { return nil }
+        return Shell.output("/usr/bin/sqlite3", ["-readonly", "-separator", "\u{1f}", db, sql])?
+            .trimmingCharacters(in: .newlines)
+    }
+
 }

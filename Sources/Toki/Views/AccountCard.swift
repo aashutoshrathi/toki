@@ -164,6 +164,12 @@ struct AccountCard: View {
 
                 collapsedSummary
 
+                HideCardButton(isHidden: isHiddenCard, subject: displayedAccountIdentifier, isHovered: isHovered) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        store.setAccountsHidden([snapshot.id], hidden: !isHiddenCard)
+                    }
+                }
+
                 if let switchTarget = snapshot.switchTarget {
                     VStack(alignment: .trailing, spacing: 4) {
                         if snapshot.isError {
@@ -447,6 +453,10 @@ struct AccountCard: View {
         } message: { group in
             Text(unredeemableAlertMessage(for: group))
         }
+    }
+
+    private var isHiddenCard: Bool {
+        store.preferences.isAccountHidden(snapshot.id)
     }
 
     private var rowBackground: Color {
