@@ -12,6 +12,9 @@ internal sealed class RemoteCompanion : IDisposable {
     internal string? Token { get; private set; }
     internal string? PairingCode { get; private set; }
     internal string Devices { get; private set; } = "[]";
+    private string? _lastAgents;
+    private string? _lastUsage;
+    private DateTimeOffset _lastPublishAt;
 
     internal void Start(string access) {
         if (Running) {
@@ -73,9 +76,9 @@ internal sealed class RemoteCompanion : IDisposable {
     }
 
     internal void Publish(IReadOnlyList<ProviderSnapshot> snapshots, IReadOnlyList<LocalSession> sessions, bool shareTranscripts) {
-        Send(new { agents = shareTranscripts ? sessions.Select(s => new { pid = s.Id, provider = s.Provider, title = s.Title, session = s.Path, process = false }).ToArray() : [] });
+        var agents = JsonSerializer.Serialize(new { agents = shareTranscripts ? sessions.Select(s => new { pid = s.Id, provider = s.Provider, title = s.Title, session = s.Path, process = false }).ToArray() : [] });
         var now = DateTimeOffset.UtcNow;
-        Send(new { usage = snapshots.Select(s => {
+        var usage = JsonSerializer.Serialize(new { usage = snapshots.Select(s => {
             var valid = s.Error is null && now - s.CheckedAt <= TimeSpan.FromMinutes(2);
             return new {
                 id = s.Id, name = s.Name, provider = s.Id == "claude-code" ? "claudeCode" : "codex",
@@ -84,16 +87,27 @@ internal sealed class RemoteCompanion : IDisposable {
                 windows = valid ? s.Windows.Select(w => new { label = w.Label, left = w.RemainingPercent, reset = w.ResetsAt?.ToLocalTime().ToString("g") }).ToArray() : []
             };
         }).ToArray() });
+        // The server drops an agent snapshot after 90 seconds, so unchanged payloads still refresh.
+        var refresh = now - _lastPublishAt >= TimeSpan.FromSeconds(60);
+        if (refresh || agents != _lastAgents) {
+            SendRaw(agents);
+            _lastAgents = agents;
+        }
+        if (refresh || usage != _lastUsage) {
+            SendRaw(usage);
+            _lastUsage = usage;
+        }
+        _lastPublishAt = now;
     }
 
-    internal void Revoke(string id) => Send(new { revoke = id });
+    internal void Revoke(string id) => SendRaw(JsonSerializer.Serialize(new { revoke = id }));
 
-    private void Send(object message) {
+    private void SendRaw(string json) {
         if (!Running) {
             return;
         }
         try {
-            _process!.StandardInput.WriteLine(JsonSerializer.Serialize(message));
+            _process!.StandardInput.WriteLine(json);
             _process.StandardInput.Flush();
         } catch (Exception ex) when (ex is IOException or InvalidOperationException) {
             Stop();
@@ -107,6 +121,9 @@ internal sealed class RemoteCompanion : IDisposable {
         Token = null;
         PairingCode = null;
         Devices = "[]";
+        _lastAgents = null;
+        _lastUsage = null;
+        _lastPublishAt = default;
         if (process is not null) {
             try {
                 if (!process.HasExited) {

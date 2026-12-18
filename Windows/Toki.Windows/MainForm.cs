@@ -25,6 +25,7 @@ internal sealed partial class MainForm : Form {
     private readonly ToolStripMenuItem _showMenuItem;
     private readonly ToolStripMenuItem _refreshMenuItem;
     private readonly ToolStripMenuItem _doNotDisturbMenuItem;
+    private readonly ToolStripMenuItem _waitingMenuItem;
     private readonly System.Windows.Forms.Timer _refreshTimer;
     private readonly TableLayoutPanel _cardsPanel;
     private readonly Label _statusLabel;
@@ -61,7 +62,7 @@ internal sealed partial class MainForm : Form {
         MinimumSize = new Size(680, 440);
         Name = "TokiMainForm";
         StartPosition = FormStartPosition.CenterScreen;
-        Text = "Toki - Windows Preview 4.0.0-preview.11";
+        Text = "Toki - Windows Preview 4.0.0-preview.12";
 
         _brandIcon = BrandIcon.Load();
         _brandImage = _brandIcon.ToBitmap();
@@ -156,10 +157,18 @@ internal sealed partial class MainForm : Form {
         quitMenuItem.Click += (_, _) => ExitApplication();
 
         _trayMenu = new ContextMenuStrip();
+        _waitingMenuItem = new ToolStripMenuItem("Agents waiting") { Visible = false };
+        _waitingMenuItem.Click += (_, _) => {
+            ShowDashboard();
+            if (_workspaceTabs is not null) {
+                _workspaceTabs.SelectedIndex = 2;
+            }
+        };
         var usageMenuItem = new ToolStripMenuItem("Show usage");
         usageMenuItem.Click += (_, _) => ShowFlyout();
         var settingsMenuItem = new ToolStripMenuItem("Settings");
         settingsMenuItem.Click += SettingsButton_Click;
+        _trayMenu.Items.Add(_waitingMenuItem);
         _trayMenu.Items.Add(usageMenuItem);
         _trayMenu.Items.Add(_showMenuItem);
         _trayMenu.Items.Add(settingsMenuItem);
@@ -251,6 +260,7 @@ internal sealed partial class MainForm : Form {
         _workspaceTimer.Start();
         _ = ScanSessionsAsync();
         _refreshTimer.Start();
+        StartAttention();
         _ = RefreshUsageAsync();
     }
 
@@ -296,6 +306,7 @@ internal sealed partial class MainForm : Form {
             _openSettings?.Dispose();
             _smokeSettings?.Dispose();
             _workspaceTimer.Dispose();
+            _attentionTimer.Dispose();
             _remote.Dispose();
             _refreshTimer.Dispose();
             _smokeTimer?.Dispose();
@@ -659,6 +670,9 @@ internal sealed partial class MainForm : Form {
         }
         Activate();
         UpdateShowMenuText();
+        if (_workspaceTabs?.SelectedIndex == 2) {
+            _ = ScanSessionsAsync();
+        }
     }
 
     private void HideDashboard() {
@@ -678,6 +692,7 @@ internal sealed partial class MainForm : Form {
         _exitRequested = true;
         Enabled = false;
         _workspaceTimer.Stop();
+        _attentionTimer.Stop();
         _remote.Stop();
         _refreshTimer.Stop();
         _smokeTimer?.Stop();

@@ -170,6 +170,23 @@ internal sealed partial class MainForm {
         Require(_latestSnapshots.Single().Detail == "private@example.test", "Privacy must preserve the original provider data.");
         using var settings = new SettingsDialog(new AppSettings(ClaudeConfigDirectory: @"C:\private", HideSensitiveInfo: true), false);
         Require(Descendants(settings).OfType<TextBox>().All(t => t.UseSystemPasswordChar), "Private settings paths must be masked.");
+
+        _waitingAgents = [
+            new WaitingAgent("session:claude:1", "claude", "Private launch plan",
+                new AgentAttention("permission", "Allow Bash?", "npm test", Array.Empty<AttentionQuestion>()))
+        ];
+        RenderWaitingAgents();
+        Require(_waitingMenuItem.Visible && _waitingMenuItem.Text == "1 agent waiting", "A waiting agent must surface in the tray menu.");
+        Require(_scanStatus.Text.Contains("1 agent waiting for input", StringComparison.Ordinal), "A waiting agent must surface in Conversations.");
+        _settings = _settings with { NotificationsEnabled = false };
+        DeliverAttentionNotifications(_waitingAgents);
+        Require(_activity.Events.Any(entry => entry.Category == "Waiting" && entry.Detail.Contains("An agent is waiting", StringComparison.Ordinal)),
+            "Waiting alerts must mask conversation titles under privacy.");
+        Require(!_activity.Events.Any(entry => entry.Detail.Contains("Private launch plan", StringComparison.Ordinal)),
+            "Waiting alerts must not leak conversation titles.");
+        _waitingAgents = [];
+        RenderWaitingAgents();
+        Require(!_waitingMenuItem.Visible, "The waiting menu item must hide when nothing is waiting.");
     }
 
     private void VerifyResetCredits() {

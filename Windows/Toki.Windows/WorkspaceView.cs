@@ -8,6 +8,9 @@ internal sealed class WorkspaceView : UserControl {
     private readonly List<Button> _buttons = [];
     private int _selectedIndex;
 
+    /// <summary>Raised after the visible page changes, so a page can refresh only when shown.</summary>
+    internal event Action<int>? SelectionChanged;
+
     internal WorkspaceView() {
         AutoScaleMode = AutoScaleMode.Inherit;
         DoubleBuffered = true;
@@ -89,6 +92,7 @@ internal sealed class WorkspaceView : UserControl {
             }
             _pages[value].BringToFront();
             ResumeLayout(true);
+            SelectionChanged?.Invoke(value);
         }
     }
 

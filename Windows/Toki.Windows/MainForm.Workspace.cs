@@ -31,6 +31,12 @@ internal sealed partial class MainForm {
     private WorkspaceView CreateWorkspace() {
         var tabs = new WorkspaceView { Name = "WorkspaceTabs" };
         _workspaceTabs = tabs;
+        tabs.SelectionChanged += index => {
+            // History is only read while someone is looking at it or sharing it.
+            if (index == 2) {
+                _ = ScanSessionsAsync();
+            }
+        };
         tabs.AddPage("Overview", "Usage overview", "Your remaining quota, across providers.").Controls.Add(_cardsPanel);
         var activity = tabs.AddPage("Activity", "Session & Events", "Track a coding session and see recent changes.");
         var layout = VerticalLayout(3, 2);
@@ -88,10 +94,16 @@ internal sealed partial class MainForm {
         sessions.Controls.Add(sessionLayout);
         tabs.AddPage("Remote viewing", "Connect your phone", "Read your quota and conversations from another device.").Controls.Add(CreateRemotePanel());
         _workspaceTimer.Tick += async (_, _) => {
-            RenderActivity();
-            await ScanSessionsAsync();
-            PublishRemote();
-            RenderRemote();
+            if (Visible) {
+                RenderActivity();
+            }
+            if (SessionsNeeded()) {
+                await ScanSessionsAsync();
+            }
+            if (_remote.Running) {
+                PublishRemote();
+                RenderRemote();
+            }
         };
         _remote.Output += _ => DispatchRemote(RenderRemote);
         _remote.Stopped += () => DispatchRemote(() => {
@@ -313,7 +325,13 @@ internal sealed partial class MainForm {
     private void RenderSessionList() {
         var provider = _sessionProvider.SelectedIndex switch { 1 => "claude", 2 => "codex", _ => null };
         var visible = SessionFilter.Apply(_sessions, provider, _settings.HideSensitiveInfo ? "" : _sessionSearch.Text);
-        _scanStatus.Text = $"{visible.Count} of {_sessions.Count} recent conversations (not live agents). Refreshes every 15 seconds."
+        var waiting = _waitingAgents.Count switch {
+            0 => "",
+            1 => " 1 agent waiting for input.",
+            _ => $" {_waitingAgents.Count} agents waiting for input."
+        };
+        _scanStatus.Text = $"{visible.Count} of {_sessions.Count} recent conversations. Refreshes every 15 seconds."
+            + waiting
             + (_settings.HideSensitiveInfo ? " Reveal sensitive info to search." : "")
             + (_scanIncomplete ? " Some history was unreadable or exceeded scan limits." : "");
         _sessionList.BeginUpdate();
@@ -326,6 +344,9 @@ internal sealed partial class MainForm {
     }
 
     private void PublishRemote() => _remote.Publish(_latestSnapshots, _sessions, _shareTranscripts.Checked);
+
+    /// <summary>History is only read while the Conversations page is open or Remote Control is sharing it.</summary>
+    private bool SessionsNeeded() => _remote.Running || (Visible && _workspaceTabs?.SelectedIndex == 2);
 
     private void RenderActivity() {
         _sessionSummary.Text = _activity.Describe(_latestSnapshots, DateTimeOffset.UtcNow);

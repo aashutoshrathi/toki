@@ -19,12 +19,13 @@ The preview is for testers who run Claude Code and Codex on Windows. It is not f
 - Closing the dashboard hides it to the tray. Quit exits the app.
 - Session timer and quota burn, with an in-memory Events view (latest 200 events).
 - Recent Claude/Codex conversations from local session history.
+- Waiting-agent alerts: a notification when a running Claude Code or Codex session parks on a permission prompt or a question.
 - Optional read-only phone access to quotas and transcripts, with pairing and device revocation.
 
 ## Not in this preview
 
-- Remote replies, terminal mirroring, and agent control.
-- Live-process detection and waiting-for-input alerts. The session list shows recent history, not proof an agent is running.
+- Remote replies, terminal mirroring, and agent control. Waiting alerts are read-only, so approving still happens in the CLI.
+- Per-process session matching. Alerts combine the provider CLI process with recent session files, so a CLI installed through npm (which runs as `node`) is not detected.
 - Multiple accounts.
 - Widgets.
 - WSL support.
@@ -46,8 +47,8 @@ There is no released Windows installer. Get a build from GitHub Actions:
 1. Sign in to GitHub.
 2. Open the **Actions** tab, then the **Windows preview** workflow.
 3. Open the latest run for `release/v4.0.0`, or a run for your pull request.
-4. Download the `toki-windows-preview-4.0.0-preview.11-win-x64` artifact.
-5. Unzip the artifact, then unzip `Toki-windows-preview-4.0.0-preview.11-win-x64.zip`.
+4. Download the `toki-windows-preview-4.0.0-preview.12-win-x64` artifact.
+5. Unzip the artifact, then unzip `Toki-windows-preview-4.0.0-preview.12-win-x64.zip`.
 6. If an older Toki is running, choose **Quit Toki** from its tray menu first. Keep the new extracted files together, then run `Toki.exe`. The compact usage panel opens; the full dashboard stays closed.
 
 The build is unsigned. Windows SmartScreen may show **Windows protected your PC**. Click **More info**, then **Run anyway**. Do not turn off SmartScreen or Defender. If your organization blocks unsigned apps, ask IT or build from source.
@@ -64,17 +65,25 @@ The dashboard sidebar has four sections: **Overview**, **Activity**, **Conversat
 
 ## Privacy and launch at sign-in
 
-Choose **Hide sensitive info** in the tray menu or Settings before screen sharing. It masks account descriptions, provider error details, conversation titles, Events details, Settings paths, the connection link and pairing code, and paired-device names on this PC. Quotas remain visible. The choice persists across restarts. Search is cleared and disabled while privacy is on. It does not change what an already-paired phone can read: use the phone's privacy toggle or stop sharing for that.
+Choose **Hide sensitive info** in the tray menu or Settings before screen sharing. It masks account descriptions, provider error details, conversation titles, Events details, Settings paths, the connection link and pairing code, and paired-device names on this PC. Waiting alerts keep the conversation title out of both the notification and Events. Quotas remain visible. The choice persists across restarts. Search is cleared and disabled while privacy is on. It does not change what an already-paired phone can read: use the phone's privacy toggle or stop sharing for that.
 
 In Settings, enable **Launch at Windows sign-in (tray only)** to register this portable copy for your current Windows user. Sign-in launches the tray icon without opening the dashboard or compact panel; remote sharing stays off. Normal manual launches still open the compact panel. Windows **Settings > Apps > Startup** can disable this registration independently. Keep the extracted folder in a permanent location. After moving or replacing it, open the new copy and save Settings with launch at sign-in enabled to update the path. To remove the registration, uncheck it and save before deleting Toki.
+
+## Waiting-agent alerts
+
+Toki notifies you when a running Claude Code or Codex session stops on a permission prompt or a question. The alert names the conversation and quotes the agent's own prompt, and the tray menu shows an **N agents waiting** entry while anything is blocked. One alert fires per waiting episode: an agent that stays blocked does not repeat, and a second agent blocking later is not silenced by the quota cooldown. DND and the notifications toggle still apply, and every alert is recorded in Events.
+
+Detection is not instant. Toki checks every 15 seconds, and a session has to sit quiet for 10 seconds before it counts as blocked rather than busy, so expect up to about half a minute between an agent stopping and the alert arriving. Agents already waiting when Toki starts do not alert; the next episode does.
+
+Alerts need the provider CLI process to be running and the session file to have been written in the last 10 minutes, so an abandoned conversation stops alerting. A CLI installed through npm runs as `node`, which Toki cannot tell apart from other Node processes, so those installs do not alert.
 
 ## Sessions and Events
 
 Open Dashboard > **Activity**. **Start session** records the current fresh quota readings. The summary shows elapsed minutes and percentage points used. A quota reset or unavailable reading is not treated as burn. **End session** records a summary. Tracking and the latest 200 events stay in memory and reset when Toki exits. **Clear events** clears the event list.
 
-Provider failures/recovery and low-quota warnings appear in Events. DND suppresses the notification but still records the warning. Events do not contain conversation titles, paths, prompts, or credentials.
+Provider failures/recovery, low-quota warnings and waiting-agent alerts appear in Events. DND suppresses the notification but still records the warning. Events do not contain file paths or credentials. Waiting alerts quote the agent's own prompt; privacy mode replaces both the conversation title and that prompt.
 
-**Conversations** reads up to 32 Claude/Codex conversation files, refreshed every 15 seconds. These are recent conversations, not a live-agent list. Scans are bounded to 6,000 filesystem entries and skip symlinks/junctions and files larger than 16 MiB. The view reports incomplete scans. Settings and `CLAUDE_CONFIG_DIR` / `CODEX_HOME` select the roots. A file still being written is read without locking the CLI out.
+**Conversations** reads up to 32 Claude/Codex conversation files, refreshed every 15 seconds while the page is open or Remote Control is sharing. These are recent conversations, not a live-agent list; waiting alerts combine the same files with a running CLI process. Scans are bounded to 6,000 filesystem entries and skip symlinks/junctions and files larger than 16 MiB. The view reports incomplete scans. Settings and `CLAUDE_CONFIG_DIR` / `CODEX_HOME` select the roots. A file still being written is read without locking the CLI out.
 
 Search recent conversations by title or project path and filter by Claude Code or Codex. Words match together, regardless of case. Filters apply only to the recent files already discovered; they do not search full transcript contents or change the history shared with paired devices.
 
@@ -124,6 +133,7 @@ Sign in to Claude Code and Codex in a terminal before you start.
 - **Conversation filters.** Search a title or project and switch providers; only matching recent conversations should remain. Clear the search and select All providers to restore the list.
 - **Session tracking.** Start tracking, refresh quotas, then end it. Check the elapsed time, quota changes and Events summary. DND should still leave low-quota events.
 - **Recent conversations.** Use Claude/Codex, wait 15 seconds, and confirm the conversation appears. Closed conversations can remain listed; this is expected.
+- **Waiting alerts.** Ask Claude Code to run a command that needs approval, then leave it. Within about half a minute Toki should notify once, name the conversation, and show **1 agent waiting** in the tray menu. Approve it and confirm the same episode does not alert again.
 - **Remote viewing.** Pair a phone, verify quotas, then stop and enable transcript sharing. Re-pair and confirm the selected conversation's transcript. There must be no working send/upload controls.
 - **Revoke and stop.** Revoke the phone and confirm its next request fails. Stop sharing and confirm the link stops working. Restart Toki and confirm sharing is off.
 - **Quit.** Quit from the tray and check that Toki and its Python companion exit.
@@ -142,24 +152,24 @@ dotnet run --project Windows/Toki.Core.Tests -c Release
 Build the portable package:
 
 ```powershell
-pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.11 -Runtime win-x64
+pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.12 -Runtime win-x64
 ```
 
-The script writes `artifacts/windows/Toki-windows-preview-4.0.0-preview.11-win-x64.zip` and `Toki-windows-preview-4.0.0-preview.11-win-x64.zip.sha256`.
+The script writes `artifacts/windows/Toki-windows-preview-4.0.0-preview.12-win-x64.zip` and `Toki-windows-preview-4.0.0-preview.12-win-x64.zip.sha256`.
 
 Packaging downloads the pinned Python runtime from python.org and verifies its SHA256. The tester needs no separate .NET or Python install. Running the UI directly from source does not include Python; use the packaged build for Remote Control. Trimming and ReadyToRun are off, so the same publish works from macOS with the .NET 10 SDK and `EnableWindowsTargeting`.
 
 ARM64 is optional and untested:
 
 ```powershell
-pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.11 -Runtime win-arm64
+pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.12 -Runtime win-arm64
 ```
 
 ## Continuous integration
 
 `.github/workflows/windows.yml` runs on pull requests to `main` and `release/**`, on pushes to `main` and `release/**` (including `release/v4.0.0`), and on manual dispatch. It runs the core tests, publishes the self-contained `win-x64` package, starts the packaged `Toki.exe` with `--smoke-test`, runs real HTTP pairing/transcript/revocation tests against the bundled Python runtime, and uploads UI smoke images with the zip and its SHA256 file.
 
-The artifact is versioned as `toki-windows-preview-4.0.0-preview.11-win-x64`. It is a preview build, not a stable release or a public installer.
+The artifact is versioned as `toki-windows-preview-4.0.0-preview.12-win-x64`. It is a preview build, not a stable release or a public installer.
 
 The smoke test checks tray-first startup, compact-panel placement, dashboard close-to-tray, outside-click dismissal, and supported native title-bar attributes in light and dark mode before exiting with code 0. It uses fixture quotas and loopback HTTP only, with no provider credentials or provider requests. It does not validate real provider calls. Real validation needs a signed-in tester on Windows.
 
@@ -168,7 +178,7 @@ The smoke test checks tray-first startup, compact-panel placement, dashboard clo
 Compare the zip hash with the `.sha256` file:
 
 ```powershell
-Get-FileHash .\Toki-windows-preview-4.0.0-preview.11-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Toki-windows-preview-4.0.0-preview.12-win-x64.zip -Algorithm SHA256
 ```
 
 ## Limits

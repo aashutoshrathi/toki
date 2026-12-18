@@ -10,6 +10,18 @@ public sealed record SessionScan(IReadOnlyList<LocalSession> Sessions, bool Inco
 public static class SessionCatalog {
     public const long MaximumFileSize = 16 * 1024 * 1024;
 
+    /// <summary>Parsed headers are reused while a file is unchanged, so a rescan stops re-reading it.</summary>
+    private const int MaximumCachedSessions = 128;
+
+    private static readonly object CacheLock = new();
+    private static readonly Dictionary<string, CachedSession> Cache = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static void ClearCache() {
+        lock (CacheLock) {
+            Cache.Clear();
+        }
+    }
+
     public static SessionScan Scan(AppSettings settings, CancellationToken cancellationToken) {
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var claude = settings.ClaudeConfigDirectory ?? Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") ?? System.IO.Path.Combine(home, ".claude");
@@ -77,6 +89,10 @@ public static class SessionCatalog {
                     incomplete = true;
                     continue;
                 }
+                if (TryCached(file.FullName, file.Length, file.LastWriteTimeUtc, out var cached)) {
+                    sessions.Add(cached);
+                    continue;
+                }
                 using var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 var bytes = new byte[(int)Math.Min(stream.Length, 64 * 1024)];
                 var count = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
@@ -109,7 +125,9 @@ public static class SessionCatalog {
                 }
                 var label = title ?? System.IO.Path.GetFileNameWithoutExtension(file.Name);
                 label = new string(label.Where(c => !char.IsControl(c)).Take(100).ToArray());
-                sessions.Add(new LocalSession(id, provider, label, file.FullName, cwd, file.LastWriteTimeUtc));
+                var session = new LocalSession(id, provider, label, file.FullName, cwd, file.LastWriteTimeUtc);
+                Remember(file.FullName, file.Length, file.LastWriteTimeUtc, session);
+                sessions.Add(session);
             } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
                 incomplete = true;
             }
@@ -118,6 +136,29 @@ public static class SessionCatalog {
     }
 
     private static string? String(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.String ? item.GetString() : null;
+
+    private static bool TryCached(string path, long length, DateTime lastWriteUtc, out LocalSession session) {
+        lock (CacheLock) {
+            if (Cache.TryGetValue(path, out var cached) && cached.Length == length && cached.LastWriteUtc == lastWriteUtc) {
+                session = cached.Session;
+                return true;
+            }
+        }
+        session = null!;
+        return false;
+    }
+
+    private static void Remember(string path, long length, DateTime lastWriteUtc, LocalSession session) {
+        lock (CacheLock) {
+            // A plain clear keeps the cache bounded without an LRU list; a rescan refills it.
+            if (Cache.Count >= MaximumCachedSessions) {
+                Cache.Clear();
+            }
+            Cache[path] = new CachedSession(length, lastWriteUtc, session);
+        }
+    }
+
+    private sealed record CachedSession(long Length, DateTime LastWriteUtc, LocalSession Session);
 
     private static bool IsSafePath(string path) {
         for (var current = System.IO.Path.GetFullPath(path); current is not null; current = System.IO.Path.GetDirectoryName(current)) {
