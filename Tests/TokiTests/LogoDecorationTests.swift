@@ -31,6 +31,22 @@ final class LogoDecorationTests: XCTestCase {
         XCTAssertEqual(try decorations("2027-01-03 00:00"), [])
     }
 
+    func testNeighbouringBulbsTakeTurnsToDim() {
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        let next = start.addingTimeInterval(NewYearLights.twinkleInterval * 1.5)
+        let dimmed: (Date) -> [Bool] = { date in
+            (0..<4).map { NewYearLights.isBulbDimmed($0, at: date, isTwinkling: true) }
+        }
+        XCTAssertEqual(dimmed(start), [true, false, true, false])
+        XCTAssertEqual(dimmed(next), [false, true, false, true])
+    }
+
+    func testEveryBulbStaysLitWhileThePopoverIsClosed() {
+        for index in 0..<12 {
+            XCTAssertFalse(NewYearLights.isBulbDimmed(index, at: Date(), isTwinkling: false))
+        }
+    }
+
     func testTheDatesFollowTheLocalDay() throws {
         let instant = Date(timeIntervalSince1970: 1_797_965_400)
         XCTAssertEqual(LogoDecoration.active(on: instant, timeZone: kolkata), [.santaHat])

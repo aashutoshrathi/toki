@@ -98,8 +98,21 @@ struct MenuContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    @ViewBuilder
     private var functionalBar: some View {
+        functionalBarSurface
+            .overlay(alignment: .leading) {
+                LogoDecorationOverlay(
+                    decorations: store.debugMode
+                        ? LogoDecoration.allCases
+                        : LogoDecoration.active(on: Date(), timeZone: .current),
+                    isTwinkling: store.agentPopoverVisible,
+                    size: 28
+                )
+            }
+    }
+
+    @ViewBuilder
+    private var functionalBarSurface: some View {
         if #available(macOS 26, *) {
             GlassEffectContainer(spacing: 0) {
                 functionalBarContents
@@ -113,9 +126,6 @@ struct MenuContentView: View {
         HStack(alignment: .center, spacing: 7) {
             TokiLogoMark(size: 28)
                 .accessibilityHidden(true)
-                .overlay {
-                    LogoDecorationOverlay(decorations: LogoDecoration.active(on: Date(), timeZone: .current), size: 28)
-                }
 
             Text("/toki")
                 .font(.system(size: 14, weight: .semibold, design: .monospaced))

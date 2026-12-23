@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum LogoDecoration {
+enum LogoDecoration: CaseIterable {
     case newYearLights
     case santaHat
 
@@ -21,14 +21,16 @@ enum LogoDecoration {
 
 struct LogoDecorationOverlay: View {
     let decorations: [LogoDecoration]
+    let isTwinkling: Bool
     let size: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
             ForEach(decorations, id: \.self) { decoration in
                 switch decoration {
                 case .newYearLights:
-                    NewYearLights(size: size)
+                    NewYearLights(size: size, isTwinkling: isTwinkling && !reduceMotion)
                 case .santaHat:
                     SantaHat(size: size * 0.68)
                         .rotationEffect(.degrees(-20))
@@ -83,9 +85,11 @@ private struct SantaHatCone: Shape {
     }
 }
 
-private struct NewYearLights: View {
+struct NewYearLights: View {
     let size: CGFloat
+    let isTwinkling: Bool
 
+    static let twinkleInterval: TimeInterval = 0.8
     private static let bulbCount = 12
     private static let colors = [
         Color(red: 1.00, green: 0.80, blue: 0.30),
@@ -94,22 +98,37 @@ private struct NewYearLights: View {
         Color(red: 0.36, green: 0.68, blue: 1.00)
     ]
 
+    static func isBulbDimmed(_ index: Int, at date: Date, isTwinkling: Bool) -> Bool {
+        guard isTwinkling else { return false }
+        let step = Int(date.timeIntervalSinceReferenceDate / twinkleInterval)
+        return (index + step).isMultiple(of: 2)
+    }
+
     var body: some View {
+        TimelineView(.animation(minimumInterval: Self.twinkleInterval, paused: !isTwinkling)) { context in
+            lights(at: context.date)
+        }
+        .frame(width: size, height: size)
+    }
+
+    private func lights(at date: Date) -> some View {
         let wire = RoundedRectangle(cornerRadius: size * 0.286, style: .continuous)
             .path(in: CGRect(x: 0, y: 0, width: size, height: size))
 
-        ZStack {
+        return ZStack {
             wire.stroke(Color(red: 0.20, green: 0.42, blue: 0.30), lineWidth: size * 0.03)
             ForEach(0..<Self.bulbCount, id: \.self) { index in
                 let color = Self.colors[index % Self.colors.count]
                 let fraction = (CGFloat(index) + 0.5) / CGFloat(Self.bulbCount)
+                let isDimmed = Self.isBulbDimmed(index, at: date, isTwinkling: isTwinkling)
                 Circle()
                     .fill(color)
                     .frame(width: size * 0.12, height: size * 0.12)
                     .shadow(color: color.opacity(0.9), radius: size * 0.07)
+                    .opacity(isDimmed ? 0.3 : 1)
+                    .animation(.easeInOut(duration: Self.twinkleInterval * 0.6), value: isDimmed)
                     .position(wire.trimmedPath(from: 0, to: fraction).currentPoint ?? .zero)
             }
         }
-        .frame(width: size, height: size)
     }
 }
