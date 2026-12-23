@@ -125,6 +125,10 @@ Install the built-in Toki Agent Skill globally for Claude Code, Codex, Cursor, O
 npx skills add aashutoshrathi/toki --skill toki -g
 ```
 
+### Windows preview
+
+A native Windows 11 x64 preview is in progress. It is not a released installer yet. Builds come from GitHub Actions. See [Windows preview](docs/windows.md) for setup, the tester checklist, and current limits.
+
 ## Documentation
 
 | | |
