@@ -115,9 +115,10 @@ enum Shell {
         _ executable: String,
         _ arguments: [String],
         cwd: String? = nil,
+        environment: [String: String]? = nil,
         timeout: TimeInterval = 15
     ) -> String? {
-        try? run(executable, arguments, cwd: cwd, throwOnFailure: true, timeout: timeout)
+        try? run(executable, arguments, cwd: cwd, environment: environment, throwOnFailure: true, timeout: timeout)
     }
 
     // Throws LocalizedErrorMessage(failureMessage) if the process can't launch or exits non-zero.
@@ -171,6 +172,7 @@ enum Shell {
         _ executable: String,
         _ arguments: [String],
         cwd: String? = nil,
+        environment: [String: String]? = nil,
         throwOnFailure: Bool,
         timeout: TimeInterval
     ) throws -> String {
@@ -180,6 +182,9 @@ enum Shell {
         process.arguments = arguments
         if let cwd = cwd, !cwd.isEmpty {
             process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        }
+        if let environment {
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, override in override }
         }
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice

@@ -2,7 +2,7 @@ import XCTest
 @testable import Toki
 
 // OpenCode Go reports three concurrent allowances. The shape below is what the real
-// `opencode api get /api/experimental/usage/limits` prints, wrapper included.
+// `opencode api --server <url> get /api/experimental/usage/limits` prints, wrapper included.
 final class OpenCodeGoUsageTests: XCTestCase {
     private func payload(
         rolling: Any = ["percent": 37, "limited": false, "resetsAt": 1_793_878_767_000],
@@ -82,6 +82,106 @@ final class OpenCodeGoUsageTests: XCTestCase {
         XCTAssertNil(OpenCodeGoClient.parse(output: nil))
         XCTAssertNil(OpenCodeGoClient.parse(output: "not json"))
         XCTAssertNil(OpenCodeGoClient.parse(output: "{\"data\":{}}"))
+    }
+
+    private func temporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory
+    }
+
+    private func registration(_ json: String) throws -> URL {
+        let url = try temporaryDirectory().appendingPathComponent("service.json")
+        try Data(json.utf8).write(to: url)
+        return url
+    }
+
+    private let server = OpenCodeBackgroundServer(pid: 4242, url: "http://127.0.0.1:49374", password: "local-secret")
+
+    func testReadsTheServerOpenCodeRegistered() throws {
+        let url = try registration(
+            #"{"id":"srv_1","version":"2.6.7","url":"http://127.0.0.1:49374","pid":4242,"password":"local-secret"}"#
+        )
+        XCTAssertEqual(OpenCodeBackgroundServer.running(registration: url, isProcessAlive: { $0 == 4242 }), server)
+    }
+
+    func testAStoppedOrUnreadableRegistrationIsNotARunningServer() throws {
+        let stopped = try registration(#"{"url":"http://127.0.0.1:49374","pid":4242,"password":"local-secret"}"#)
+        XCTAssertNil(OpenCodeBackgroundServer.running(registration: stopped, isProcessAlive: { _ in false }))
+
+        let processGroup = try registration(#"{"url":"http://127.0.0.1:49374","pid":0}"#)
+        XCTAssertNil(OpenCodeBackgroundServer.running(registration: processGroup, isProcessAlive: { _ in true }))
+
+        let malformed = try registration("not json")
+        XCTAssertNil(OpenCodeBackgroundServer.running(registration: malformed, isProcessAlive: { _ in true }))
+
+        let missing = try temporaryDirectory().appendingPathComponent("service.json")
+        XCTAssertNil(OpenCodeBackgroundServer.running(registration: missing, isProcessAlive: { _ in true }))
+    }
+
+    func testRegistrationFollowsTheXDGStateDirectory() {
+        let home = URL(fileURLWithPath: "/Users/me")
+        XCTAssertEqual(
+            OpenCodeBackgroundServer.registrationURL(environment: [:], home: home).path,
+            "/Users/me/.local/state/opencode/service.json"
+        )
+        XCTAssertEqual(
+            OpenCodeBackgroundServer.registrationURL(environment: ["XDG_STATE_HOME": "/tmp/state"], home: home).path,
+            "/tmp/state/opencode/service.json"
+        )
+    }
+
+    func testNeverCallsTheCLIWithoutARunningServer() {
+        var cache = OpenCodeGoLimitsCache()
+        let result = cache.limits(now: Date(), runningServer: { nil }, fetch: { _ in
+            XCTFail("the CLI starts a background server when none is running")
+            return nil
+        })
+        XCTAssertNil(result)
+    }
+
+    func testFetchNamesTheRunningServerAndPassesItsPasswordOutsideTheArguments() throws {
+        let directory = try temporaryDirectory()
+        let response = directory.appendingPathComponent("response.json")
+        try JSONSerialization.data(withJSONObject: payload()).write(to: response)
+        let cli = directory.appendingPathComponent("opencode")
+        try Data("""
+        #!/bin/sh
+        [ "$*" = "api --server http://127.0.0.1:49374 get /api/experimental/usage/limits" ] || exit 1
+        [ "$OPENCODE_PASSWORD" = "local-secret" ] || exit 1
+        exec /bin/cat '\(response.path)'
+        """.utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+
+        XCTAssertEqual(OpenCodeGoClient.fetch(from: server, binary: cli.path), limits(payload()))
+    }
+
+    func testTheLastAllowanceStandsUntilItsWindowsResetWhileTheServerIsStopped() {
+        let start = Date(timeIntervalSince1970: 1_793_870_000)
+        var cache = OpenCodeGoLimitsCache()
+        let fetched = limits(payload())
+        XCTAssertEqual(cache.limits(now: start, runningServer: { self.server }, fetch: { _ in fetched }), fetched)
+
+        let stopped: (Date) -> OpenCodeGoLimits? = { now in
+            cache.limits(now: now, runningServer: { nil }, fetch: { _ in nil })
+        }
+        XCTAssertEqual(stopped(start.addingTimeInterval(OpenCodeGoLimitsCache.lifetime)), fetched)
+        XCTAssertEqual(
+            stopped(Date(timeIntervalSince1970: 1_793_878_767))?.windows.map(\.label),
+            ["7d", "30d"],
+            "a window that has reset no longer describes the plan"
+        )
+        XCTAssertNil(stopped(Date(timeIntervalSince1970: 1_795_946_700)))
+    }
+
+    func testARunningServerReplacesTheLastAllowance() {
+        let start = Date(timeIntervalSince1970: 1_793_870_000)
+        var cache = OpenCodeGoLimitsCache()
+        _ = cache.limits(now: start, runningServer: { self.server }, fetch: { _ in self.limits(self.payload()) })
+
+        let later = start.addingTimeInterval(OpenCodeGoLimitsCache.lifetime)
+        XCTAssertNil(cache.limits(now: later, runningServer: { self.server }, fetch: { _ in nil }))
     }
 
     func testMergeKeepsTodaysSpendAndAddsThePlanWindows() {
