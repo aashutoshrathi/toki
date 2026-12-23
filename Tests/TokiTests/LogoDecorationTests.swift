@@ -1,0 +1,39 @@
+import XCTest
+@testable import Toki
+
+final class LogoDecorationTests: XCTestCase {
+    private let kolkata = TimeZone(identifier: "Asia/Kolkata")!
+
+    private func decorations(_ localTime: String) throws -> [LogoDecoration] {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = kolkata
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return LogoDecoration.active(on: try XCTUnwrap(formatter.date(from: localTime)), timeZone: kolkata)
+    }
+
+    func testTheSantaHatRunsFromTheTwentyThirdToTheTwentyNinth() throws {
+        XCTAssertEqual(try decorations("2026-12-22 23:59"), [])
+        XCTAssertEqual(try decorations("2026-12-23 00:00"), [.santaHat])
+        XCTAssertEqual(try decorations("2026-12-28 23:59"), [.santaHat])
+    }
+
+    func testBothDecorationsShowOnTheTwentyNinth() throws {
+        XCTAssertEqual(try decorations("2026-12-29 00:00"), [.newYearLights, .santaHat])
+        XCTAssertEqual(try decorations("2026-12-29 23:59"), [.newYearLights, .santaHat])
+    }
+
+    func testTheLightsCarryIntoTheNewYear() throws {
+        XCTAssertEqual(try decorations("2026-12-30 00:00"), [.newYearLights])
+        XCTAssertEqual(try decorations("2026-12-31 23:59"), [.newYearLights])
+        XCTAssertEqual(try decorations("2027-01-02 23:59"), [.newYearLights])
+        XCTAssertEqual(try decorations("2027-01-03 00:00"), [])
+    }
+
+    func testTheDatesFollowTheLocalDay() throws {
+        let instant = Date(timeIntervalSince1970: 1_797_965_400)
+        XCTAssertEqual(LogoDecoration.active(on: instant, timeZone: kolkata), [.santaHat])
+        XCTAssertEqual(LogoDecoration.active(on: instant, timeZone: try XCTUnwrap(TimeZone(identifier: "UTC"))), [])
+    }
+}

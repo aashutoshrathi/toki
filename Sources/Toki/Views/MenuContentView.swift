@@ -113,6 +113,9 @@ struct MenuContentView: View {
         HStack(alignment: .center, spacing: 7) {
             TokiLogoMark(size: 28)
                 .accessibilityHidden(true)
+                .overlay {
+                    LogoDecorationOverlay(decorations: LogoDecoration.active(on: Date(), timeZone: .current), size: 28)
+                }
 
             Text("/toki")
                 .font(.system(size: 14, weight: .semibold, design: .monospaced))

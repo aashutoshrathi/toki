@@ -4,6 +4,10 @@
 
 One Line: macOS permission prompts for OpenCode commands no longer carry Toki's name.
 
+### What's new
+
+- **Toki dresses up for the holidays.** The logo in the popover wears a Santa hat from 23 to 29 December and New Year lights from 29 December to 2 January. The menu-bar icon does not change.
+
 ### Fixes
 
 - **Toki no longer starts OpenCode's background server.** Checking OpenCode Go limits while that server was stopped started one that kept running, so macOS put Toki's name on later permission prompts for OpenCode commands, such as access to Apple Music, Photos or iCloud Drive. Toki now reads the limits only from a server that is already running. While the server is stopped, the card keeps the last limits read since Toki launched until each window resets.
