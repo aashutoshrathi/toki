@@ -288,6 +288,7 @@ struct AppPreferences: Codable, Equatable {
     /// Shows the provider availability rings in the Accounts panel. The standalone macOS
     /// widget is independently opt-in through the system widget gallery.
     var quotaRingsEnabled = true
+    var festiveLogoEnabled = true
     /// Experimental: render the status readout at the display notch instead of the menu bar.
     /// Off by default - it relocates the whole app, so it is opt-in.
     var notchModeEnabled = false
@@ -327,6 +328,7 @@ struct AppPreferences: Codable, Equatable {
         case autoResetMinutesBeforeExpiry
         case aiInsightEnabled
         case quotaRingsEnabled
+        case festiveLogoEnabled
         case notchModeEnabled
         case notchPlacement
         case railModeEnabled
@@ -392,6 +394,7 @@ struct AppPreferences: Codable, Equatable {
         autoResetMinutesBeforeExpiry = try container.decodeIfPresent(Int.self, forKey: .autoResetMinutesBeforeExpiry)
         aiInsightEnabled = try container.decodeIfPresent(Bool.self, forKey: .aiInsightEnabled) ?? defaults.aiInsightEnabled
         quotaRingsEnabled = try container.decodeIfPresent(Bool.self, forKey: .quotaRingsEnabled) ?? defaults.quotaRingsEnabled
+        festiveLogoEnabled = try container.decodeIfPresent(Bool.self, forKey: .festiveLogoEnabled) ?? defaults.festiveLogoEnabled
         notchModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .notchModeEnabled) ?? defaults.notchModeEnabled
         notchPlacement = try container.decodeIfPresent(NotchPlacement.self, forKey: .notchPlacement) ?? defaults.notchPlacement
         railModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .railModeEnabled) ?? defaults.railModeEnabled

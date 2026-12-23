@@ -76,7 +76,7 @@ final class UsageStore: ObservableObject {
     /// Which agents were already waiting at the last scan, so a notification fires on the
     /// transition into waiting rather than on every scan that finds them still there.
     var agentAttentionTracker = AgentAttentionTracker()
-    var agentPopoverVisible = false
+    @Published var agentPopoverVisible = false
     var agentRefreshAfterCurrent = false
     let agentScan: @MainActor () async -> [ActiveAgent]
     let localSpendLoader: @MainActor (Set<Provider>) async -> LocalSpendSnapshot

@@ -490,6 +490,26 @@ struct SettingsPanel: View {
                         DiagnosticsReporter.openLogFolder()
                     }
                 }
+
+                sectionHeader("Cosmetics")
+
+                HStack(spacing: 8) {
+                    cardLabel(
+                        icon: "gift",
+                        iconColor: .red,
+                        title: "Add festive decor to logo",
+                        subtitle: "Santa hat from 23 to 29 Dec, New Year lights from 29 Dec to 2 Jan."
+                    )
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: binding(\.festiveLogoEnabled))
+                        .accessibilityLabel("Add festive decor to logo")
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("FestiveLogoToggle")
+                }
+                .padding(8)
+                .settingsCard()
             }
             .font(.system(size: 12))
             .padding(8)
