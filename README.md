@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 3.4.10" src="https://img.shields.io/badge/version-3.4.10-2f80ed">
+  <img alt="Version 3.4.11" src="https://img.shields.io/badge/version-3.4.11-2f80ed">
   <img alt="Downloads" src="https://img.shields.io/github/downloads/aashutoshrathi/toki/total">
   <img alt="Stars" src="https://img.shields.io/github/stars/aashutoshrathi/toki">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111">
@@ -42,6 +42,13 @@ If you move between Claude Code, Codex, Grok Build, and half a dozen others duri
 **Analytics that go back further than the install.** Spend and token counts across today, this week, this month, and all time, plus a thirty-day heatmap filterable by provider. Both are read from each tool's own session history, so they cover work you did before Toki existed. Reported currencies are preserved.
 
 Also: on-device Apple Intelligence summaries on macOS 26+, low-quota notifications with cooldowns and DND, desktop widgets, provider-colored quota rings, and an experimental notch mode.
+
+## 3.4.11 - OpenCode prompts no longer carry Toki's name
+
+- **Toki no longer starts OpenCode's background server:** checking OpenCode Go limits could start a server that kept running, and macOS then put Toki's name on permission prompts for OpenCode commands, such as access to Apple Music or iCloud Drive. Toki now reads the limits only from a server that is already running.
+- **If prompts still show Toki's name after you update:** end the `opencode-pty` process or restart your Mac to clear the daemon an older version left running.
+
+See the [full 3.4.11 changelog](CHANGELOG.md#3411---2026-12-23) for details.
 
 ## 3.4.10 - Waiting-agent notifications, hidden cards, faster Analytics
 
