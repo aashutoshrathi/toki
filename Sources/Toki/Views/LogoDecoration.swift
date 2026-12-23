@@ -4,6 +4,12 @@ enum LogoDecoration: CaseIterable {
     case newYearLights
     case santaHat
 
+    static func visible(isEnabled: Bool, isDebugMode: Bool, on date: Date, timeZone: TimeZone) -> [LogoDecoration] {
+        guard isEnabled else { return [] }
+        guard !isDebugMode else { return allCases }
+        return active(on: date, timeZone: timeZone)
+    }
+
     static func active(on date: Date, timeZone: TimeZone) -> [LogoDecoration] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone

@@ -31,6 +31,29 @@ final class LogoDecorationTests: XCTestCase {
         XCTAssertEqual(try decorations("2027-01-03 00:00"), [])
     }
 
+    func testTurningOffTheFestiveLogoRemovesEveryDecoration() throws {
+        let bothShow = Date(timeIntervalSince1970: 1_798_545_600)
+        let visible: (Bool, Bool) -> [LogoDecoration] = { isEnabled, isDebugMode in
+            LogoDecoration.visible(isEnabled: isEnabled, isDebugMode: isDebugMode, on: bothShow, timeZone: self.kolkata)
+        }
+        XCTAssertEqual(visible(true, false), [.newYearLights, .santaHat])
+        XCTAssertEqual(visible(false, false), [])
+        XCTAssertEqual(visible(false, true), [])
+    }
+
+    func testDebugModeShowsEveryDecorationOutsideTheHolidays() {
+        let june = Date(timeIntervalSince1970: 1_781_913_600)
+        XCTAssertEqual(LogoDecoration.visible(isEnabled: true, isDebugMode: false, on: june, timeZone: kolkata), [])
+        XCTAssertEqual(LogoDecoration.visible(isEnabled: true, isDebugMode: true, on: june, timeZone: kolkata), LogoDecoration.allCases)
+    }
+
+    func testTheFestiveLogoCanBeTurnedOffFromTheCLI() throws {
+        XCTAssertTrue(AppPreferences().festiveLogoEnabled)
+        let off = try CLIPrefsHelper.apply(key: "festive-logo", rawValue: "off", to: AppPreferences()).get()
+        XCTAssertFalse(off.festiveLogoEnabled)
+        XCTAssertEqual(try CLIPrefsHelper.get(key: "festive-logo", from: off).get(), .bool(false))
+    }
+
     func testNeighbouringBulbsTakeTurnsToDim() {
         let start = Date(timeIntervalSinceReferenceDate: 0)
         let next = start.addingTimeInterval(NewYearLights.twinkleInterval * 1.5)

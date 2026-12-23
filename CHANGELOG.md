@@ -6,7 +6,7 @@ One Line: macOS permission prompts for OpenCode commands no longer carry Toki's 
 
 ### What's new
 
-- **Toki dresses up for the holidays.** The logo in the popover wears a Santa hat from 23 to 29 December and New Year lights from 29 December to 2 January. The lights twinkle only while the popover is open, and stay still when **Reduce motion** is on. The menu-bar icon does not change.
+- **Toki dresses up for the holidays.** The logo in the popover wears a Santa hat from 23 to 29 December and New Year lights from 29 December to 2 January. The lights twinkle only while the popover is open, and stay still when **Reduce motion** is on. The menu-bar icon does not change. To keep the plain logo all year, turn off **Add festive decor to logo** in Settings > Cosmetics.
 
 ### Fixes
 

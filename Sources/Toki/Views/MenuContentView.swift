@@ -102,9 +102,12 @@ struct MenuContentView: View {
         functionalBarSurface
             .overlay(alignment: .leading) {
                 LogoDecorationOverlay(
-                    decorations: store.debugMode
-                        ? LogoDecoration.allCases
-                        : LogoDecoration.active(on: Date(), timeZone: .current),
+                    decorations: LogoDecoration.visible(
+                        isEnabled: store.preferences.festiveLogoEnabled,
+                        isDebugMode: store.debugMode,
+                        on: Date(),
+                        timeZone: .current
+                    ),
                     isTwinkling: store.agentPopoverVisible,
                     size: 28
                 )
