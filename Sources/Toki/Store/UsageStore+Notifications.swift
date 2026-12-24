@@ -58,6 +58,18 @@ extension UsageStore {
         // id) could collide with a hand-picked config id - that should never crash
         // notification evaluation.
         let previousByID = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        // Expired rows are errors, so the quota checks below cannot warn about
+        // them. Avoid account identifiers in the lock-screen notification.
+        for snapshot in snapshots where snapshot.provider == .claudeCode && snapshot.isSignInExpired {
+            guard previousByID[snapshot.id]?.isSignInExpired != true else { continue }
+            notifyOrRecord(
+                key: "claudeSignInExpired:\(snapshot.id)",
+                kind: .notification,
+                title: "Claude Code sign-in expired",
+                detail: "Quota checks and resets for this account are paused. Open Claude Code or try /status, then refresh Toki.",
+                at: date
+            )
+        }
         for snapshot in snapshots where !snapshot.isError {
             guard let ratio = snapshot.remainingRatio else { continue }
             let previousSnapshot = previousByID[snapshot.id]

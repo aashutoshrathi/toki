@@ -23,6 +23,26 @@ struct ResetRedeemOutcome: Sendable {
     let verifiedAt: Date
 }
 
+extension CLICommandFailure {
+    static func resetRedemption(_ error: Error) -> CLICommandFailure {
+        var details: [String: JSONValue]?
+        if let failure = error as? ResetNotAttempted, let cause = failure.preflightFailure {
+            details = ["reset_request_sent": .bool(false), "preflight_reason": .string(cause.rawValue)]
+            if let delay = failure.retryAfterSeconds {
+                details?["retry_after_seconds"] = .int(delay)
+            }
+        }
+        return CLICommandFailure(
+            command: "resets redeem",
+            source: "app",
+            code: "provider_unavailable",
+            message: error.localizedDescription,
+            exitCode: .operationFailed,
+            details: details
+        )
+    }
+}
+
 extension UsageStore {
     /// Hides or restores account cards in the Accounts list. Display only: tracking,
     /// menu-bar pins and notifications are untouched, so a pinned provider stays in the
@@ -171,13 +191,7 @@ extension UsageStore {
                         verifiedAt: now
                     )))
                 case .failure(let error):
-                    continuation.resume(returning: .failure(CLICommandFailure(
-                        command: "resets redeem",
-                        source: "app",
-                        code: "provider_unavailable",
-                        message: error.localizedDescription,
-                        exitCode: .operationFailed
-                    )))
+                    continuation.resume(returning: .failure(.resetRedemption(error)))
                 }
             }
             if !started {
@@ -252,17 +266,6 @@ extension UsageStore {
         let expectedEmail = emailAddress(in: snapshot)
         let expectedOrganizationUUID = snapshot.organizationUUID
         Task {
-            defer {
-                resettingAccountIDs.remove(accountID)
-                if condition == nil {
-                    if manualResetCompletedAt[accountID] == nil {
-                        manualResetCompletedAt[accountID] = Date()
-                    }
-                    // A refresh that was queued while the reset ran must start now, not
-                    // immediately in the refresh defer (which would observe the reset mid-flight).
-                    refreshOnceIdle()
-                }
-            }
             let result = await Task.detached { () -> Result<RedeemedReset, Error> in
                 do {
                     if account.provider == .claudeCode {
@@ -286,6 +289,12 @@ extension UsageStore {
                     return .failure(error)
                 }
             }.value
+            defer {
+                resettingAccountIDs.remove(accountID)
+                if condition == nil {
+                    finishManualReset(accountID: accountID, result: result)
+                }
+            }
 
             let isClaude = account.provider == .claudeCode
             let title = isClaude ? "Claude reset" : "Codex reset"
@@ -319,6 +328,18 @@ extension UsageStore {
             completion?(result)
         }
         return true
+    }
+
+    func finishManualReset(accountID: String, result: Result<RedeemedReset, Error>) {
+        if manualResetCompletedAt[accountID] == nil {
+            manualResetCompletedAt[accountID] = Date()
+        }
+        // A 429 on the preflight GET must not force another GET in the same second.
+        // Keep the manual guard until a normal refresh brings back a fresh reading.
+        if case .failure(let error as ResetNotAttempted) = result, error.preflightFailure == .rateLimited {
+            return
+        }
+        refreshOnceIdle()
     }
 
     func autoRedeemResets(in snapshots: [AccountSnapshot], at date: Date) {

@@ -69,6 +69,24 @@ final class UsageStoreHardeningTests: XCTestCase {
         XCTAssertNotNil(store.usageState.eventLastRecordedAt["dnd:lowQuota:claude-1"])
     }
 
+    func testClaudeExpiryIsRecordedOnceAndKeepsAccountDetailsOffTheLockScreen() throws {
+        let store = store()
+        store.preferences.notificationsEnabled = false
+        let expired = AccountSnapshot(
+            id: "claude-1", name: "private-name", provider: .claudeCode,
+            primary: "Sign-in expired", subtitle: "private-email", remainingRatio: nil,
+            metrics: [], isError: true, isSignInExpired: true
+        )
+        let date = Date()
+        store.evaluateEventsAndNotifications(for: [expired], previous: [], at: date)
+        store.evaluateEventsAndNotifications(for: [expired], previous: [expired], at: date.addingTimeInterval(86400))
+        XCTAssertEqual(store.usageState.events.count, 1)
+        let event = try XCTUnwrap(store.usageState.events.first)
+        XCTAssertFalse(event.deliveredNotification)
+        XCTAssertTrue(event.detail.contains("/status"))
+        XCTAssertFalse((event.title + event.detail).contains("private-"))
+    }
+
     func testManualResetBlocksAutoRedeemUntilAFreshRefresh() {
         let store = store()
         var preferences = store.preferences
