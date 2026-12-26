@@ -49,7 +49,7 @@ struct ResetExpiryPlan {
     }
 }
 
-func unredeemedResetExpiries(in snapshot: AccountSnapshot, lastExpiry: Date?, lastGrantID: String?, now: Date) -> [Date] {
+func unredeemedExpiringResetCredits(in snapshot: AccountSnapshot, lastExpiry: Date?, lastGrantID: String?, now: Date) -> [(expiry: Date, key: ExpiringResetKey)] {
     guard canAutoRedeemReset(snapshot.provider), !snapshot.isError, canRedeemCodexReset(snapshot) else { return [] }
     let grants: [(Date?, String?)]
     if snapshot.provider == .codex, !snapshot.resetCreditGrants.isEmpty {
@@ -66,7 +66,7 @@ func unredeemedResetExpiries(in snapshot: AccountSnapshot, lastExpiry: Date?, la
     }
     return grants.compactMap { expiry, id in
         guard let expiry, isUnredeemedExpiry(expiry, grantID: id, lastExpiry: lastExpiry, lastGrantID: lastGrantID, now: now) else { return nil }
-        return expiry
+        return (expiry, ExpiringResetKey(expiry: expiry, grantID: id))
     }
 }
 
@@ -82,25 +82,27 @@ extension UsageStore {
         expiringResetTimer = nil
         guard preferences.autoResetEnabled, let minutes = preferences.autoResetMinutesBeforeExpiry,
               (1...60).contains(minutes) else {
-            updateResetPower(holdUntil: nil, wakeAt: nil)
+            updateResetPower(holdUntil: nil, wakeAt: nil, schedulingEnabled: false)
             return
         }
 
         let candidates = snapshots.flatMap { snapshot -> [ResetExpiryCandidate] in
-            guard resetCapableAccount(for: snapshot) != nil else { return [] }
-            let retryAt = autoRedeemRetryTimes[autoRedeemRetryKey(for: .expiry, accountID: snapshot.id)]
-            return unredeemedResetExpiries(
+            guard !manualResetPending.contains(snapshot.id), resetCapableAccount(for: snapshot) != nil else { return [] }
+            return unredeemedExpiringResetCredits(
                 in: snapshot,
                 lastExpiry: usageState.autoRedeemedExpiries[snapshot.id],
                 lastGrantID: usageState.autoRedeemedGrantIDs[snapshot.id],
                 now: date
-            ).map { ResetExpiryCandidate(expiry: $0, retryAt: retryAt) }
+            ).map { expiry, key in
+                let retryAt = autoRedeemRetryTimes[AutoRedeemRetryKey(accountID: snapshot.id, expiryCredit: key)]
+                return ResetExpiryCandidate(expiry: expiry, retryAt: retryAt)
+            }
         }
         let plan = ResetExpiryPlan(
             candidates: candidates, inFlightExpiries: Array(expiringRedeems.values),
             minutes: minutes, mode: preferences.autoResetSleepMode, now: date
         )
-        updateResetPower(holdUntil: plan.holdUntil, wakeAt: plan.scheduledWake)
+        updateResetPower(holdUntil: plan.holdUntil, wakeAt: plan.scheduledWake, schedulingEnabled: preferences.autoResetSleepMode == .scheduleWake)
         guard let nextCheck = plan.nextCheck else { return }
 
         // A polling refresh can miss a short expiry window, especially just after sleep.
@@ -114,9 +116,9 @@ extension UsageStore {
         expiringResetTimer = timer
     }
 
-    private func updateResetPower(holdUntil: Date?, wakeAt: Date?) {
+    private func updateResetPower(holdUntil: Date?, wakeAt: Date?, schedulingEnabled: Bool) {
         resetPower?.holdIdleSleep(until: holdUntil)
-        resetPower?.updateWake(to: wakeAt) { [weak self] status in
+        resetPower?.updateWake(to: wakeAt, schedulingEnabled: schedulingEnabled) { [weak self] status in
             guard let self, resetWakeStatus != status else { return }
             resetWakeStatus = status
         }

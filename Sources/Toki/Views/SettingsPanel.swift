@@ -748,7 +748,7 @@ struct SettingsPanel: View {
                 case .scheduled(let date):
                     Text("Next wake \(date.formatted(date: .abbreviated, time: .shortened)).")
                 case .ready:
-                    Text("Wake helper ready. Waiting for a banked reset with a known expiry.")
+                    Text("Wake helper ready. No wake is currently scheduled.")
                 case .failed, .setupRequired, .none:
                     Text(store.resetWakeStatus == .failed
                          ? "macOS couldn’t schedule a wake. Check or reinstall the helper."

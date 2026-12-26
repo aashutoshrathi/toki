@@ -44,6 +44,15 @@ final class AutoResetTests: XCTestCase {
         XCTAssertNil(done.holdUntil)
     }
 
+    func testWakeTooSoonForHelperStillHasLocalCheck() {
+        let wake = now.addingTimeInterval(2)
+        let candidate = ResetExpiryCandidate(expiry: wake.addingTimeInterval(330), retryAt: nil)
+        let plan = ResetExpiryPlan(candidates: [candidate], inFlightExpiries: [], minutes: 5, mode: .scheduleWake, now: now)
+        XCTAssertEqual(plan.nextCheck, wake)
+        XCTAssertEqual(plan.scheduledWake, wake)
+        XCTAssertFalse(ResetPowerController.canScheduleWake(at: wake, now: now))
+    }
+
     func testSleepPlanningSkipsConsumedAndNonRedeemableGrants() {
         let firstExpiry = now.addingTimeInterval(300)
         let secondExpiry = now.addingTimeInterval(600)
@@ -54,7 +63,43 @@ final class AutoResetTests: XCTestCase {
             ResetGrantItem(id: "empty", redemptionID: "empty", label: nil, kind: .standard, count: 0, expiry: firstExpiry),
             ResetGrantItem(id: "next", redemptionID: "next", label: nil, kind: .standard, count: 1, expiry: secondExpiry)
         ]
-        XCTAssertEqual(unredeemedResetExpiries(in: account, lastExpiry: firstExpiry, lastGrantID: "spent", now: now), [secondExpiry])
+        let credits = unredeemedExpiringResetCredits(in: account, lastExpiry: firstExpiry, lastGrantID: "spent", now: now)
+        XCTAssertEqual(credits.map(\.expiry), [secondExpiry])
+    }
+
+    func testExpiryBackoffOnOneGrantDoesNotBlockAnother() throws {
+        let nearExpiry = now.addingTimeInterval(120)
+        let laterExpiry = now.addingTimeInterval(240)
+        var account = snapshot(weeklyLeft: 80, credits: 2, expiry: nearExpiry)
+        account.resetCreditGrants = [
+            ResetGrantItem(id: "backoff", redemptionID: "backoff", label: nil, kind: .standard, count: 1, expiry: nearExpiry),
+            ResetGrantItem(id: "ready", redemptionID: "ready", label: nil, kind: .standard, count: 1, expiry: laterExpiry)
+        ]
+        let result = try XCTUnwrap(autoRedeemClaim(
+            for: account, preferences: claimPreferences(minutes: 5), lastRedeemedWindowEnd: nil, lastRedeemedExpiry: nil,
+            blockedTriggers: [], blockedExpiryCredits: [.grant("backoff")], now: now
+        ))
+        XCTAssertEqual(result.creditID, "ready")
+    }
+
+    func testCachedPreflightRetryCanRunAsNetworkComesBack() {
+        let expiry = retryClaim(trigger: .expiry, guardDate: now.addingTimeInterval(240))
+        XCTAssertEqual(autoRedeemRetries(afterReleasing: expiry, expiryRuleMatches: false, retrySoon: true, now: now)[.expiry], now.addingTimeInterval(15))
+
+        let nearExpiry = retryClaim(trigger: .expiry, guardDate: now.addingTimeInterval(10))
+        XCTAssertEqual(autoRedeemRetries(afterReleasing: nearExpiry, expiryRuleMatches: false, retrySoon: true, now: now)[.expiry], now.addingTimeInterval(5))
+    }
+
+    @MainActor
+    func testWakeQueuesFreshRefreshIfOneIsAlreadyRunning() {
+        let store = UsageStore(startsAutomatically: false)
+        store.isRefreshing = true
+        store.refreshResetsAfterWake()
+        XCTAssertFalse(store.refreshAfterCurrent)
+
+        store.preferences.autoResetEnabled = true
+        store.refreshResetsAfterWake()
+        XCTAssertTrue(store.refreshAfterCurrent)
     }
 
     func testOlderPreferencesDefaultToCheckingOnWake() throws {

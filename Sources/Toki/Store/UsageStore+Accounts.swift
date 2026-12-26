@@ -1,5 +1,10 @@
 import Foundation
 
+struct AutoRedeemRetryKey: Hashable {
+    let accountID: String
+    var expiryCredit: ExpiringResetKey? = nil
+}
+
 struct ResetRedeemPlan: Sendable {
     let accountID: String
     let accountName: String
@@ -252,10 +257,15 @@ extension UsageStore {
         let expectedEmail = emailAddress(in: snapshot)
         let expectedOrganizationUUID = snapshot.organizationUUID
         Task {
+            var checkOtherExpiringCredits = false
             defer {
                 resettingAccountIDs.remove(accountID)
                 expiringRedeems.removeValue(forKey: accountID)
-                scheduleExpiringResetCheck(at: Date())
+                if checkOtherExpiringCredits {
+                    autoRedeemResets(in: snapshots, at: Date())
+                } else {
+                    scheduleExpiringResetCheck(at: Date())
+                }
                 if condition == nil {
                     if manualResetCompletedAt[accountID] == nil {
                         manualResetCompletedAt[accountID] = Date()
@@ -306,6 +316,7 @@ extension UsageStore {
             // Nothing was spent, so a forced re-read would only replay a rate-limited snapshot and retry at once.
             if redeemSpentNothing(result) {
                 completion?(result)
+                if case .expiringBy = condition { checkOtherExpiringCredits = true }
                 return
             }
             // Record completion before the confirming fetch starts, or that fetch looks
@@ -328,6 +339,7 @@ extension UsageStore {
         guard preferences.autoResetEnabled, isNetworkAvailable else {
             return
         }
+        autoRedeemRetryTimes = autoRedeemRetryTimes.filter { $0.value > date }
         for snapshot in snapshots {
             guard !resettingAccountIDs.contains(snapshot.id),
                   !manualResetPending.contains(snapshot.id),
@@ -338,6 +350,7 @@ extension UsageStore {
                       lastRedeemedExpiry: usageState.autoRedeemedExpiries[snapshot.id],
                       lastRedeemedGrantID: usageState.autoRedeemedGrantIDs[snapshot.id],
                       blockedTriggers: blockedAutoRedeemTriggers(accountID: snapshot.id, at: date),
+                      blockedExpiryCredits: blockedExpiryCredits(accountID: snapshot.id, at: date),
                       now: date
                   ) else {
                 continue
@@ -385,22 +398,30 @@ extension UsageStore {
                 releaseAutoRedeem(claim, for: snapshot)
             }
         case .failure(let error) where error is ResetNotAttempted:
-            releaseAutoRedeem(claim, for: snapshot)
+            // Cached rows still get a live preflight. A network that is coming back after sleep
+            // should not put a credit on the regular provider backoff if no request was sent.
+            releaseAutoRedeem(claim, for: snapshot, retrySoon: snapshot.isCached || isConnectivityFailure(error))
         case .failure:
             break
         }
     }
 
-    private func releaseAutoRedeem(_ claim: AutoRedeemClaim, for snapshot: AccountSnapshot) {
+    private func releaseAutoRedeem(_ claim: AutoRedeemClaim, for snapshot: AccountSnapshot, retrySoon: Bool = false) {
         let now = Date()
         releaseAutoRedeemGuard(for: claim, accountID: snapshot.id)
+        let expiryClaim = claim.trigger == .expiry ? claim : matchingExpiryClaim(afterReleasing: claim, for: snapshot, now: now)
         let retries = autoRedeemRetries(
             afterReleasing: claim,
-            expiryRuleMatches: matchingExpiryClaim(afterReleasing: claim, for: snapshot, now: now) != nil,
+            expiryRuleMatches: expiryClaim != nil,
+            retrySoon: retrySoon,
             now: now
         )
-        for (trigger, retryAt) in retries {
-            autoRedeemRetryTimes[autoRedeemRetryKey(for: trigger, accountID: snapshot.id)] = retryAt
+        if let weeklyRetry = retries[.weekly] {
+            autoRedeemRetryTimes[AutoRedeemRetryKey(accountID: snapshot.id)] = weeklyRetry
+        }
+        if let expiryClaim, let expiryRetry = retries[.expiry] {
+            let key = ExpiringResetKey(expiry: expiryClaim.guardDate, grantID: expiryClaim.creditID)
+            autoRedeemRetryTimes[AutoRedeemRetryKey(accountID: snapshot.id, expiryCredit: key)] = expiryRetry
         }
     }
 
@@ -413,6 +434,7 @@ extension UsageStore {
                   lastRedeemedExpiry: usageState.autoRedeemedExpiries[snapshot.id],
                   lastRedeemedGrantID: usageState.autoRedeemedGrantIDs[snapshot.id],
                   blockedTriggers: [.weekly],
+                  blockedExpiryCredits: blockedExpiryCredits(accountID: snapshot.id, at: now),
                   now: now
               ),
               expiryClaim.trigger == .expiry else {
@@ -421,14 +443,15 @@ extension UsageStore {
         return expiryClaim
     }
 
-    func autoRedeemRetryKey(for trigger: AutoRedeemClaim.Trigger, accountID: String) -> String {
-        "\(trigger.rawValue):\(accountID)"
+    private func blockedExpiryCredits(accountID: String, at date: Date) -> Set<ExpiringResetKey> {
+        Set(autoRedeemRetryTimes.compactMap { key, retry in
+            guard key.accountID == accountID, retry > date else { return nil }
+            return key.expiryCredit
+        })
     }
 
     private func blockedAutoRedeemTriggers(accountID: String, at date: Date) -> Set<AutoRedeemClaim.Trigger> {
-        Set(AutoRedeemClaim.Trigger.allCases.filter {
-            (autoRedeemRetryTimes[autoRedeemRetryKey(for: $0, accountID: accountID)] ?? .distantPast) > date
-        })
+        (autoRedeemRetryTimes[AutoRedeemRetryKey(accountID: accountID)] ?? .distantPast) > date ? [.weekly] : []
     }
 
     private func releaseAutoRedeemGuard(for claim: AutoRedeemClaim, accountID: String) {

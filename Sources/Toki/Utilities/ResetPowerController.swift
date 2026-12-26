@@ -17,6 +17,7 @@ final class ResetPowerController {
     private var wakeTarget: Date?
     private var appliedWake: Date?
     private var didSyncWake = false
+    private var attemptedDisabledCleanup = false
     private var stopping = false
     private var wakeTask: Task<Void, Never>?
     private var reportStatus: ((ResetWakeStatus) -> Void)?
@@ -40,8 +41,10 @@ final class ResetPowerController {
         if result == kIOReturnSuccess { assertionDeadline = deadline }
     }
 
-    func updateWake(to date: Date?, report: @escaping (ResetWakeStatus) -> Void) {
+    func updateWake(to date: Date?, schedulingEnabled: Bool, report: @escaping (ResetWakeStatus) -> Void) {
         guard !stopping else { return }
+        guard schedulingEnabled || !attemptedDisabledCleanup else { return }
+        attemptedDisabledCleanup = !schedulingEnabled
         wakeTarget = date
         reportStatus = report
         guard wakeTask == nil else { return }
@@ -63,6 +66,8 @@ final class ResetPowerController {
     private func syncWake() async {
         while true {
             let date = wakeTarget
+            // Leave an imminent event in place. The local timer will replan once it is due.
+            if let date, !Self.canScheduleWake(at: date, now: Date()) { return }
             let success = await Self.applyWake(date, verifyExisting: didSyncWake && date == appliedWake)
             didSyncWake = success
             if success { appliedWake = date }
@@ -70,6 +75,10 @@ final class ResetPowerController {
             reportStatus?(success ? (date.map(ResetWakeStatus.scheduled) ?? .ready) : .failed)
             return
         }
+    }
+
+    nonisolated static func canScheduleWake(at date: Date, now: Date) -> Bool {
+        date.timeIntervalSince(now) > 5
     }
 
     func stop() async {

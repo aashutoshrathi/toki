@@ -105,7 +105,7 @@ final class UsageStore: ObservableObject {
     let resetPower: ResetPowerController?
     var wakeSubscription: AnyCancellable?
     @Published var resetWakeStatus: ResetWakeStatus?
-    var autoRedeemRetryTimes: [String: Date] = [:]
+    var autoRedeemRetryTimes: [AutoRedeemRetryKey: Date] = [:]
     var serviceStatusCheckedAt: Date?
     var isCheckingServiceStatus = false
 

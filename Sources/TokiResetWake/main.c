@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,8 +31,9 @@ static int update_wake(CFStringRef owner, CFDateRef target) {
         if (!type || !app || !date || !CFEqual(type, wake) || !CFEqual(app, owner)) continue;
         if (target && CFEqual(target, date) && !found_target) {
             found_target = 1;
-        } else if (IOPMCancelScheduledPowerEvent(date, owner, wake) != kIOReturnSuccess) {
-            success = 0;
+        } else {
+            IOReturn cancelled = IOPMCancelScheduledPowerEvent(date, owner, wake);
+            if (cancelled != kIOReturnSuccess && cancelled != kIOReturnNotFound) success = 0;
         }
     }
     if (events) CFRelease(events);
@@ -51,13 +53,15 @@ int main(int argc, char **argv) {
         (!decimal(argv[1], &seconds) || seconds <= time(NULL) || seconds > 253402300799LL)) return 1;
 
     char owner_name[64];
-    char helper_path[128];
+    char lock_path[128];
     snprintf(owner_name, sizeof(owner_name), "local.toki.reset-wake-%lld", uid);
-    snprintf(helper_path, sizeof(helper_path), "/Library/PrivilegedHelperTools/%s", owner_name);
-    // Serialize callers authorized for this account without a writable lock file or daemon.
+    snprintf(lock_path, sizeof(lock_path), "/private/var/run/%s.lock", owner_name);
+    // Keep the lock root-only and independent of helper reinstalls.
     alarm(8);
-    int lock = open(helper_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (lock == -1 || flock(lock, LOCK_EX) == -1) return 1;
+    int lock = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    struct stat status;
+    if (lock == -1 || fstat(lock, &status) == -1 || !S_ISREG(status.st_mode) || status.st_uid != 0 ||
+        (status.st_mode & 077) != 0 || flock(lock, LOCK_EX) == -1) return 1;
 
     CFStringRef owner = CFStringCreateWithCString(NULL, owner_name, kCFStringEncodingASCII);
     CFDateRef target = seconds ? CFDateCreate(NULL, (double)seconds - kCFAbsoluteTimeIntervalSince1970) : NULL;
