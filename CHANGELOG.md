@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.4.12
+
+One Line: Toki can wake your Mac before a banked reset expires.
+
+### What's new
+
+- **Auto-redeem catches up when your Mac wakes.** Toki refreshes Claude and Codex quota on wake so it can redeem a valid reset as soon as either enabled rule matches.
+- **Two sleep options for the expiry rule.** In Settings under **Auto-redeem resets**, Toki can prevent idle sleep during an expiry window or schedule macOS to wake shortly before it. Scheduled wake requires a one-time administrator setup. Keep Toki running and leave a laptop plugged in with its lid open for reliable wake.
+
 ## 3.4.11 - 2026-12-23
 
 One Line: macOS permission prompts for OpenCode commands no longer carry Toki's name.

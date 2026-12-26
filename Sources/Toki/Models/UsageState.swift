@@ -283,6 +283,7 @@ struct AppPreferences: Codable, Equatable {
     var autoResetWeeklyPercentLeft: Int?
     var autoResetWeeklyMinHoursRemaining = 12
     var autoResetMinutesBeforeExpiry: Int?
+    var autoResetSleepMode = ResetSleepMode.onWake
     /// Shows the recommendation/AI summary card at the top of the main panel.
     var aiInsightEnabled = true
     /// Shows the provider availability rings in the Accounts panel. The standalone macOS
@@ -326,6 +327,7 @@ struct AppPreferences: Codable, Equatable {
         case autoResetWeeklyPercentLeft
         case autoResetWeeklyMinHoursRemaining
         case autoResetMinutesBeforeExpiry
+        case autoResetSleepMode
         case aiInsightEnabled
         case quotaRingsEnabled
         case festiveLogoEnabled
@@ -392,6 +394,7 @@ struct AppPreferences: Codable, Equatable {
         autoResetWeeklyPercentLeft = try container.decodeIfPresent(Int.self, forKey: .autoResetWeeklyPercentLeft)
         autoResetWeeklyMinHoursRemaining = try container.decodeIfPresent(Int.self, forKey: .autoResetWeeklyMinHoursRemaining) ?? defaults.autoResetWeeklyMinHoursRemaining
         autoResetMinutesBeforeExpiry = try container.decodeIfPresent(Int.self, forKey: .autoResetMinutesBeforeExpiry)
+        autoResetSleepMode = (try? container.decode(ResetSleepMode.self, forKey: .autoResetSleepMode)) ?? defaults.autoResetSleepMode
         aiInsightEnabled = try container.decodeIfPresent(Bool.self, forKey: .aiInsightEnabled) ?? defaults.aiInsightEnabled
         quotaRingsEnabled = try container.decodeIfPresent(Bool.self, forKey: .quotaRingsEnabled) ?? defaults.quotaRingsEnabled
         festiveLogoEnabled = try container.decodeIfPresent(Bool.self, forKey: .festiveLogoEnabled) ?? defaults.festiveLogoEnabled

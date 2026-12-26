@@ -716,6 +716,10 @@ struct SettingsPanel: View {
                     .padding(.trailing, 8)
                     .padding(.bottom, 8)
 
+                if store.preferences.autoResetMinutesBeforeExpiry != nil {
+                    resetSleepSettings
+                }
+
                 if store.preferences.autoResetWeeklyPercentLeft == nil {
                     Text("Enter a percentage to enable the weekly rule.")
                         .font(.system(size: 9))
@@ -727,6 +731,48 @@ struct SettingsPanel: View {
         }
         .settingsCard()
         .accessibilityIdentifier("AutoResetCard")
+    }
+
+    private var resetSleepSettings: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Picker("Mac sleep", selection: binding(\.autoResetSleepMode)) {
+                ForEach(ResetSleepMode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .controlSize(.small)
+            .font(.system(size: 11))
+
+            if store.preferences.autoResetSleepMode == .scheduleWake {
+                switch store.resetWakeStatus {
+                case .scheduled(let date):
+                    Text("Next wake \(date.formatted(date: .abbreviated, time: .shortened)).")
+                case .ready:
+                    Text("Wake helper ready. Waiting for a banked reset with a known expiry.")
+                case .failed, .setupRequired, .none:
+                    Text(store.resetWakeStatus == .failed
+                         ? "macOS couldn’t schedule a wake. Check or reinstall the helper."
+                         : "Scheduled wake needs a one-time administrator setup.")
+                    if let script = Bundle.main.url(forResource: "install-reset-wake", withExtension: "sh") {
+                        HStack {
+                            Button("Copy setup command") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("/bin/bash '\(shellEscaped(script.path))'", forType: .string)
+                            }
+                            Button("Check setup") { store.scheduleExpiringResetCheck(at: Date()) }
+                        }
+                        .controlSize(.small)
+                        Text("Run the copied command in Terminal, then click Check setup.")
+                    }
+                }
+                Text("Keep Toki running and the Mac plugged in with the lid open for reliable wake.")
+            }
+        }
+        .font(.system(size: 9))
+        .foregroundStyle(.secondary)
+        .padding(.leading, 34)
+        .padding(.trailing, 8)
+        .padding(.bottom, 8)
     }
 
     // 100 would spend a reset the moment one is banked.

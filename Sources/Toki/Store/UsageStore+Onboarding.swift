@@ -74,6 +74,7 @@ extension UsageStore {
             setNeedsOnboarding(needsOnboarding)
             snapshots = []
             updateDerivedState(for: snapshots)
+            scheduleExpiringResetCheck(at: Date())
             // The onboarding state (missing/empty config) is expected, not an error - don't
             // show a scary "Missing config" message for it. Genuinely broken configs still do.
             if needsOnboarding {

@@ -254,6 +254,8 @@ extension UsageStore {
         Task {
             defer {
                 resettingAccountIDs.remove(accountID)
+                expiringRedeems.removeValue(forKey: accountID)
+                scheduleExpiringResetCheck(at: Date())
                 if condition == nil {
                     if manualResetCompletedAt[accountID] == nil {
                         manualResetCompletedAt[accountID] = Date()
@@ -322,8 +324,8 @@ extension UsageStore {
     }
 
     func autoRedeemResets(in snapshots: [AccountSnapshot], at date: Date) {
-        scheduleExpiringResetCheck(for: snapshots, after: date)
-        guard preferences.autoResetEnabled else {
+        defer { scheduleExpiringResetCheck(at: date) }
+        guard preferences.autoResetEnabled, isNetworkAvailable else {
             return
         }
         for snapshot in snapshots {
@@ -344,6 +346,9 @@ extension UsageStore {
                 self?.finishAutoRedeem(claim, for: snapshot, result: result)
             }
             if started {
+                if claim.trigger == .expiry {
+                    expiringRedeems[snapshot.id] = claim.guardDate
+                }
                 setAutoRedeemGuard(claim.guardDate, for: claim.trigger, accountID: snapshot.id, grantID: claim.creditID)
             }
         }
@@ -397,7 +402,6 @@ extension UsageStore {
         for (trigger, retryAt) in retries {
             autoRedeemRetryTimes[autoRedeemRetryKey(for: trigger, accountID: snapshot.id)] = retryAt
         }
-        scheduleExpiringResetCheck(for: snapshots, after: now)
     }
 
     private func matchingExpiryClaim(afterReleasing claim: AutoRedeemClaim, for snapshot: AccountSnapshot, now: Date) -> AutoRedeemClaim? {
@@ -417,7 +421,7 @@ extension UsageStore {
         return expiryClaim
     }
 
-    private func autoRedeemRetryKey(for trigger: AutoRedeemClaim.Trigger, accountID: String) -> String {
+    func autoRedeemRetryKey(for trigger: AutoRedeemClaim.Trigger, accountID: String) -> String {
         "\(trigger.rawValue):\(accountID)"
     }
 
@@ -458,51 +462,7 @@ extension UsageStore {
         StateLoader.save(usageState)
     }
 
-    // Refreshes run every few minutes, which can land after a short expiry window has passed.
-    private func scheduleExpiringResetCheck(for snapshots: [AccountSnapshot], after date: Date) {
-        expiringResetTimer?.invalidate()
-        expiringResetTimer = nil
-        guard preferences.autoResetEnabled, let minutes = preferences.autoResetMinutesBeforeExpiry else {
-            return
-        }
-        let eligible = snapshots.filter {
-            canAutoRedeemReset($0.provider)
-                && !$0.isError
-                && $0.resetCreditsAvailable > 0
-                && canRedeemCodexReset($0)
-        }
-        let expiryChecks = eligible.flatMap { snapshot -> [Date] in
-            if snapshot.provider == .codex && !snapshot.resetCreditGrants.isEmpty {
-                return snapshot.resetCreditGrants.compactMap { grant in
-                    guard let expiry = grant.expiry else { return nil }
-                    return expiry.addingTimeInterval(-TimeInterval(minutes * 60))
-                }
-            }
-            if !snapshot.resetCreditGroups.isEmpty {
-                return snapshot.resetCreditGroups.compactMap { group in
-                    guard group.canRedeemNow, let expiry = group.expiry else { return nil }
-                    return expiry.addingTimeInterval(-TimeInterval(minutes * 60))
-                }
-            }
-            guard let expiry = snapshot.resetCreditExpiry else { return [] }
-            return [expiry.addingTimeInterval(-TimeInterval(minutes * 60))]
-        }
-        let retryChecks = eligible.compactMap { autoRedeemRetryTimes[autoRedeemRetryKey(for: .expiry, accountID: $0.id)] }
-        let nextCheck = (expiryChecks + retryChecks).filter { $0 > date }.min()
-        guard let nextCheck else {
-            return
-        }
-        let scheduled = Timer.scheduledTimer(withTimeInterval: nextCheck.timeIntervalSince(date), repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.autoRedeemResets(in: self.snapshots, at: Date())
-            }
-        }
-        scheduled.tolerance = min(10, TimerCoalescing.tolerance(forInterval: nextCheck.timeIntervalSince(date)))
-        expiringResetTimer = scheduled
-    }
-
-    private func resetCapableAccount(for snapshot: AccountSnapshot) -> AccountConfig? {
+    func resetCapableAccount(for snapshot: AccountSnapshot) -> AccountConfig? {
         if let exact = config?.accounts.first(where: { $0.id == snapshot.id }),
            exact.provider == .codex || exact.provider == .claudeCode {
             return exact

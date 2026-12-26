@@ -281,6 +281,13 @@ func bestWeeklyResetGroup(in snapshot: AccountSnapshot) -> ResetCreditGroup? {
     return standardGroups.min { ($0.expiry ?? .distantFuture) < ($1.expiry ?? .distantFuture) }
 }
 
+func isUnredeemedExpiry(_ expiry: Date, grantID: String?, lastExpiry: Date?, lastGrantID: String?, now: Date) -> Bool {
+    guard expiry > now else { return false }
+    guard let lastExpiry, abs(expiry.timeIntervalSince(lastExpiry)) < 1 else { return true }
+    guard let grantID, let lastGrantID else { return false }
+    return grantID != lastGrantID
+}
+
 /// For Claude auto-reset, selects the most helpful expiring reset credit.
 func bestExpiringResetGroup(
     in snapshot: AccountSnapshot,
@@ -292,20 +299,10 @@ func bestExpiringResetGroup(
     let candidates = snapshot.resetCreditGroups.filter { group in
         guard group.canRedeemNow,
               let expiry = group.expiry,
-              expiry > now,
               expiry.timeIntervalSince(now) <= TimeInterval(minutes * 60) else {
             return false
         }
-        if let lastRedeemedExpiry {
-            let isSameExpiry = abs(expiry.timeIntervalSince(lastRedeemedExpiry)) < 1
-            if isSameExpiry {
-                if let lastRedeemedGrantID, let currentGrantID = group.grantID, currentGrantID != lastRedeemedGrantID {
-                    return true
-                }
-                return false
-            }
-        }
-        return true
+        return isUnredeemedExpiry(expiry, grantID: group.grantID, lastExpiry: lastRedeemedExpiry, lastGrantID: lastRedeemedGrantID, now: now)
     }
     guard !candidates.isEmpty else { return nil }
 
@@ -343,14 +340,10 @@ func bestExpiringCodexGrant(
               let currentGrantID = grant.redemptionID,
               !currentGrantID.isEmpty,
               let expiry = grant.expiry,
-              expiry > now,
               expiry.timeIntervalSince(now) <= TimeInterval(minutes * 60) else {
             return false
         }
-        guard let lastRedeemedExpiry else { return true }
-        guard abs(expiry.timeIntervalSince(lastRedeemedExpiry)) < 1 else { return true }
-        guard let lastRedeemedGrantID else { return false }
-        return currentGrantID != lastRedeemedGrantID
+        return isUnredeemedExpiry(expiry, grantID: currentGrantID, lastExpiry: lastRedeemedExpiry, lastGrantID: lastRedeemedGrantID, now: now)
     }
 }
 
@@ -424,21 +417,10 @@ func shouldRedeemExpiringReset(
     }
     guard snapshot.resetCreditsAvailable > 0,
           let expiry = snapshot.resetCreditExpiry,
-          expiry > now,
           expiry.timeIntervalSince(now) <= TimeInterval(minutes * 60) else {
         return false
     }
-    guard let lastRedeemedExpiry else {
-        return true
-    }
-    let isSameExpiry = abs(expiry.timeIntervalSince(lastRedeemedExpiry)) < 1
-    if isSameExpiry {
-        if let lastRedeemedGrantID, let currentGrantID = snapshot.resetCreditGroups.first?.grantID, currentGrantID != lastRedeemedGrantID {
-            return true
-        }
-        return false
-    }
-    return true
+    return isUnredeemedExpiry(expiry, grantID: snapshot.resetCreditGroups.first?.grantID, lastExpiry: lastRedeemedExpiry, lastGrantID: lastRedeemedGrantID, now: now)
 }
 
 enum AutoRedeemCondition: Equatable, Sendable {
@@ -529,6 +511,7 @@ func autoRedeemClaim(
     }
     if !blockedTriggers.contains(.expiry),
        let minutes = preferences.autoResetMinutesBeforeExpiry,
+       (1...60).contains(minutes),
        shouldRedeemExpiringReset(
            snapshot,
            minutesBeforeExpiry: minutes,

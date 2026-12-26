@@ -31,6 +31,7 @@ extension UsageStore {
             || previous.autoResetWeeklyPercentLeft != next.autoResetWeeklyPercentLeft
             || previous.autoResetWeeklyMinHoursRemaining != next.autoResetWeeklyMinHoursRemaining
             || previous.autoResetMinutesBeforeExpiry != next.autoResetMinutesBeforeExpiry
+            || previous.autoResetSleepMode != next.autoResetSleepMode
     }
 
     func setDND(_ isEnabled: Bool) {

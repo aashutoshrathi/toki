@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -100,6 +101,10 @@ final class UsageStore: ObservableObject {
     /// the account recovered and re-fire the low-quota alert.
     var lastValidRatios: [String: Double] = [:]
     var expiringResetTimer: Timer?
+    var expiringRedeems: [String: Date] = [:]
+    let resetPower: ResetPowerController?
+    var wakeSubscription: AnyCancellable?
+    @Published var resetWakeStatus: ResetWakeStatus?
     var autoRedeemRetryTimes: [String: Date] = [:]
     var serviceStatusCheckedAt: Date?
     var isCheckingServiceStatus = false
@@ -115,6 +120,7 @@ final class UsageStore: ObservableObject {
             await SpendReportService.loadLocalTotals(providers: providers)
         }
         self.agentRemoteControlIsRunning = agentRemoteControlIsRunning ?? { RemoteControlServer.shared.isRunning }
+        resetPower = startsAutomatically ? ResetPowerController() : nil
         guard startsAutomatically else { return }
         reloadConfig()
         scheduleAgentRefresh()
@@ -131,6 +137,10 @@ final class UsageStore: ObservableObject {
                 self?.connectivityDidChange(isAvailable: isAvailable)
             }
         }
+        wakeSubscription = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refreshResetsAfterWake() }
+            }
     }
 
     var refreshInterval: TimeInterval {

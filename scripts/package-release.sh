@@ -118,16 +118,23 @@ package_variant() {
       "$ARM64_BIN_DIR/TokiWidgets" \
       "$X86_64_BIN_DIR/TokiWidgets" \
       -output "$widget_dir/Contents/MacOS/TokiWidgets"
+    lipo -create \
+      "$ARM64_BIN_DIR/TokiResetWake" \
+      "$X86_64_BIN_DIR/TokiResetWake" \
+      -output "$app_dir/Contents/MacOS/TokiResetWake"
   elif [[ "$variant" == "arm64" ]]; then
     cp "$ARM64_BIN_DIR/Toki" "$app_dir/Contents/MacOS/Toki"
     cp "$ARM64_BIN_DIR/TokiWidgets" "$widget_dir/Contents/MacOS/TokiWidgets"
+    cp "$ARM64_BIN_DIR/TokiResetWake" "$app_dir/Contents/MacOS/TokiResetWake"
   else
     cp "$X86_64_BIN_DIR/Toki" "$app_dir/Contents/MacOS/Toki"
     cp "$X86_64_BIN_DIR/TokiWidgets" "$widget_dir/Contents/MacOS/TokiWidgets"
+    cp "$X86_64_BIN_DIR/TokiResetWake" "$app_dir/Contents/MacOS/TokiResetWake"
   fi
 
   assert_archs "$app_dir/Contents/MacOS/Toki" "$expected_archs"
   assert_archs "$widget_dir/Contents/MacOS/TokiWidgets" "$expected_archs"
+  assert_archs "$app_dir/Contents/MacOS/TokiResetWake" "$expected_archs"
 
   # Strip symbols before signing (stripping invalidates the signature). Each slice carries
   # ~3MB of symbol tables unused at runtime.
@@ -137,6 +144,7 @@ package_variant() {
   # -R recurses into subdirectories such as webui/; -L follows the CHANGELOG.md
   # symlink so the bundle gets a real file the in-app What's New can read.
   cp -RL "$ROOT_DIR/Sources/Toki/Resources/"* "$app_dir/Contents/Resources/"
+  cp "$ROOT_DIR/Config/install-reset-wake.sh" "$app_dir/Contents/Resources/"
   cp "$ROOT_DIR/Sources/Toki/Resources/"*-logo.svg "$widget_dir/Contents/Resources/"
   cp "$ROOT_DIR/Sources/Toki/Resources/"toki-router-glyph-*.svg "$widget_dir/Contents/Resources/"
 
@@ -220,6 +228,8 @@ PLIST
       --entitlements "$ROOT_DIR/Config/TokiWidgets.entitlements" \
       --sign "$APPLE_SIGNING_IDENTITY" \
       "$widget_dir"
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
+      "$app_dir/Contents/MacOS/TokiResetWake"
     codesign --force --options runtime --timestamp \
       --entitlements "$ROOT_DIR/Config/Toki.entitlements" \
       --sign "$APPLE_SIGNING_IDENTITY" \
@@ -229,6 +239,7 @@ PLIST
     codesign --force --sign - \
       --entitlements "$ROOT_DIR/Config/TokiWidgets.local.entitlements" \
       "$widget_dir"
+    codesign --force --sign - "$app_dir/Contents/MacOS/TokiResetWake"
     codesign --force --sign - "$app_dir"
   fi
 
@@ -287,6 +298,7 @@ for entity in plist.get("system-entities", []):
   codesign --verify --deep --strict "$mount_point/${APP_NAME}.app"
   assert_archs "$mount_point/${APP_NAME}.app/Contents/MacOS/Toki" "$expected_archs"
   assert_archs "$mount_point/${APP_NAME}.app/Contents/PlugIns/TokiWidgets.appex/Contents/MacOS/TokiWidgets" "$expected_archs"
+  assert_archs "$mount_point/${APP_NAME}.app/Contents/MacOS/TokiResetWake" "$expected_archs"
   cleanup_mount
   echo "    mounted, verified ($expected_archs), and detached cleanly: $dmg_path"
 }

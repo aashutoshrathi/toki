@@ -156,3 +156,12 @@ Settings > Updates also has a channel picker. Stable (the default) only ever off
 Automatic updates are on by default, and an existing choice from earlier versions is kept. When enabled, Toki installs newer releases and restarts without asking. Homebrew installs update through their cask. Direct installs download the DMG, verify bundle identity, version, and code signature, and replace the app after Toki exits. Automatic installs follow the selected Stable or Beta channel; after restart, Toki shows a dismissible success notice. When automatic updates are off, use the banner's Update button. Set `TOKI_MOCK_UPDATE_VERSION=9.9.9` to preview the banner while developing; the mock never installs automatically.
 
 Rotating diagnostics go to `~/.toki/logs/toki.log` — error categories and status codes only, never credentials, config, prompts, session titles, workspace names, or full paths. "Send debug report" creates a local attachment and opens the share picker; nothing is sent automatically.
+## Sleep and banked resets
+
+Open **Settings → Auto-redeem resets** and set how many minutes before expiry to redeem a banked Claude or Codex reset. The **Mac sleep** picker offers three modes.
+
+- **Check after wake** refreshes usage on wake and evaluates both enabled rules. An expired credit is already unavailable.
+- **Stay awake during expiry window** prevents idle system sleep while an eligible credit is close to expiry. The display can still sleep. This works when Toki is running and the Mac is awake as the window opens.
+- **Wake for expiry window** also asks macOS to wake about 30 seconds before the earliest upcoming expiry window. Click **Copy setup command**, run it in Terminal as your usual user, and click **Check setup**. The installer asks for administrator access once and installs a wake-only helper for your account. Toki schedules only the next wake and cancels it when it becomes unnecessary or you quit normally.
+
+Leave Toki running and keep a laptop plugged in with its lid open for reliable scheduled wake. The Mac needs a working network connection before the credit expires. To remove the helper, switch back to **Check after wake** and run the copied setup command again with `--uninstall` appended.

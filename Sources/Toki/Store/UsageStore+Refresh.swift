@@ -93,7 +93,7 @@ extension UsageStore {
             snapshots = sorted
             lastUpdated = Date()
             updateDerivedState(for: sorted)
-            autoRedeemResets(in: sorted, at: startedAt)
+            autoRedeemResets(in: sorted, at: Date())
             // This refresh started after the reset completed. Release the guard only when the
             // account came back with a fresh, non-error reading; a cached 429 substitute or a
             // failed row must keep auto-redeem blocked.

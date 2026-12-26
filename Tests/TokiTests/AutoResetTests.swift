@@ -5,6 +5,67 @@ final class AutoResetTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let weekEnd = Date(timeIntervalSince1970: 1_800_000_000 + 86_400)
 
+    func testSleepModesUseTheSameExpiryWindow() {
+        let expiry = now.addingTimeInterval(600)
+        let candidate = ResetExpiryCandidate(expiry: expiry, retryAt: nil)
+        let opensAt = now.addingTimeInterval(300)
+        let wakesAt = opensAt.addingTimeInterval(-30)
+
+        for mode in ResetSleepMode.allCases {
+            let before = ResetExpiryPlan(candidates: [candidate], inFlightExpiries: [], minutes: 5, mode: mode, now: now)
+            XCTAssertEqual(before.nextCheck, mode == .scheduleWake ? wakesAt : opensAt)
+            XCTAssertEqual(before.scheduledWake, mode == .scheduleWake ? wakesAt : nil)
+            XCTAssertNil(before.holdUntil)
+
+            let atWake = ResetExpiryPlan(candidates: [candidate], inFlightExpiries: [], minutes: 5, mode: mode, now: wakesAt)
+            XCTAssertEqual(atWake.nextCheck, opensAt)
+            XCTAssertNil(atWake.scheduledWake)
+            XCTAssertEqual(atWake.holdUntil, mode == .scheduleWake ? expiry : nil)
+
+            let inside = ResetExpiryPlan(candidates: [candidate], inFlightExpiries: [], minutes: 5, mode: mode, now: opensAt)
+            XCTAssertEqual(inside.holdUntil, mode == .onWake ? nil : expiry)
+        }
+    }
+
+    func testSleepPlanKeepsInFlightRedemptionAwakeAndSkipsRetriesAfterExpiry() {
+        let expiry = now.addingTimeInterval(120)
+        let retry = now.addingTimeInterval(60)
+        let pending = ResetExpiryCandidate(expiry: expiry, retryAt: retry)
+        let tooLate = ResetExpiryCandidate(expiry: retry, retryAt: retry)
+        let plan = ResetExpiryPlan(candidates: [pending, tooLate], inFlightExpiries: [], minutes: 5, mode: .keepAwake, now: now)
+        XCTAssertEqual(plan.nextCheck, retry)
+        XCTAssertEqual(plan.holdUntil, expiry)
+
+        let redeeming = ResetExpiryPlan(candidates: [], inFlightExpiries: [expiry], minutes: 5, mode: .keepAwake, now: now)
+        XCTAssertEqual(redeeming.holdUntil, expiry)
+
+        let done = ResetExpiryPlan(candidates: [pending, tooLate], inFlightExpiries: [expiry], minutes: 5, mode: .keepAwake, now: expiry)
+        XCTAssertNil(done.nextCheck)
+        XCTAssertNil(done.holdUntil)
+    }
+
+    func testSleepPlanningSkipsConsumedAndNonRedeemableGrants() {
+        let firstExpiry = now.addingTimeInterval(300)
+        let secondExpiry = now.addingTimeInterval(600)
+        var account = snapshot(weeklyLeft: 80, credits: 4, expiry: firstExpiry)
+        account.resetCreditGrants = [
+            ResetGrantItem(id: "spent", redemptionID: "spent", label: nil, kind: .standard, count: 1, expiry: firstExpiry),
+            ResetGrantItem(id: "unknown", redemptionID: nil, label: nil, kind: .standard, count: 1, expiry: firstExpiry),
+            ResetGrantItem(id: "empty", redemptionID: "empty", label: nil, kind: .standard, count: 0, expiry: firstExpiry),
+            ResetGrantItem(id: "next", redemptionID: "next", label: nil, kind: .standard, count: 1, expiry: secondExpiry)
+        ]
+        XCTAssertEqual(unredeemedResetExpiries(in: account, lastExpiry: firstExpiry, lastGrantID: "spent", now: now), [secondExpiry])
+    }
+
+    func testOlderPreferencesDefaultToCheckingOnWake() throws {
+        let old = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"autoResetEnabled":true}"#.utf8))
+        XCTAssertEqual(old.autoResetSleepMode, .onWake)
+
+        var next = old
+        next.autoResetSleepMode = .scheduleWake
+        XCTAssertEqual(try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(next)).autoResetSleepMode, .scheduleWake)
+    }
+
     private func snapshot(
         provider: Provider = .codex,
         weeklyLeft: Int,
