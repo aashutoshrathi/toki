@@ -41,5 +41,5 @@ suffix=".${temp_dir##*/}"
 /usr/bin/sudo /bin/mv -f "$helper$suffix" "$helper"
 /usr/bin/sudo /usr/bin/install -o root -g wheel -m 440 "$temp_dir/policy" "$policy$suffix"
 /usr/bin/sudo /bin/mv -f "$policy$suffix" "$policy"
-/usr/bin/sudo -n -k -- "$helper" cancel
+/usr/bin/sudo -n -k -- "$helper" check
 echo 'Toki wake helper installed. Click Check setup in Toki.'

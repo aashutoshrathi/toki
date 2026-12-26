@@ -45,6 +45,7 @@ static int update_wake(CFStringRef owner, CFDateRef target) {
 int main(int argc, char **argv) {
     long long uid;
     if (argc != 2 || geteuid() != 0 || !decimal(getenv("SUDO_UID"), &uid) || uid <= 0 || uid >= UINT32_MAX) return 1;
+    if (strcmp(argv[1], "check") == 0) return 0;
     long long seconds = 0;
     if (strcmp(argv[1], "cancel") != 0 &&
         (!decimal(argv[1], &seconds) || seconds <= time(NULL) || seconds > 253402300799LL)) return 1;

@@ -10,7 +10,8 @@ enum ResetWakeStatus: Equatable {
 
 @MainActor
 final class ResetPowerController {
-    private nonisolated static let helperPath = "/Library/PrivilegedHelperTools/local.toki.reset-wake-\(getuid())"
+    private nonisolated static let wakeOwner = "local.toki.reset-wake-\(getuid())"
+    private nonisolated static let helperPath = "/Library/PrivilegedHelperTools/\(wakeOwner)"
     private var assertion: IOPMAssertionID = 0
     private var assertionDeadline: Date?
     private var wakeTarget: Date?
@@ -49,8 +50,8 @@ final class ResetPowerController {
             report(.setupRequired)
             return
         }
-        if didSyncWake, date == appliedWake {
-            report(date.map(ResetWakeStatus.scheduled) ?? .ready)
+        if didSyncWake, date == nil, appliedWake == nil {
+            report(.ready)
             return
         }
         wakeTask = Task {
@@ -62,7 +63,7 @@ final class ResetPowerController {
     private func syncWake() async {
         while true {
             let date = wakeTarget
-            let success = await Self.applyWake(date)
+            let success = await Self.applyWake(date, verifyExisting: didSyncWake && date == appliedWake)
             didSyncWake = success
             if success { appliedWake = date }
             guard date == wakeTarget else { continue }
@@ -82,18 +83,24 @@ final class ResetPowerController {
         }
     }
 
-    private nonisolated static func applyWake(_ date: Date?) async -> Bool {
-        let target = date.map { String(Int64($0.timeIntervalSince1970.rounded(.up))) } ?? "cancel"
+    private nonisolated static func applyWake(_ date: Date?, verifyExisting: Bool) async -> Bool {
         return (try? await CLIJSONProcess.run { _ in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            process.arguments = ["-n", "-k", "--", helperPath, target]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
+            let seconds = date.flatMap { Int64(exactly: $0.timeIntervalSince1970.rounded(.up)) }
+            if date != nil, seconds == nil { return false }
+            if verifyExisting, let seconds {
+                // The OS queue can change independently of Toki, including during a helper reinstall.
+                let events = IOPMCopyScheduledPowerEvents()?.takeRetainedValue() as? [[String: Any]] ?? []
+                let expectedDate = Date(timeIntervalSince1970: TimeInterval(seconds))
+                if events.contains(where: { event in
+                    (event[kIOPMPowerEventAppNameKey] as? String) == wakeOwner
+                        && (event[kIOPMPowerEventTypeKey] as? String) == kIOPMAutoWake
+                        && (event[kIOPMPowerEventTimeKey] as? Date) == expectedDate
+                }) {
+                    return true
+                }
+            }
+            let arguments = ["-n", "-k", "--", helperPath, seconds.map { String($0) } ?? "cancel"]
+            return Shell.output("/usr/bin/sudo", arguments, timeout: 10) != nil
         }) ?? false
     }
 }
