@@ -66,6 +66,7 @@ toki remote devices revoke <id> --yes
 
 toki open [accounts|agents|analytics|events|settings|setup|changelog]
 toki open settings --section remote
+toki open settings --section resets
 toki toggle | close | highlight | quit --yes
 
 toki config show                           # ~/.toki/config.json with secrets redacted

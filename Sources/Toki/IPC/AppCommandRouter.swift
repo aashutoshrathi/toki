@@ -507,7 +507,7 @@ final class AppCommandRouter {
                 case "settings":
                     let section = sectionRaw.flatMap { SettingsFocusSection(rawValue: $0.lowercased()) }
                     if let sectionRaw, section == nil {
-                        return .failure(requestID: id, code: "invalid_arguments", message: "Unknown settings section `\(sectionRaw)`. Use `remote` or `updates`.", exitCode: Int(CLIExitCode.invalidArguments.rawValue))
+                        return .failure(requestID: id, code: "invalid_arguments", message: "Unknown settings section `\(sectionRaw)`. Use `remote`, `resets`, or `updates`.", exitCode: Int(CLIExitCode.invalidArguments.rawValue))
                     }
                     destination = .settings(section)
                 case "changelog": destination = .changelog

@@ -12,6 +12,14 @@ enum ResetSleepMode: String, CaseIterable, Codable {
         case .scheduleWake: "Wake for expiry window"
         }
     }
+
+    var detail: String {
+        switch self {
+        case .onWake: "Recheck your enabled rules when the Mac wakes."
+        case .keepAwake: "Prevent idle sleep while a credit is close to expiry."
+        case .scheduleWake: "Wake before an expiry window. One-time admin setup."
+        }
+    }
 }
 
 struct ResetExpiryCandidate {

@@ -2,11 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-private enum SettingsAnchor: Hashable {
-    case remoteControl
-    case updates
-}
-
 // Top-level "where can my phone reach this Mac" choice, mapped onto the underlying host/app modes.
 private enum ReachMode: Hashable {
     case network
@@ -56,9 +51,7 @@ final class TailscaleStatusPollingController: ObservableObject {
 struct ConfigPage: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var updateChecker: UpdateChecker
-    var focusSection: SettingsFocusSection? = nil
-    var focusToken: UUID = UUID()
-    var onClose: () -> Void
+    @ObservedObject var navigation: MenuNavigation
     @State private var isVisible = false
     @StateObject private var tailscalePolling = TailscaleStatusPollingController(
         timer: Timer.publish(every: 5, on: .main, in: .common)
@@ -74,7 +67,7 @@ struct ConfigPage: View {
                 Button {
                     tailscalePolling.stop()
                     isVisible = false
-                    onClose()
+                    navigation.showConfig = false
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 13, weight: .semibold))
@@ -88,12 +81,18 @@ struct ConfigPage: View {
                 Text("Settings")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
+                Button("Resets", systemImage: "arrow.counterclockwise") {
+                    navigation.navigate(to: .settings(.resets))
+                }
+                .controlSize(.small)
+                .help("Jump to reset settings")
+                .pointerOnHover()
             }
             SettingsPanel(
                 store: store,
                 updateChecker: updateChecker,
-                focusSection: focusSection,
-                focusToken: focusToken,
+                focusSection: navigation.focusSettingsSection,
+                focusToken: navigation.settingsFocusToken,
                 isVisible: isVisible,
                 tailscalePolling: tailscalePolling
             )
@@ -173,7 +172,7 @@ struct SettingsPanel: View {
                     sectionHeader("Remote Control")
 
                     remoteControlCard
-                        .id(SettingsAnchor.remoteControl)
+                        .id(SettingsFocusSection.remote)
 
                     sectionHeader("Permissions")
 
@@ -393,11 +392,14 @@ struct SettingsPanel: View {
                 .settingsCard()
 
                 sectionHeader("Resets")
+                    .id(SettingsFocusSection.resets)
+
+                resetSleepCard
 
                 autoResetCard
 
                 sectionHeader("Updates")
-                    .id(SettingsAnchor.updates)
+                    .id(SettingsFocusSection.updates)
 
                 HStack(spacing: 8) {
                     cardLabel(
@@ -534,13 +536,8 @@ struct SettingsPanel: View {
 
     private func scrollToFocusedSection(proxy: ScrollViewProxy) {
         guard let focusSection else { return }
-        let anchor: SettingsAnchor
-        switch focusSection {
-        case .remote: anchor = .remoteControl
-        case .updates: anchor = .updates
-        }
         withAnimation(.easeOut(duration: 0.2)) {
-            proxy.scrollTo(anchor, anchor: .top)
+            proxy.scrollTo(focusSection, anchor: .top)
         }
     }
 
@@ -677,6 +674,12 @@ struct SettingsPanel: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
 
+                    if store.preferences.autoResetWeeklyPercentLeft == nil {
+                        Text("Enter a percentage to enable the weekly rule.")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 34)
+                    }
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Weekly quota rule. Both conditions must match.")
@@ -708,71 +711,102 @@ struct SettingsPanel: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
-
-                Text("The expiry rule is sufficient on its own, even if the weekly rule does not match.")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 34)
-                    .padding(.trailing, 8)
-                    .padding(.bottom, 8)
-
-                if store.preferences.autoResetMinutesBeforeExpiry != nil {
-                    resetSleepSettings
-                }
-
-                if store.preferences.autoResetWeeklyPercentLeft == nil {
-                    Text("Enter a percentage to enable the weekly rule.")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.orange)
-                        .padding(.leading, 34)
-                        .padding(.bottom, 8)
-                }
             }
         }
         .settingsCard()
         .accessibilityIdentifier("AutoResetCard")
     }
 
-    private var resetSleepSettings: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Picker("Mac sleep", selection: binding(\.autoResetSleepMode)) {
-                ForEach(ResetSleepMode.allCases, id: \.self) { mode in
-                    Text(mode.label).tag(mode)
-                }
-            }
-            .controlSize(.small)
-            .font(.system(size: 11))
+    private var resetSleepCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Mac sleep for resets", systemImage: "moon")
+                .font(.system(size: 12, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
 
-            if store.preferences.autoResetSleepMode == .scheduleWake {
-                switch store.resetWakeStatus {
-                case .scheduled(let date):
-                    Text("Next wake \(date.formatted(date: .abbreviated, time: .shortened)).")
-                case .ready:
-                    Text("Wake helper ready. No wake is currently scheduled.")
-                case .failed, .setupRequired, .none:
-                    Text(store.resetWakeStatus == .failed
-                         ? "macOS couldn’t schedule a wake. Check or reinstall the helper."
-                         : "Scheduled wake needs a one-time administrator setup.")
-                    if let script = Bundle.main.url(forResource: "install-reset-wake", withExtension: "sh") {
-                        HStack {
-                            Button("Copy setup command") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString("/bin/bash '\(shellEscaped(script.path))'", forType: .string)
-                            }
-                            Button("Check setup") { store.scheduleExpiringResetCheck(at: Date()) }
-                        }
-                        .controlSize(.small)
-                        Text("Run the copied command in Terminal, then click Check setup.")
+            VStack(spacing: 3) {
+                ForEach(ResetSleepMode.allCases, id: \.self, content: resetSleepOption)
+            }
+
+            Group {
+                if !store.preferences.autoResetEnabled {
+                    Text("Turn on auto-redeem below to use this setting.")
+                } else if store.preferences.autoResetSleepMode != .onWake {
+                    if store.preferences.autoResetMinutesBeforeExpiry == nil {
+                        Text("Enter how many minutes before expiry to redeem below.")
+                    } else if store.preferences.autoResetSleepMode == .scheduleWake {
+                        resetWakeSetup
                     }
                 }
-                Text("Keep Toki running and the Mac plugged in with the lid open for reliable wake.")
             }
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 8)
         }
-        .font(.system(size: 9))
-        .foregroundStyle(.secondary)
-        .padding(.leading, 34)
-        .padding(.trailing, 8)
-        .padding(.bottom, 8)
+        .padding(8)
+        .settingsCard()
+        .accessibilityIdentifier("ResetSleepCard")
+    }
+
+    private func resetSleepOption(_ mode: ResetSleepMode) -> some View {
+        let selected = store.preferences.autoResetSleepMode == mode
+        return Button {
+            guard !selected else { return }
+            var next = store.preferences
+            next.autoResetSleepMode = mode
+            store.updatePreferences(next)
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(mode.label)
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(mode.detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background {
+                RoundedRectangle(cornerRadius: 6).fill(selected ? Color.accentColor.opacity(0.12) : .clear)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointerOnHover()
+        .accessibilityLabel(mode.label)
+        .accessibilityHint(mode.detail)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var resetWakeSetup: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            switch store.resetWakeStatus {
+            case .scheduled(let date):
+                Text("Next wake \(date.formatted(date: .abbreviated, time: .shortened)).")
+            case .ready:
+                Text("Wake helper ready. No wake is currently scheduled.")
+            case .failed, .setupRequired, .none:
+                if store.resetWakeStatus == .failed {
+                    Text("macOS couldn’t schedule a wake. Check or reinstall the helper.")
+                }
+                if let script = Bundle.main.url(forResource: "install-reset-wake", withExtension: "sh") {
+                    HStack {
+                        Button("Copy setup command") {
+                            copyToPasteboard("/bin/bash '\(shellEscaped(script.path))'")
+                        }
+                        Button("Check setup") { store.scheduleExpiringResetCheck(at: Date()) }
+                    }
+                    .controlSize(.small)
+                    Text("Run the copied command in Terminal, then click Check setup.")
+                }
+            }
+            Text("For reliable wake-ups, keep Toki running and leave the Mac plugged in with the lid open.")
+        }
     }
 
     // 100 would spend a reset the moment one is banked.
