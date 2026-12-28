@@ -2,12 +2,17 @@
 
 ## 3.4.12
 
-One Line: Toki can wake your Mac before a banked reset expires.
+One Line: Toki can wake your Mac before a banked reset expires and flag Claude Code sign-in expiry.
 
 ### What's new
 
 - **Auto-redeem catches up when your Mac wakes.** Toki refreshes Claude and Codex quota on wake so it can redeem a valid reset as soon as either enabled rule matches.
 - **Two sleep options for the expiry rule.** Click **Resets** at the top of Settings to find **Mac sleep for resets**. Toki can prevent idle sleep during an expiry window or schedule macOS to wake shortly before it. Scheduled wake requires a one-time administrator setup. Keep Toki running and leave a laptop plugged in with its lid open for reliable wake.
+- **Claude Code sign-in expiry alerts.** Toki records expiry in Events and can notify you when Claude Code needs you to sign in again. Alerts follow your notification and Do Not Disturb settings.
+
+### Fixes
+
+- **Claude reset checks distinguish a blocked request from an unknown result.** CLI JSON reports when the reset request was never sent and includes a numeric retry delay when Claude provides one. A rate-limited manual or CLI reset check no longer forces an immediate usage refresh. Thanks to [@alejandrosml](https://github.com/alejandrosml) in [#241](https://github.com/aashutoshrathi/toki/pull/241).
 
 ## 3.4.11 - 2026-12-23
 
