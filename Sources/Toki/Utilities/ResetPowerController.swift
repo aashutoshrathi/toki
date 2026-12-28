@@ -17,12 +17,21 @@ final class ResetPowerController {
     private var wakeTarget: Date?
     private var appliedWake: Date?
     private var didSyncWake = false
+    private var isSchedulingEnabled = false
     private var attemptedDisabledCleanup = false
     private var stopping = false
     private var wakeTask: Task<Void, Never>?
     private var reportStatus: ((ResetWakeStatus) -> Void)?
 
     var needsWakeCleanup: Bool { wakeTask != nil || appliedWake != nil }
+
+    nonisolated static func shouldSkipDisabledCleanup(
+        schedulingEnabled: Bool,
+        appliedWake: Date?,
+        attemptedDisabledCleanup: Bool
+    ) -> Bool {
+        !schedulingEnabled && appliedWake == nil && attemptedDisabledCleanup
+    }
 
     func holdIdleSleep(until deadline: Date?) {
         guard !stopping, deadline != assertionDeadline else { return }
@@ -43,17 +52,24 @@ final class ResetPowerController {
 
     func updateWake(to date: Date?, schedulingEnabled: Bool, report: @escaping (ResetWakeStatus) -> Void) {
         guard !stopping else { return }
-        guard schedulingEnabled || !attemptedDisabledCleanup else { return }
-        attemptedDisabledCleanup = !schedulingEnabled
+        guard !Self.shouldSkipDisabledCleanup(
+            schedulingEnabled: schedulingEnabled,
+            appliedWake: appliedWake,
+            attemptedDisabledCleanup: attemptedDisabledCleanup
+        ) else { return }
+        isSchedulingEnabled = schedulingEnabled
+        if schedulingEnabled { attemptedDisabledCleanup = false }
         wakeTarget = date
         reportStatus = report
         guard wakeTask == nil else { return }
         guard FileManager.default.isExecutableFile(atPath: Self.helperPath) else {
             didSyncWake = false
+            if !schedulingEnabled { attemptedDisabledCleanup = true }
             report(.setupRequired)
             return
         }
         if didSyncWake, date == nil, appliedWake == nil {
+            if !schedulingEnabled { attemptedDisabledCleanup = true }
             report(.ready)
             return
         }
@@ -72,6 +88,9 @@ final class ResetPowerController {
             didSyncWake = success
             if success { appliedWake = date }
             guard date == wakeTarget else { continue }
+            if !isSchedulingEnabled, date == nil, success {
+                attemptedDisabledCleanup = true
+            }
             reportStatus?(success ? (date.map(ResetWakeStatus.scheduled) ?? .ready) : .failed)
             return
         }
@@ -92,21 +111,29 @@ final class ResetPowerController {
         }
     }
 
+    private nonisolated static func hasScheduledWake(matching expectedDate: Date? = nil) -> Bool {
+        let events = IOPMCopyScheduledPowerEvents()?.takeRetainedValue() as? [[String: Any]] ?? []
+        return events.contains { event in
+            guard (event[kIOPMPowerEventAppNameKey] as? String) == wakeOwner,
+                  (event[kIOPMPowerEventTypeKey] as? String) == kIOPMAutoWake else {
+                return false
+            }
+            guard let expectedDate else { return true }
+            return (event[kIOPMPowerEventTimeKey] as? Date) == expectedDate
+        }
+    }
+
     private nonisolated static func applyWake(_ date: Date?, verifyExisting: Bool) async -> Bool {
         return (try? await CLIJSONProcess.run { _ in
             let seconds = date.flatMap { Int64(exactly: $0.timeIntervalSince1970.rounded(.up)) }
             if date != nil, seconds == nil { return false }
-            if verifyExisting, let seconds {
+            if let seconds {
                 // The OS queue can change independently of Toki, including during a helper reinstall.
-                let events = IOPMCopyScheduledPowerEvents()?.takeRetainedValue() as? [[String: Any]] ?? []
-                let expectedDate = Date(timeIntervalSince1970: TimeInterval(seconds))
-                if events.contains(where: { event in
-                    (event[kIOPMPowerEventAppNameKey] as? String) == wakeOwner
-                        && (event[kIOPMPowerEventTypeKey] as? String) == kIOPMAutoWake
-                        && (event[kIOPMPowerEventTimeKey] as? Date) == expectedDate
-                }) {
+                if verifyExisting, hasScheduledWake(matching: Date(timeIntervalSince1970: TimeInterval(seconds))) {
                     return true
                 }
+            } else if !hasScheduledWake() {
+                return true
             }
             let arguments = ["-n", "-k", "--", helperPath, seconds.map { String($0) } ?? "cancel"]
             return Shell.output("/usr/bin/sudo", arguments, timeout: 10) != nil

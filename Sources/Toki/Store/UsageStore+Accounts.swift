@@ -330,6 +330,7 @@ extension UsageStore {
                 refreshCodexAfterReset(accountID: accountID)
             }
             completion?(result)
+            if case .expiringBy = condition { checkOtherExpiringCredits = true }
         }
         return true
     }
@@ -398,9 +399,9 @@ extension UsageStore {
                 releaseAutoRedeem(claim, for: snapshot)
             }
         case .failure(let error) where error is ResetNotAttempted:
-            // Cached rows still get a live preflight. A network that is coming back after sleep
-            // should not put a credit on the regular provider backoff if no request was sent.
-            releaseAutoRedeem(claim, for: snapshot, retrySoon: snapshot.isCached || isConnectivityFailure(error))
+            // Only retry quickly on connectivity failures so a cached row hitting HTTP 429
+            // still gets the regular provider backoff.
+            releaseAutoRedeem(claim, for: snapshot, retrySoon: isConnectivityFailure(error))
         case .failure:
             break
         }

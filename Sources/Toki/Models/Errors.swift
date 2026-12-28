@@ -30,6 +30,12 @@ struct HTTPStatusError: LocalizedError {
 
 struct ResetNotAttempted: LocalizedError {
     let reason: String
+    let underlyingError: Error?
+
+    init(reason: String, underlyingError: Error? = nil) {
+        self.reason = reason
+        self.underlyingError = underlyingError
+    }
 
     var errorDescription: String? { reason }
 }

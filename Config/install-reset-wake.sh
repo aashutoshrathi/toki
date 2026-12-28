@@ -14,9 +14,15 @@ helper="$helper_dir/$name"
 policy="$policy_dir/toki-reset-wake-$uid"
 
 if [[ "${1:-}" == --uninstall ]]; then
-  if [[ -x "$helper" ]]; then /usr/bin/sudo -- "$helper" cancel; fi
+  cancel_status=0
+  if [[ -x "$helper" ]]; then
+    /usr/bin/sudo -- "$helper" cancel || cancel_status=$?
+    if [[ "$cancel_status" -ne 0 ]]; then
+      echo 'Warning: could not cancel any scheduled Toki wake event; check pmset -g sched.' >&2
+    fi
+  fi
   /usr/bin/sudo /bin/rm -f "$policy" "$helper"
-  exit 0
+  exit "$cancel_status"
 fi
 
 bundle_contents="$(cd "$(/usr/bin/dirname "$0")/.." && pwd)"

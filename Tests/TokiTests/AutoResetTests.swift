@@ -90,6 +90,43 @@ final class AutoResetTests: XCTestCase {
         XCTAssertEqual(autoRedeemRetries(afterReleasing: nearExpiry, expiryRuleMatches: false, retrySoon: true, now: now)[.expiry], now.addingTimeInterval(5))
     }
 
+    func testConnectivityFailureUnwrapsResetNotAttemptedUnderlyingError() {
+        let timedOut = URLError(.timedOut)
+        let wrappedTimeout = ResetNotAttempted(reason: timedOut.localizedDescription, underlyingError: timedOut)
+        XCTAssertTrue(isConnectivityFailure(wrappedTimeout))
+
+        let cancelled = URLError(.cancelled)
+        let wrappedCancelled = ResetNotAttempted(reason: cancelled.localizedDescription, underlyingError: cancelled)
+        XCTAssertFalse(isConnectivityFailure(wrappedCancelled))
+
+        let rateLimited = HTTPStatusError(statusCode: 429, body: "Too many requests")
+        let wrapped429 = ResetNotAttempted(reason: rateLimited.localizedDescription, underlyingError: rateLimited)
+        XCTAssertFalse(isConnectivityFailure(wrapped429))
+    }
+
+    func testDisabledWakeCleanupRetriesWhileAWakeRemainsApplied() {
+        XCTAssertFalse(ResetPowerController.shouldSkipDisabledCleanup(
+            schedulingEnabled: true,
+            appliedWake: nil,
+            attemptedDisabledCleanup: true
+        ))
+        XCTAssertFalse(ResetPowerController.shouldSkipDisabledCleanup(
+            schedulingEnabled: false,
+            appliedWake: now.addingTimeInterval(600),
+            attemptedDisabledCleanup: true
+        ))
+        XCTAssertFalse(ResetPowerController.shouldSkipDisabledCleanup(
+            schedulingEnabled: false,
+            appliedWake: nil,
+            attemptedDisabledCleanup: false
+        ))
+        XCTAssertTrue(ResetPowerController.shouldSkipDisabledCleanup(
+            schedulingEnabled: false,
+            appliedWake: nil,
+            attemptedDisabledCleanup: true
+        ))
+    }
+
     @MainActor
     func testWakeQueuesFreshRefreshIfOneIsAlreadyRunning() {
         let store = UsageStore(startsAutomatically: false)

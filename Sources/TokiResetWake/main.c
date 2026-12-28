@@ -23,24 +23,38 @@ static int update_wake(CFStringRef owner, CFDateRef target) {
     CFIndex count = events ? CFArrayGetCount(events) : 0;
     int found_target = 0;
     int success = 1;
+    if (target) {
+        for (CFIndex index = 0; index < count; index++) {
+            CFDictionaryRef event = CFArrayGetValueAtIndex(events, index);
+            CFStringRef type = CFDictionaryGetValue(event, CFSTR(kIOPMPowerEventTypeKey));
+            CFStringRef app = CFDictionaryGetValue(event, CFSTR(kIOPMPowerEventAppNameKey));
+            CFDateRef date = CFDictionaryGetValue(event, CFSTR(kIOPMPowerEventTimeKey));
+            if (type && app && date && CFEqual(type, wake) && CFEqual(app, owner) && CFEqual(target, date)) {
+                found_target = 1;
+                break;
+            }
+        }
+        // Schedule the replacement first so a scheduling failure keeps any working wake intact.
+        if (!found_target && IOPMSchedulePowerEvent(target, owner, wake) != kIOReturnSuccess) {
+            if (events) CFRelease(events);
+            return 0;
+        }
+    }
+    int kept_target = 0;
     for (CFIndex index = 0; index < count; index++) {
         CFDictionaryRef event = CFArrayGetValueAtIndex(events, index);
         CFStringRef type = CFDictionaryGetValue(event, CFSTR(kIOPMPowerEventTypeKey));
         CFStringRef app = CFDictionaryGetValue(event, CFSTR(kIOPMPowerEventAppNameKey));
         CFDateRef date = CFDictionaryGetValue(event, CFSTR(kIOPMPowerEventTimeKey));
         if (!type || !app || !date || !CFEqual(type, wake) || !CFEqual(app, owner)) continue;
-        if (target && CFEqual(target, date) && !found_target) {
-            found_target = 1;
+        if (target && CFEqual(target, date) && !kept_target) {
+            kept_target = 1;
         } else {
             IOReturn cancelled = IOPMCancelScheduledPowerEvent(date, owner, wake);
             if (cancelled != kIOReturnSuccess && cancelled != kIOReturnNotFound) success = 0;
         }
     }
     if (events) CFRelease(events);
-    // Preserve the single-event limit even if powerd refused to cancel an obsolete wake.
-    if (success && target && !found_target) {
-        success = IOPMSchedulePowerEvent(target, owner, wake) == kIOReturnSuccess;
-    }
     return success;
 }
 

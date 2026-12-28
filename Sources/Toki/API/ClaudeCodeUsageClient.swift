@@ -426,7 +426,7 @@ struct ClaudeCodeUsageClient {
                 expectedOrganizationUUID: expectedOrganizationUUID
             )
         } catch {
-            throw ResetNotAttempted(reason: error.localizedDescription)
+            throw ResetNotAttempted(reason: error.localizedDescription, underlyingError: error)
         }
 
         guard let url = URL(string: "https://api.anthropic.com/api/organizations/\(organizationUUID)/reset_rate_limits") else {

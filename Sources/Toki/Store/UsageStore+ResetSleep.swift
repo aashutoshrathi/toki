@@ -81,7 +81,7 @@ func unredeemedExpiringResetCredits(in snapshot: AccountSnapshot, lastExpiry: Da
 extension UsageStore {
     func refreshResetsAfterWake() {
         guard preferences.autoResetEnabled else { return }
-        scheduleExpiringResetCheck(at: Date())
+        autoRedeemResets(in: snapshots, at: Date())
         refreshOnceIdle()
     }
 

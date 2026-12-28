@@ -93,11 +93,9 @@ extension UsageStore {
             snapshots = sorted
             lastUpdated = Date()
             updateDerivedState(for: sorted)
-            autoRedeemResets(in: sorted, at: Date())
             // This refresh started after the reset completed. Release the guard only when the
             // account came back with a fresh, non-error reading; a cached 429 substitute or a
             // failed row must keep auto-redeem blocked.
-            let pendingManualResets = manualResetPending.count
             for id in manualResetPending where (manualResetCompletedAt[id] ?? .distantFuture) < startedAt {
                 if let snapshot = sorted.first(where: { $0.id == id }),
                    !snapshot.isError,
@@ -107,9 +105,7 @@ extension UsageStore {
                     manualResetCompletedAt.removeValue(forKey: id)
                 }
             }
-            if manualResetPending.count != pendingManualResets {
-                scheduleExpiringResetCheck(at: Date())
-            }
+            autoRedeemResets(in: sorted, at: Date())
             refreshServiceStatus(for: sorted)
         }
     }
