@@ -294,6 +294,13 @@ struct SettingsPanel: View {
                 .padding(8)
                 .settingsCard()
 
+                sectionHeader("Resets")
+                    .id(SettingsFocusSection.resets)
+
+                resetSleepCard
+
+                autoResetCard
+
                 sectionHeader("Notifications")
 
                 HStack(spacing: 8) {
@@ -390,13 +397,6 @@ struct SettingsPanel: View {
                 }
                 .padding(8)
                 .settingsCard()
-
-                sectionHeader("Resets")
-                    .id(SettingsFocusSection.resets)
-
-                resetSleepCard
-
-                autoResetCard
 
                 sectionHeader("Updates")
                     .id(SettingsFocusSection.updates)
