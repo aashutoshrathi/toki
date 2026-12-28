@@ -18,7 +18,9 @@ func requestJSON(url: URL, headers: [String: String], timeout: TimeInterval? = n
 
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             let body = String(data: data.prefix(200), encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw HTTPStatusError(statusCode: http.statusCode, body: body)
+            let delay = http.value(forHTTPHeaderField: "Retry-After")
+                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            throw HTTPStatusError(statusCode: http.statusCode, body: body, retryAfterSeconds: delay)
         }
         return try JSONSerialization.jsonObject(with: data)
     } catch {

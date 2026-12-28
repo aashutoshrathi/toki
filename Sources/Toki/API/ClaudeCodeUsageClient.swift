@@ -402,6 +402,27 @@ struct ClaudeCodeUsageClient {
         return (grantID, usage.resetCreditExpiry)
     }
 
+    // Only classify failures before dispatch. A timeout or HTTP error from the
+    // redemption POST cannot tell us whether the grant was spent.
+    static func preflightFailure(_ error: Error) -> ResetNotAttempted {
+        if let http = error as? HTTPStatusError, http.statusCode == 429 {
+            return ResetNotAttempted(
+                reason: "Claude rate-limited the reset check. No reset was sent. Wait before checking again.",
+                underlyingError: error,
+                preflightFailure: .rateLimited,
+                retryAfterSeconds: http.retryAfterSeconds.flatMap { $0 >= 0 ? $0 : nil }
+            )
+        }
+        if error is ClaudeSignInExpiredError || (error as? HTTPStatusError)?.statusCode == 401 {
+            return ResetNotAttempted(
+                reason: "Claude sign-in needs attention. Open Claude Code or try /status, then refresh Toki. No reset was sent.",
+                underlyingError: error,
+                preflightFailure: .signInRequired
+            )
+        }
+        return ResetNotAttempted(reason: error.localizedDescription, underlyingError: error, preflightFailure: .validationFailed)
+    }
+
     static func consumeRateLimitResetCredit(
         account: AccountConfig,
         recordID: String? = nil,
@@ -426,11 +447,11 @@ struct ClaudeCodeUsageClient {
                 expectedOrganizationUUID: expectedOrganizationUUID
             )
         } catch {
-            throw ResetNotAttempted(reason: error.localizedDescription, underlyingError: error)
+            throw preflightFailure(error)
         }
 
         guard let url = URL(string: "https://api.anthropic.com/api/organizations/\(organizationUUID)/reset_rate_limits") else {
-            throw ResetNotAttempted(reason: "Invalid reset endpoint URL for organization \(organizationUUID)")
+            throw ResetNotAttempted(reason: "Invalid Claude reset endpoint URL.", preflightFailure: .validationFailed)
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"

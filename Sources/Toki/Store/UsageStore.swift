@@ -97,6 +97,7 @@ final class UsageStore: ObservableObject {
     var manualResetAt: [String: Date] = [:]
     var manualResetCompletedAt: [String: Date] = [:]
     var manualResetPending: Set<String> = []
+    var throttledManualResets: Set<String> = []
     /// Last non-error quota reading per row, so a loading/error refresh does not look like
     /// the account recovered and re-fire the low-quota alert.
     var lastValidRatios: [String: Double] = [:]

@@ -1063,7 +1063,7 @@ final class AppCommandRouter {
         }
         switch await store.redeemResetCreditAsync(accountID: accountID, creditID: grantID, selectNext: selectNext) {
         case .failure(let err):
-            return .failure(requestID: requestID, code: err.code, message: err.message, exitCode: Int(err.exitCode.rawValue))
+            return .failure(requestID: requestID, code: err.code, message: err.message, exitCode: Int(err.exitCode.rawValue), details: err.details)
         case .success(let outcome):
             return .success(requestID: requestID, data: .object([
                 "account_id": .string(outcome.accountID),
