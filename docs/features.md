@@ -156,3 +156,13 @@ Settings > Updates also has a channel picker. Stable (the default) only ever off
 Automatic updates are on by default, and an existing choice from earlier versions is kept. When enabled, Toki installs newer releases and restarts without asking. Homebrew installs update through their cask. Direct installs download the DMG, verify bundle identity, version, and code signature, and replace the app after Toki exits. Automatic installs follow the selected Stable or Beta channel; after restart, Toki shows a dismissible success notice. When automatic updates are off, use the banner's Update button. Set `TOKI_MOCK_UPDATE_VERSION=9.9.9` to preview the banner while developing; the mock never installs automatically.
 
 Rotating diagnostics go to `~/.toki/logs/toki.log` — error categories and status codes only, never credentials, config, prompts, session titles, workspace names, or full paths. "Send debug report" creates a local attachment and opens the share picker; nothing is sent automatically.
+
+## Sleep and banked resets
+
+In Settings, scroll to **Resets**, just above **Notifications**. **Mac sleep for resets** shows all three modes. Turn on **Auto-redeem resets** below and set how many minutes before expiry Toki should redeem a banked Claude or Codex reset to use either expiry-window mode.
+
+- **Check after wake** refreshes usage on wake and evaluates both enabled rules. An expired credit is already unavailable.
+- **Stay awake during expiry window** prevents idle system sleep while an eligible credit is close to expiry. The display can still sleep. This works when Toki is running and the Mac is awake as the window opens.
+- **Wake for expiry window** also asks macOS to wake about 30 seconds before the earliest upcoming expiry window. Click **Copy setup command**, run it in Terminal as your usual user, and click **Check setup**. The installer asks for administrator access, checks that the app on disk matches the running Toki build, and grants wake permission only to the verified helper for your account. Toki schedules only the next wake and cancels it when it becomes unnecessary or you quit normally.
+
+Leave Toki running and keep a laptop plugged in with its lid open for reliable scheduled wake. The Mac needs a working network connection before the credit expires. Before uninstalling Toki, switch to **Check after wake**, click **Copy removal command**, and run it in Terminal to remove the helper and revoke its permissions.

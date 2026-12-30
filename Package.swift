@@ -9,7 +9,8 @@ let package = Package(
     ],
     products: [
         .executable(name: "Toki", targets: ["Toki"]),
-        .executable(name: "TokiWidgets", targets: ["TokiWidgets"])
+        .executable(name: "TokiWidgets", targets: ["TokiWidgets"]),
+        .executable(name: "TokiResetWake", targets: ["TokiResetWake"])
     ],
     targets: [
         .executableTarget(
@@ -20,6 +21,10 @@ let package = Package(
             ]
         ),
         .target(name: "TokiWidgetShared"),
+        .executableTarget(
+            name: "TokiResetWake",
+            linkerSettings: [.linkedFramework("CoreFoundation"), .linkedFramework("IOKit")]
+        ),
         .executableTarget(
             name: "TokiWidgets",
             dependencies: ["TokiWidgetShared"],

@@ -16,11 +16,8 @@ struct MenuContentView: View {
                 ConfigPage(
                     store: store,
                     updateChecker: updateChecker,
-                    focusSection: navigation.focusSettingsSection,
-                    focusToken: navigation.settingsFocusToken
-                ) {
-                    navigation.showConfig = false
-                }
+                    navigation: navigation
+                )
             } else if navigation.showChangelog {
                 ChangelogPage { navigation.showChangelog = false }
             } else {

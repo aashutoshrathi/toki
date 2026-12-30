@@ -281,31 +281,39 @@ func bestWeeklyResetGroup(in snapshot: AccountSnapshot) -> ResetCreditGroup? {
     return standardGroups.min { ($0.expiry ?? .distantFuture) < ($1.expiry ?? .distantFuture) }
 }
 
+func isUnredeemedExpiry(_ expiry: Date, grantID: String?, lastExpiry: Date?, lastGrantID: String?, now: Date) -> Bool {
+    guard expiry > now else { return false }
+    guard let lastExpiry, abs(expiry.timeIntervalSince(lastExpiry)) < 1 else { return true }
+    guard let grantID, let lastGrantID else { return false }
+    return grantID != lastGrantID
+}
+
+enum ExpiringResetKey: Hashable {
+    case grant(String)
+    case expiry(Date)
+
+    init(expiry: Date, grantID: String?) {
+        self = grantID.map(Self.grant) ?? .expiry(expiry)
+    }
+}
+
 /// For Claude auto-reset, selects the most helpful expiring reset credit.
 func bestExpiringResetGroup(
     in snapshot: AccountSnapshot,
     minutesBeforeExpiry minutes: Int,
     lastRedeemedExpiry: Date?,
     lastRedeemedGrantID: String? = nil,
+    blockedCredits: Set<ExpiringResetKey> = [],
     now: Date
 ) -> ResetCreditGroup? {
     let candidates = snapshot.resetCreditGroups.filter { group in
         guard group.canRedeemNow,
               let expiry = group.expiry,
-              expiry > now,
+              !blockedCredits.contains(ExpiringResetKey(expiry: expiry, grantID: group.grantID)),
               expiry.timeIntervalSince(now) <= TimeInterval(minutes * 60) else {
             return false
         }
-        if let lastRedeemedExpiry {
-            let isSameExpiry = abs(expiry.timeIntervalSince(lastRedeemedExpiry)) < 1
-            if isSameExpiry {
-                if let lastRedeemedGrantID, let currentGrantID = group.grantID, currentGrantID != lastRedeemedGrantID {
-                    return true
-                }
-                return false
-            }
-        }
-        return true
+        return isUnredeemedExpiry(expiry, grantID: group.grantID, lastExpiry: lastRedeemedExpiry, lastGrantID: lastRedeemedGrantID, now: now)
     }
     guard !candidates.isEmpty else { return nil }
 
@@ -336,6 +344,7 @@ func bestExpiringCodexGrant(
     minutesBeforeExpiry minutes: Int,
     lastRedeemedExpiry: Date?,
     lastRedeemedGrantID: String? = nil,
+    blockedCredits: Set<ExpiringResetKey> = [],
     now: Date
 ) -> ResetGrantItem? {
     snapshot.resetCreditGrants.first { grant in
@@ -343,14 +352,11 @@ func bestExpiringCodexGrant(
               let currentGrantID = grant.redemptionID,
               !currentGrantID.isEmpty,
               let expiry = grant.expiry,
-              expiry > now,
+              !blockedCredits.contains(.grant(currentGrantID)),
               expiry.timeIntervalSince(now) <= TimeInterval(minutes * 60) else {
             return false
         }
-        guard let lastRedeemedExpiry else { return true }
-        guard abs(expiry.timeIntervalSince(lastRedeemedExpiry)) < 1 else { return true }
-        guard let lastRedeemedGrantID else { return false }
-        return currentGrantID != lastRedeemedGrantID
+        return isUnredeemedExpiry(expiry, grantID: currentGrantID, lastExpiry: lastRedeemedExpiry, lastGrantID: lastRedeemedGrantID, now: now)
     }
 }
 
@@ -397,6 +403,7 @@ func shouldRedeemExpiringReset(
     minutesBeforeExpiry minutes: Int,
     lastRedeemedExpiry: Date?,
     lastRedeemedGrantID: String? = nil,
+    blockedCredits: Set<ExpiringResetKey> = [],
     now: Date
 ) -> Bool {
     guard canAutoRedeemReset(snapshot.provider),
@@ -410,6 +417,7 @@ func shouldRedeemExpiringReset(
             minutesBeforeExpiry: minutes,
             lastRedeemedExpiry: lastRedeemedExpiry,
             lastRedeemedGrantID: lastRedeemedGrantID,
+            blockedCredits: blockedCredits,
             now: now
         ) != nil
     }
@@ -419,26 +427,17 @@ func shouldRedeemExpiringReset(
             minutesBeforeExpiry: minutes,
             lastRedeemedExpiry: lastRedeemedExpiry,
             lastRedeemedGrantID: lastRedeemedGrantID,
+            blockedCredits: blockedCredits,
             now: now
         ) != nil
     }
     guard snapshot.resetCreditsAvailable > 0,
           let expiry = snapshot.resetCreditExpiry,
-          expiry > now,
+          !blockedCredits.contains(ExpiringResetKey(expiry: expiry, grantID: snapshot.resetCreditGroups.first?.grantID)),
           expiry.timeIntervalSince(now) <= TimeInterval(minutes * 60) else {
         return false
     }
-    guard let lastRedeemedExpiry else {
-        return true
-    }
-    let isSameExpiry = abs(expiry.timeIntervalSince(lastRedeemedExpiry)) < 1
-    if isSameExpiry {
-        if let lastRedeemedGrantID, let currentGrantID = snapshot.resetCreditGroups.first?.grantID, currentGrantID != lastRedeemedGrantID {
-            return true
-        }
-        return false
-    }
-    return true
+    return isUnredeemedExpiry(expiry, grantID: snapshot.resetCreditGroups.first?.grantID, lastExpiry: lastRedeemedExpiry, lastGrantID: lastRedeemedGrantID, now: now)
 }
 
 enum AutoRedeemCondition: Equatable, Sendable {
@@ -490,6 +489,7 @@ func autoRedeemClaim(
     lastRedeemedExpiry: Date?,
     lastRedeemedGrantID: String? = nil,
     blockedTriggers: Set<AutoRedeemClaim.Trigger>,
+    blockedExpiryCredits: Set<ExpiringResetKey> = [],
     now: Date
 ) -> AutoRedeemClaim? {
     guard preferences.autoResetEnabled else {
@@ -515,25 +515,29 @@ func autoRedeemClaim(
             }
             return snapshot.resetCreditGroups.first?.grantID
         }()
-        return AutoRedeemClaim(
-            trigger: .weekly,
-            condition: .weeklyAtOrBelow(
-                threshold,
-                minimumHoursRemaining: preferences.autoResetWeeklyMinHoursRemaining,
-                expectedWindowEnd: windowEnd
-            ),
-            guardDate: windowEnd,
-            detail: "Weekly quota was at \(weekly.percentLeft)% left, at or below your \(threshold)% setting, with more than \(preferences.autoResetWeeklyMinHoursRemaining)h before the natural weekly reset.",
-            creditID: chosenCreditID
-        )
+        if chosenCreditID.map({ blockedExpiryCredits.contains(.grant($0)) }) != true {
+            return AutoRedeemClaim(
+                trigger: .weekly,
+                condition: .weeklyAtOrBelow(
+                    threshold,
+                    minimumHoursRemaining: preferences.autoResetWeeklyMinHoursRemaining,
+                    expectedWindowEnd: windowEnd
+                ),
+                guardDate: windowEnd,
+                detail: "Weekly quota was at \(weekly.percentLeft)% left, at or below your \(threshold)% setting, with more than \(preferences.autoResetWeeklyMinHoursRemaining)h before the natural weekly reset.",
+                creditID: chosenCreditID
+            )
+        }
     }
     if !blockedTriggers.contains(.expiry),
        let minutes = preferences.autoResetMinutesBeforeExpiry,
+       (1...60).contains(minutes),
        shouldRedeemExpiringReset(
            snapshot,
            minutesBeforeExpiry: minutes,
            lastRedeemedExpiry: lastRedeemedExpiry,
            lastRedeemedGrantID: lastRedeemedGrantID,
+           blockedCredits: blockedExpiryCredits,
            now: now
        ) {
         let (expiry, creditID, isFable): (Date, String?, Bool) = {
@@ -543,6 +547,7 @@ func autoRedeemClaim(
                    minutesBeforeExpiry: minutes,
                    lastRedeemedExpiry: lastRedeemedExpiry,
                    lastRedeemedGrantID: lastRedeemedGrantID,
+                   blockedCredits: blockedExpiryCredits,
                    now: now
                ),
                let exp = best.expiry {
@@ -554,6 +559,7 @@ func autoRedeemClaim(
                    minutesBeforeExpiry: minutes,
                    lastRedeemedExpiry: lastRedeemedExpiry,
                    lastRedeemedGrantID: lastRedeemedGrantID,
+                   blockedCredits: blockedExpiryCredits,
                    now: now
                ),
                let exp = best.expiry {
@@ -593,18 +599,21 @@ func autoRedeemRetryAfter(for claim: AutoRedeemClaim, now: Date) -> Date {
 func autoRedeemRetries(
     afterReleasing claim: AutoRedeemClaim,
     expiryRuleMatches: Bool,
+    retrySoon: Bool = false,
     now: Date
 ) -> [AutoRedeemClaim.Trigger: Date] {
+    let regularRetry = autoRedeemRetryAfter(for: claim, now: now)
+    let retryAt = retrySoon ? min(regularRetry, now.addingTimeInterval(15)) : regularRetry
     var retries: [AutoRedeemClaim.Trigger: Date] = [:]
     switch claim.trigger {
     case .weekly:
-        retries[.weekly] = autoRedeemRetryAfter(for: claim, now: now)
+        retries[.weekly] = retryAt
         if expiryRuleMatches {
             // Not yet tried, so it runs as soon as the account's in-flight redeem has finished.
             retries[.expiry] = now.addingTimeInterval(1)
         }
     case .expiry:
-        retries[.expiry] = autoRedeemRetryAfter(for: claim, now: now)
+        retries[.expiry] = retryAt
     }
     return retries
 }

@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -96,11 +97,17 @@ final class UsageStore: ObservableObject {
     var manualResetAt: [String: Date] = [:]
     var manualResetCompletedAt: [String: Date] = [:]
     var manualResetPending: Set<String> = []
+    var throttledManualResets: Set<String> = []
     /// Last non-error quota reading per row, so a loading/error refresh does not look like
     /// the account recovered and re-fire the low-quota alert.
     var lastValidRatios: [String: Double] = [:]
     var expiringResetTimer: Timer?
-    var autoRedeemRetryTimes: [String: Date] = [:]
+    var expiringRedeems: [String: Date] = [:]
+    let resetPower: ResetPowerController?
+    var wakeSubscription: AnyCancellable?
+    @Published var resetWakeStatus: ResetWakeStatus?
+    var autoRedeemRetryTimes: [AutoRedeemRetryKey: Date] = [:]
+    var resetPreflightBackoff: [String: Date] = [:]
     var serviceStatusCheckedAt: Date?
     var isCheckingServiceStatus = false
 
@@ -115,6 +122,7 @@ final class UsageStore: ObservableObject {
             await SpendReportService.loadLocalTotals(providers: providers)
         }
         self.agentRemoteControlIsRunning = agentRemoteControlIsRunning ?? { RemoteControlServer.shared.isRunning }
+        resetPower = startsAutomatically ? ResetPowerController() : nil
         guard startsAutomatically else { return }
         reloadConfig()
         scheduleAgentRefresh()
@@ -131,6 +139,10 @@ final class UsageStore: ObservableObject {
                 self?.connectivityDidChange(isAvailable: isAvailable)
             }
         }
+        wakeSubscription = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refreshResetsAfterWake() }
+            }
     }
 
     var refreshInterval: TimeInterval {

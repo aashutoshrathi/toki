@@ -22,6 +22,7 @@ struct ClaudeSignInExpiredError: LocalizedError, Equatable {
 struct HTTPStatusError: LocalizedError {
     var statusCode: Int
     var body: String
+    var retryAfterSeconds: Int? = nil
 
     var errorDescription: String? {
         "HTTP \(statusCode): \(body.prefix(140))"
@@ -29,7 +30,28 @@ struct HTTPStatusError: LocalizedError {
 }
 
 struct ResetNotAttempted: LocalizedError {
+    enum PreflightFailure: String {
+        case rateLimited = "rate_limited"
+        case signInRequired = "sign_in_required"
+        case validationFailed = "validation_failed"
+    }
+
     let reason: String
+    let underlyingError: Error?
+    let preflightFailure: PreflightFailure?
+    let retryAfterSeconds: Int?
+
+    init(
+        reason: String,
+        underlyingError: Error? = nil,
+        preflightFailure: PreflightFailure? = nil,
+        retryAfterSeconds: Int? = nil
+    ) {
+        self.reason = reason
+        self.underlyingError = underlyingError
+        self.preflightFailure = preflightFailure
+        self.retryAfterSeconds = retryAfterSeconds
+    }
 
     var errorDescription: String? { reason }
 }

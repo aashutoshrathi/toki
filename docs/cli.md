@@ -66,6 +66,7 @@ toki remote devices revoke <id> --yes
 
 toki open [accounts|agents|analytics|events|settings|setup|changelog]
 toki open settings --section remote
+toki open settings --section resets
 toki toggle | close | highlight | quit --yes
 
 toki config show                           # ~/.toki/config.json with secrets redacted
@@ -102,6 +103,22 @@ Pass `--json` on any command (or `--json --version`) to receive one UTF-8 JSON o
 | `7` | Upstream provider, subprocess, port, or I/O failure |
 | `8` | Timeout or unknown mutation outcome (reconcile state before retrying) |
 | `130` | Interrupted |
+
+### Claude reset failures
+
+For `resets redeem --json`, a failed Claude check **before** the reset request
+can return `error.details.reset_request_sent: false` with `preflight_reason`:
+
+- `rate_limited`: wait at least `retry_after_seconds` when supplied (numeric
+  Retry-After), otherwise back off. Recheck the weekly window, account and
+  original grant before any bounded retry. Avoid polling again immediately.
+- `sign_in_required`: restore the Claude Code sign-in and refresh Toki first.
+- `validation_failed`: check the account and grant before proceeding.
+
+The exit code (7) and error code (`provider_unavailable`) are unchanged.
+Without that explicit false flag, a failed command may still have spent the
+grant. Check usage before taking any further action. Never retry based on a
+message substring, a timeout or a missing response.
 
 ## Agent Skill
 
