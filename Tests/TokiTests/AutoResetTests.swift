@@ -82,6 +82,50 @@ final class AutoResetTests: XCTestCase {
         XCTAssertEqual(result.creditID, "ready")
     }
 
+    @MainActor
+    func testMultipleUnconfirmedGrantsStayGuardedAcrossRefreshAndRestart() throws {
+        let expiry = now.addingTimeInterval(180)
+        var account = snapshot(weeklyLeft: 2, credits: 2, expiry: expiry)
+        account.resetCreditGrants = ["first", "second"].map { id in
+            ResetGrantItem(id: id, redemptionID: id, label: nil, kind: .standard, count: 1, expiry: expiry)
+        }
+        let store = UsageStore(startsAutomatically: false)
+        store.setAutoRedeemGuard(expiry, for: .expiry, accountID: account.id, grantID: "first")
+        store.setAutoRedeemGuard(expiry, for: .expiry, accountID: account.id, grantID: "second")
+        let restored = UsageStore(startsAutomatically: false)
+        restored.usageState = try JSONDecoder.toki.decode(UsageState.self, from: JSONEncoder.toki.encode(store.usageState))
+        let blocked = restored.blockedExpiryCredits(accountID: account.id, at: now)
+        XCTAssertEqual(blocked, [.grant("first"), .grant("second")])
+        XCTAssertNil(autoRedeemClaim(
+            for: account, preferences: claimPreferences(weekly: 10, minutes: 5),
+            lastRedeemedWindowEnd: nil, lastRedeemedExpiry: expiry, lastRedeemedGrantID: "second",
+            blockedTriggers: [], blockedExpiryCredits: blocked, now: now
+        ))
+        restored.setAutoRedeemGuard(nil, for: .expiry, accountID: account.id, grantID: "second")
+        XCTAssertEqual(restored.blockedExpiryCredits(accountID: account.id, at: now), [.grant("first")])
+        XCTAssertTrue(restored.blockedExpiryCredits(accountID: "other", at: now).isEmpty)
+        XCTAssertTrue(restored.blockedExpiryCredits(accountID: account.id, at: expiry).isEmpty)
+    }
+
+    @MainActor
+    func testThrottledAccountDelaysTheNextExpiryCheckForAllGrants() throws {
+        let store = UsageStore(startsAutomatically: false)
+        let start = Date()
+        let account = snapshot(weeklyLeft: 80, expiry: start.addingTimeInterval(180))
+        store.config = AppConfig(refreshMinutes: nil, accountLabels: nil, accounts: [
+            AccountConfig(id: account.id, name: account.name, provider: account.provider)
+        ], aiInstructions: nil)
+        store.preferences = claimPreferences(minutes: 5)
+        store.snapshots = [account]
+        let error = ClaudeCodeUsageClient.preflightFailure(HTTPStatusError(statusCode: 429, body: "", retryAfterSeconds: 120))
+        store.finishManualReset(accountID: account.id, result: .failure(error))
+        store.manualResetPending.remove(account.id)
+        store.scheduleExpiringResetCheck(at: start)
+        defer { store.expiringResetTimer?.invalidate() }
+        let check = try XCTUnwrap(store.expiringResetTimer?.fireDate)
+        XCTAssertEqual(check.timeIntervalSince(start), 120, accuracy: 1)
+    }
+
     func testCachedPreflightRetryCanRunAsNetworkComesBack() {
         let expiry = retryClaim(trigger: .expiry, guardDate: now.addingTimeInterval(240))
         XCTAssertEqual(autoRedeemRetries(afterReleasing: expiry, expiryRuleMatches: false, retrySoon: true, now: now)[.expiry], now.addingTimeInterval(15))

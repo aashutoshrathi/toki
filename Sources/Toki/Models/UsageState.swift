@@ -11,6 +11,9 @@ struct UsageState: Codable {
     var autoRedeemedWindowEnds: [String: Date] = [:]
     var autoRedeemedExpiries: [String: Date] = [:]
     var autoRedeemedGrantIDs: [String: String] = [:]
+    // A second grant can become due before the first one disappears from usage.
+    // Keep each attempted ID guarded across refreshes and restarts.
+    var guardedResetGrants: [String: [String: Date]] = [:]
 
     enum CodingKeys: String, CodingKey {
         case accounts
@@ -23,6 +26,7 @@ struct UsageState: Codable {
         case autoRedeemedWindowEnds
         case autoRedeemedExpiries
         case autoRedeemedGrantIDs
+        case guardedResetGrants
     }
 
     init(
@@ -61,6 +65,12 @@ struct UsageState: Codable {
         autoRedeemedWindowEnds = try container.decodeIfPresent([String: Date].self, forKey: .autoRedeemedWindowEnds) ?? [:]
         autoRedeemedExpiries = try container.decodeIfPresent([String: Date].self, forKey: .autoRedeemedExpiries) ?? [:]
         autoRedeemedGrantIDs = try container.decodeIfPresent([String: String].self, forKey: .autoRedeemedGrantIDs) ?? [:]
+        guardedResetGrants = try container.decodeIfPresent([String: [String: Date]].self, forKey: .guardedResetGrants) ?? [:]
+        for (account, grant) in autoRedeemedGrantIDs {
+            if let expiry = autoRedeemedExpiries[account] {
+                guardedResetGrants[account, default: [:]][grant] = expiry
+            }
+        }
     }
 
     // Decodes history one entry at a time:

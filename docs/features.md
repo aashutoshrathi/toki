@@ -159,10 +159,10 @@ Rotating diagnostics go to `~/.toki/logs/toki.log` — error categories and stat
 
 ## Sleep and banked resets
 
-Click **Resets** at the top of Settings. **Mac sleep for resets** shows all three modes. Turn on **Auto-redeem resets** below and set how many minutes before expiry Toki should redeem a banked Claude or Codex reset to use either expiry-window mode.
+In Settings, scroll to **Resets**, just above **Notifications**. **Mac sleep for resets** shows all three modes. Turn on **Auto-redeem resets** below and set how many minutes before expiry Toki should redeem a banked Claude or Codex reset to use either expiry-window mode.
 
 - **Check after wake** refreshes usage on wake and evaluates both enabled rules. An expired credit is already unavailable.
 - **Stay awake during expiry window** prevents idle system sleep while an eligible credit is close to expiry. The display can still sleep. This works when Toki is running and the Mac is awake as the window opens.
-- **Wake for expiry window** also asks macOS to wake about 30 seconds before the earliest upcoming expiry window. Click **Copy setup command**, run it in Terminal as your usual user, and click **Check setup**. The installer asks for administrator access once and installs a wake-only helper for your account. Toki schedules only the next wake and cancels it when it becomes unnecessary or you quit normally.
+- **Wake for expiry window** also asks macOS to wake about 30 seconds before the earliest upcoming expiry window. Click **Copy setup command**, run it in Terminal as your usual user, and click **Check setup**. The installer asks for administrator access, checks that the app on disk matches the running Toki build, and grants wake permission only to the verified helper for your account. Toki schedules only the next wake and cancels it when it becomes unnecessary or you quit normally.
 
-Leave Toki running and keep a laptop plugged in with its lid open for reliable scheduled wake. The Mac needs a working network connection before the credit expires. To remove the helper, switch back to **Check after wake** and run the copied setup command again with `--uninstall` appended.
+Leave Toki running and keep a laptop plugged in with its lid open for reliable scheduled wake. The Mac needs a working network connection before the credit expires. Before uninstalling Toki, switch to **Check after wake**, click **Copy removal command**, and run it in Terminal to remove the helper and revoke its permissions.

@@ -515,17 +515,19 @@ func autoRedeemClaim(
             }
             return snapshot.resetCreditGroups.first?.grantID
         }()
-        return AutoRedeemClaim(
-            trigger: .weekly,
-            condition: .weeklyAtOrBelow(
-                threshold,
-                minimumHoursRemaining: preferences.autoResetWeeklyMinHoursRemaining,
-                expectedWindowEnd: windowEnd
-            ),
-            guardDate: windowEnd,
-            detail: "Weekly quota was at \(weekly.percentLeft)% left, at or below your \(threshold)% setting, with more than \(preferences.autoResetWeeklyMinHoursRemaining)h before the natural weekly reset.",
-            creditID: chosenCreditID
-        )
+        if chosenCreditID.map({ blockedExpiryCredits.contains(.grant($0)) }) != true {
+            return AutoRedeemClaim(
+                trigger: .weekly,
+                condition: .weeklyAtOrBelow(
+                    threshold,
+                    minimumHoursRemaining: preferences.autoResetWeeklyMinHoursRemaining,
+                    expectedWindowEnd: windowEnd
+                ),
+                guardDate: windowEnd,
+                detail: "Weekly quota was at \(weekly.percentLeft)% left, at or below your \(threshold)% setting, with more than \(preferences.autoResetWeeklyMinHoursRemaining)h before the natural weekly reset.",
+                creditID: chosenCreditID
+            )
+        }
     }
     if !blockedTriggers.contains(.expiry),
        let minutes = preferences.autoResetMinutesBeforeExpiry,

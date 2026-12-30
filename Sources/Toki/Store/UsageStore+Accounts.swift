@@ -272,7 +272,6 @@ extension UsageStore {
         let expectedEmail = emailAddress(in: snapshot)
         let expectedOrganizationUUID = snapshot.organizationUUID
         Task {
-            var checkOtherExpiringCredits = false
             let result = await Task.detached { () -> Result<RedeemedReset, Error> in
                 do {
                     if account.provider == .claudeCode {
@@ -296,11 +295,14 @@ extension UsageStore {
                     return .failure(error)
                 }
             }.value
+            let spentNothing = redeemSpentNothing(result)
             defer {
                 resettingAccountIDs.remove(accountID)
                 expiringRedeems.removeValue(forKey: accountID)
-                if checkOtherExpiringCredits {
-                    autoRedeemResets(in: snapshots, at: Date())
+                // A successful or uncertain POST requires a confirming refresh before
+                // another credit can be selected from this account.
+                if spentNothing, case .expiringBy = condition {
+                    autoRedeemResets(in: snapshots.filter { $0.id == accountID }, at: Date())
                 } else {
                     scheduleExpiringResetCheck(at: Date())
                 }
@@ -324,9 +326,8 @@ extension UsageStore {
                 appendEvent(kind: .reset, title: "\(title) failed", detail: error.localizedDescription, deliveredNotification: false)
             }
             // Nothing was spent, so a forced re-read would only replay a rate-limited snapshot and retry at once.
-            if redeemSpentNothing(result) {
+            if spentNothing {
                 completion?(result)
-                if case .expiringBy = condition { checkOtherExpiringCredits = true }
                 return
             }
             // Record completion before the confirming fetch starts, or that fetch looks
@@ -340,7 +341,6 @@ extension UsageStore {
                 refreshCodexAfterReset(accountID: accountID)
             }
             completion?(result)
-            if case .expiringBy = condition { checkOtherExpiringCredits = true }
         }
         return true
     }
@@ -353,6 +353,7 @@ extension UsageStore {
         // Keep the manual guard until a normal refresh brings back a fresh reading.
         if case .failure(let error as ResetNotAttempted) = result, error.preflightFailure == .rateLimited {
             throttledManualResets.insert(accountID)
+            recordResetThrottle(error, accountID: accountID, now: Date())
             return
         }
         refreshOnceIdle()
@@ -364,9 +365,11 @@ extension UsageStore {
             return
         }
         autoRedeemRetryTimes = autoRedeemRetryTimes.filter { $0.value > date }
+        resetPreflightBackoff = resetPreflightBackoff.filter { $0.value > date }
         for snapshot in snapshots {
             guard !resettingAccountIDs.contains(snapshot.id),
                   !manualResetPending.contains(snapshot.id),
+                  resetPreflightBackoff[snapshot.id] == nil,
                   let claim = autoRedeemClaim(
                       for: snapshot,
                       preferences: preferences,
@@ -421,13 +424,23 @@ extension UsageStore {
             case .release:
                 releaseAutoRedeem(claim, for: snapshot)
             }
-        case .failure(let error) where error is ResetNotAttempted:
+        case .failure(let error as ResetNotAttempted):
+            if error.preflightFailure == .rateLimited {
+                recordResetThrottle(error, accountID: snapshot.id, now: Date())
+            }
             // Only retry quickly on connectivity failures so a cached row hitting HTTP 429
             // still gets the regular provider backoff.
             releaseAutoRedeem(claim, for: snapshot, retrySoon: isConnectivityFailure(error))
         case .failure:
             break
         }
+    }
+
+    // Claude throttles the account's preflight GET, shared by both rules and all grants.
+    private func recordResetThrottle(_ error: ResetNotAttempted, accountID: String, now: Date) {
+        let seconds = max(1, error.retryAfterSeconds ?? 60)
+        let until = now.addingTimeInterval(TimeInterval(seconds))
+        resetPreflightBackoff[accountID] = max(until, resetPreflightBackoff[accountID] ?? now)
     }
 
     private func releaseAutoRedeem(_ claim: AutoRedeemClaim, for snapshot: AccountSnapshot, retrySoon: Bool = false) {
@@ -467,11 +480,15 @@ extension UsageStore {
         return expiryClaim
     }
 
-    private func blockedExpiryCredits(accountID: String, at date: Date) -> Set<ExpiringResetKey> {
-        Set(autoRedeemRetryTimes.compactMap { key, retry in
+    func blockedExpiryCredits(accountID: String, at date: Date) -> Set<ExpiringResetKey> {
+        var blocked = Set<ExpiringResetKey>(autoRedeemRetryTimes.compactMap { key, retry in
             guard key.accountID == accountID, retry > date else { return nil }
             return key.expiryCredit
         })
+        for (grant, expiry) in usageState.guardedResetGrants[accountID] ?? [:] where expiry > date {
+            blocked.insert(.grant(grant))
+        }
+        return blocked
     }
 
     private func blockedAutoRedeemTriggers(accountID: String, at date: Date) -> Set<AutoRedeemClaim.Trigger> {
@@ -481,7 +498,7 @@ extension UsageStore {
     private func releaseAutoRedeemGuard(for claim: AutoRedeemClaim, accountID: String) {
         if let current = autoRedeemGuard(for: claim.trigger, accountID: accountID),
            abs(current.timeIntervalSince(claim.guardDate)) < 1 {
-            setAutoRedeemGuard(nil, for: claim.trigger, accountID: accountID)
+            setAutoRedeemGuard(nil, for: claim.trigger, accountID: accountID, grantID: claim.creditID)
         }
     }
 
@@ -492,19 +509,16 @@ extension UsageStore {
         }
     }
 
-    private func setAutoRedeemGuard(_ date: Date?, for trigger: AutoRedeemClaim.Trigger, accountID: String, grantID: String? = nil) {
+    func setAutoRedeemGuard(_ date: Date?, for trigger: AutoRedeemClaim.Trigger, accountID: String, grantID: String?) {
+        if let grantID {
+            usageState.guardedResetGrants[accountID, default: [:]][grantID] = date
+        }
         switch trigger {
         case .weekly:
             usageState.autoRedeemedWindowEnds[accountID] = date
         case .expiry:
             usageState.autoRedeemedExpiries[accountID] = date
-            if date != nil {
-                if let grantID {
-                    usageState.autoRedeemedGrantIDs[accountID] = grantID
-                }
-            } else {
-                usageState.autoRedeemedGrantIDs.removeValue(forKey: accountID)
-            }
+            usageState.autoRedeemedGrantIDs[accountID] = date == nil ? nil : grantID
         }
         StateLoader.save(usageState)
     }

@@ -81,12 +81,6 @@ struct ConfigPage: View {
                 Text("Settings")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Button("Resets", systemImage: "arrow.counterclockwise") {
-                    navigation.navigate(to: .settings(.resets))
-                }
-                .controlSize(.small)
-                .help("Jump to reset settings")
-                .pointerOnHover()
             }
             SettingsPanel(
                 store: store,
@@ -135,6 +129,7 @@ struct SettingsPanel: View {
     @State private var launchAtLoginError: String?
     @State private var isEditingPrompt = false
     @State private var autoResetWeeklyHoursText = ""
+    @State private var resetWakeCommandMessage: String?
     @FocusState private var isEditingAutoResetWeeklyHours: Bool
 
     @ObservedObject private var remoteServer = RemoteControlServer.shared
@@ -737,6 +732,14 @@ struct SettingsPanel: View {
                         resetWakeSetup
                     }
                 }
+                if ResetWakeInstaller.hasInstalledHelper {
+                    Button("Copy removal command") { copyResetWakeCommand(.remove) }
+                        .controlSize(.small)
+                    Text("Switch to Check after wake and run the removal command in Terminal before uninstalling Toki.")
+                }
+                if let resetWakeCommandMessage {
+                    Text(resetWakeCommandMessage)
+                }
             }
             .font(.system(size: 10))
             .foregroundStyle(.secondary)
@@ -794,19 +797,27 @@ struct SettingsPanel: View {
                 if store.resetWakeStatus == .failed {
                     Text("macOS couldn’t schedule a wake. Check or reinstall the helper.")
                 }
-                if let script = Bundle.main.url(forResource: "install-reset-wake", withExtension: "sh") {
-                    HStack {
-                        Button("Copy setup command") {
-                            copyToPasteboard("/bin/bash '\(shellEscaped(script.path))'")
-                        }
-                        Button("Check setup") { store.scheduleExpiringResetCheck(at: Date()) }
+                HStack {
+                    Button("Copy setup command") { copyResetWakeCommand(.install) }
+                    Button("Check setup") {
+                        resetWakeCommandMessage = nil
+                        store.scheduleExpiringResetCheck(at: Date())
                     }
-                    .controlSize(.small)
-                    Text("Run the copied command in Terminal, then click Check setup.")
                 }
+                .controlSize(.small)
+                Text("Run the copied command in Terminal, then click Check setup.")
             }
             Text("For reliable wake-ups, keep Toki running and leave the Mac plugged in with the lid open.")
         }
+    }
+
+    private func copyResetWakeCommand(_ action: ResetWakeInstaller.Action) {
+        guard let command = ResetWakeInstaller.command(for: action) else {
+            resetWakeCommandMessage = "Open a verified Toki app bundle to copy a wake helper command."
+            return
+        }
+        copyToPasteboard(command)
+        resetWakeCommandMessage = action == .install ? "Setup command copied." : "Removal command copied."
     }
 
     // 100 would spend a reset the moment one is banked.

@@ -296,5 +296,9 @@ extension UsageStore {
         usageState.autoRedeemedExpiries = usageState.autoRedeemedExpiries.filter { now.timeIntervalSince($0.value) <= 86_400 }
         let validAccounts = Set(usageState.autoRedeemedExpiries.keys)
         usageState.autoRedeemedGrantIDs = usageState.autoRedeemedGrantIDs.filter { validAccounts.contains($0.key) }
+        usageState.guardedResetGrants = usageState.guardedResetGrants.compactMapValues { grants in
+            let active = grants.filter { $0.value > now }
+            return active.isEmpty ? nil : active
+        }
     }
 }

@@ -101,8 +101,11 @@ extension UsageStore {
                 lastExpiry: usageState.autoRedeemedExpiries[snapshot.id],
                 lastGrantID: usageState.autoRedeemedGrantIDs[snapshot.id],
                 now: date
-            ).map { expiry, key in
-                let retryAt = autoRedeemRetryTimes[AutoRedeemRetryKey(accountID: snapshot.id, expiryCredit: key)]
+            ).compactMap { expiry, key in
+                if case .grant(let id) = key, let guardedUntil = usageState.guardedResetGrants[snapshot.id]?[id],
+                   guardedUntil > date { return nil }
+                let retry = autoRedeemRetryTimes[AutoRedeemRetryKey(accountID: snapshot.id, expiryCredit: key)]
+                let retryAt = [retry, resetPreflightBackoff[snapshot.id]].compactMap { $0 }.max()
                 return ResetExpiryCandidate(expiry: expiry, retryAt: retryAt)
             }
         }

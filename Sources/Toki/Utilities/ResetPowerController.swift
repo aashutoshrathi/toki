@@ -10,8 +10,8 @@ enum ResetWakeStatus: Equatable {
 
 @MainActor
 final class ResetPowerController {
-    private nonisolated static let wakeOwner = "local.toki.reset-wake-\(getuid())"
-    private nonisolated static let helperPath = "/Library/PrivilegedHelperTools/\(wakeOwner)"
+    private nonisolated static let wakeOwner = ResetWakeInstaller.owner
+    private nonisolated static let helperPath = ResetWakeInstaller.helperPath
     private var assertion: IOPMAssertionID = 0
     private var assertionDeadline: Date?
     private var wakeTarget: Date?
@@ -57,6 +57,7 @@ final class ResetPowerController {
             appliedWake: appliedWake,
             attemptedDisabledCleanup: attemptedDisabledCleanup
         ) else { return }
+        if schedulingEnabled && !isSchedulingEnabled { didSyncWake = false }
         isSchedulingEnabled = schedulingEnabled
         if schedulingEnabled { attemptedDisabledCleanup = false }
         wakeTarget = date
@@ -84,10 +85,11 @@ final class ResetPowerController {
             let date = wakeTarget
             // Leave an imminent event in place. The local timer will replan once it is due.
             if let date, !Self.canScheduleWake(at: date, now: Date()) { return }
-            let success = await Self.applyWake(date, verifyExisting: didSyncWake && date == appliedWake)
+            let enabled = isSchedulingEnabled
+            let success = await Self.applyWake(date, verifyExisting: didSyncWake && date == appliedWake, enabled: enabled)
             didSyncWake = success
             if success { appliedWake = date }
-            guard date == wakeTarget else { continue }
+            guard date == wakeTarget, enabled == isSchedulingEnabled else { continue }
             if !isSchedulingEnabled, date == nil, success {
                 attemptedDisabledCleanup = true
             }
@@ -123,19 +125,26 @@ final class ResetPowerController {
         }
     }
 
-    private nonisolated static func applyWake(_ date: Date?, verifyExisting: Bool) async -> Bool {
+    private nonisolated static func applyWake(_ date: Date?, verifyExisting: Bool, enabled: Bool) async -> Bool {
         return (try? await CLIJSONProcess.run { _ in
             let seconds = date.flatMap { Int64(exactly: $0.timeIntervalSince1970.rounded(.up)) }
             if date != nil, seconds == nil { return false }
+            let command: String
             if let seconds {
                 // The OS queue can change independently of Toki, including during a helper reinstall.
                 if verifyExisting, hasScheduledWake(matching: Date(timeIntervalSince1970: TimeInterval(seconds))) {
                     return true
                 }
-            } else if !hasScheduledWake() {
+                command = String(seconds)
+            } else if hasScheduledWake() {
+                command = "cancel"
+            } else if enabled {
+                // An executable can remain after its sudo permission has been removed.
+                command = "check"
+            } else {
                 return true
             }
-            let arguments = ["-n", "-k", "--", helperPath, seconds.map { String($0) } ?? "cancel"]
+            let arguments = ["-n", "-k", "--", helperPath, command]
             return Shell.output("/usr/bin/sudo", arguments, timeout: 10) != nil
         }) ?? false
     }
