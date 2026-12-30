@@ -12,6 +12,7 @@ internal sealed class SettingsDialog : Form {
     private readonly Label _errorLabel = new();
     private readonly CheckBox _privacyCheckBox = new ModernToggle();
     private readonly CheckBox _startupCheckBox = new ModernToggle();
+    private readonly CheckBox _festiveCheckBox = new ModernToggle();
     private readonly bool? _startupRegistered;
     private readonly Button _saveButton;
     private readonly Button _cancelButton;
@@ -22,7 +23,7 @@ internal sealed class SettingsDialog : Form {
         AutoScaleDimensions = new SizeF(96, 96);
         DoubleBuffered = true;
         BackColor = Theme.Background;
-        ClientSize = new Size(640, 480);
+        ClientSize = new Size(640, 560);
         Font = new Font("Segoe UI", 9, FontStyle.Regular, GraphicsUnit.Point);
         ForeColor = Theme.Text;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -51,7 +52,7 @@ internal sealed class SettingsDialog : Form {
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = 1,
             Dock = DockStyle.Top,
-            RowCount = 4
+            RowCount = 6
         };
         content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (var row = 0; row < content.RowCount; row++) {
@@ -129,6 +130,16 @@ internal sealed class SettingsDialog : Form {
         options.Controls.Add(startupNote);
         MaskPaths();
         content.Controls.Add(options, 0, 3);
+        var cosmeticsHeading = Theme.CreateLabel("Cosmetics", 13, Theme.Text, true);
+        cosmeticsHeading.Margin = new Padding(3, 12, 3, 4);
+        content.Controls.Add(cosmeticsHeading, 0, 4);
+        _festiveCheckBox.AutoSize = true;
+        _festiveCheckBox.Text = "Add festive decor to logo";
+        _festiveCheckBox.Name = "FestiveLogoCheckBox";
+        _festiveCheckBox.Checked = settings.FestiveLogo;
+        _festiveCheckBox.ForeColor = Theme.Text;
+        _festiveCheckBox.Margin = new Padding(0, 0, 0, 4);
+        content.Controls.Add(_festiveCheckBox, 0, 5);
         viewport.Controls.Add(content);
         root.Controls.Add(viewport, 0, 0);
 
@@ -176,7 +187,7 @@ internal sealed class SettingsDialog : Form {
     protected override void OnLoad(EventArgs e) {
         base.OnLoad(e);
         var area = Screen.FromControl(this).WorkingArea;
-        var ideal = SizeFromClientSize(new Size(LogicalToDeviceUnits(640), LogicalToDeviceUnits(480)));
+        var ideal = SizeFromClientSize(new Size(LogicalToDeviceUnits(640), LogicalToDeviceUnits(560)));
         var inset = LogicalToDeviceUnits(12);
         Size = new Size(Math.Min(ideal.Width, area.Width - inset), Math.Min(ideal.Height, area.Height - inset));
         Location = new Point(Math.Clamp(Left, area.Left, area.Right - Width),
@@ -295,7 +306,8 @@ internal sealed class SettingsDialog : Form {
             codexExecutable,
             _notificationsCheckBox.Checked,
             _doNotDisturbCheckBox.Checked,
-            _privacyCheckBox.Checked);
+            _privacyCheckBox.Checked,
+            _festiveCheckBox.Checked);
         DialogResult = DialogResult.OK;
         Close();
     }

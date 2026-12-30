@@ -1,3 +1,4 @@
+using Microsoft.Win32;
 using Toki.Core;
 
 namespace Toki.Windows;
@@ -62,12 +63,12 @@ internal sealed partial class MainForm : Form {
         MinimumSize = new Size(680, 440);
         Name = "TokiMainForm";
         StartPosition = FormStartPosition.CenterScreen;
-        Text = "Toki - Windows Preview 4.0.0-preview.12";
+        Text = "Toki - Windows Preview 4.0.0-preview.13";
 
         _brandIcon = BrandIcon.Load();
         _brandImage = _brandIcon.ToBitmap();
         Icon = _brandIcon;
-        _flyout = new TrayFlyout(_brandIcon, _brandImage);
+        _flyout = new TrayFlyout(_brandIcon, _brandImage, FestiveLogo.Visible(_settings.FestiveLogo, DateTimeOffset.Now));
         _flyout.DashboardRequested += ShowDashboard;
         _flyout.SettingsRequested += () => SettingsButton_Click(this, EventArgs.Empty);
         _flyout.RefreshRequested += () => _ = RefreshUsageAsync();
@@ -261,7 +262,24 @@ internal sealed partial class MainForm : Form {
         _ = ScanSessionsAsync();
         _refreshTimer.Start();
         StartAttention();
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
         _ = RefreshUsageAsync();
+    }
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e) {
+        if (e.Mode != PowerModes.Resume) {
+            return;
+        }
+        // A sleeping PC does not fire the refresh timer, so catch up as soon as it wakes.
+        try {
+            if (!IsDisposed && IsHandleCreated && !_exitRequested) {
+                BeginInvoke((Action)(() => {
+                    _ = RefreshUsageAsync();
+                    _ = ScanAttentionAsync();
+                }));
+            }
+        } catch (InvalidOperationException) {
+        }
     }
 
     private void ShowFlyout() {
@@ -301,6 +319,7 @@ internal sealed partial class MainForm : Form {
 
     protected override void Dispose(bool disposing) {
         if (disposing) {
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             _showRegistration?.Unregister(null);
             _flyout.Dispose();
             _openSettings?.Dispose();
@@ -347,8 +366,9 @@ internal sealed partial class MainForm : Form {
             }
 
             RenderSnapshots(snapshots);
-            _activity.Observe(snapshots, DateTimeOffset.UtcNow);
+            var newlyExpired = _activity.Observe(snapshots, DateTimeOffset.UtcNow);
             RenderActivity();
+            DeliverSignInExpiryNotifications(newlyExpired);
             PublishRemote();
             _statusLabel.ForeColor = Theme.MutedText;
             var needsSetup = snapshots.Count(snapshot => snapshot.Setup != ProviderSetup.None);
@@ -484,6 +504,22 @@ internal sealed partial class MainForm : Form {
         _trayIcon.Text = text.Length <= 127 ? text : $"{text[..124]}...";
     }
 
+    private void DeliverSignInExpiryNotifications(IReadOnlyList<ProviderSnapshot> expired) {
+        if (expired.Count == 0) {
+            return;
+        }
+        var now = DateTimeOffset.UtcNow;
+        var suppression = _settings.DoNotDisturb ? " (DND)" : _settings.NotificationsEnabled ? "" : " (notifications disabled)";
+        const string detail = "Quota checks for this account are paused. Open Claude Code or try /status, then refresh Toki.";
+        foreach (var _ in expired) {
+            _activity.Record("Provider", "Claude Code sign-in expired. " + detail + suppression, now);
+            if (_settings.NotificationsEnabled && !_settings.DoNotDisturb) {
+                _trayIcon.ShowBalloonTip(8000, "Claude Code sign-in expired", detail, ToolTipIcon.Warning);
+            }
+        }
+        RenderActivity();
+    }
+
     private void DeliverLowQuotaNotifications(IReadOnlyList<ProviderSnapshot> snapshots, DateTimeOffset refreshStarted) {
         var now = DateTimeOffset.UtcNow;
         var messages = new List<string>();
@@ -616,6 +652,7 @@ internal sealed partial class MainForm : Form {
             RenderRemote();
         }
         _settings = settings;
+        _flyout.SetDecoration(FestiveLogo.Visible(settings.FestiveLogo, DateTimeOffset.Now));
         _ = ScanSessionsAsync();
         _settingsLoadFailed = false;
         _doNotDisturbMenuItem.Checked = settings.DoNotDisturb;

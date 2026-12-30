@@ -7,6 +7,8 @@ if (Environment.GetEnvironmentVariable("TOKI_FAKE_APP_SERVER") == "1") {
 
 ActivityTests.Run();
 AttentionTests.Run();
+await SignInExpiryTests.RunAsync();
+FestiveLogoTests.Run();
 DesktopFeatureTests.Run();
 QuotaWindowTests.Run();
 FlyoutPlacementTests.Run();

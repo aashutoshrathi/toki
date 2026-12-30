@@ -15,11 +15,13 @@ The preview is for testers who run Claude Code and Codex on Windows. It is not f
 - Refresh every 60 seconds.
 - Low-quota warnings at 20 percent or less, with a 90 minute cooldown.
 - Do Not Disturb to suppress notifications.
-- Settings for the Claude directory, Codex home, Codex executable, notifications, and DND.
+- Settings for the Claude directory, Codex home, Codex executable, notifications, DND, privacy, startup, and festive decor.
 - Closing the dashboard hides it to the tray. Quit exits the app.
 - Session timer and quota burn, with an in-memory Events view (latest 200 events).
 - Recent Claude/Codex conversations from local session history.
 - Waiting-agent alerts: a notification when a running Claude Code or Codex session parks on a permission prompt or a question.
+- Claude Code sign-in expiry alerts: a notification and an Events row once per expiry, without showing account identifiers.
+- Festive logo decor from 23 December to 2 January, with a Cosmetics switch.
 - Optional read-only phone access to quotas and transcripts, with pairing and device revocation.
 
 ## Not in this preview
@@ -47,8 +49,8 @@ There is no released Windows installer. Get a build from GitHub Actions:
 1. Sign in to GitHub.
 2. Open the **Actions** tab, then the **Windows preview** workflow.
 3. Open the latest run for `release/v4.0.0`, or a run for your pull request.
-4. Download the `toki-windows-preview-4.0.0-preview.12-win-x64` artifact.
-5. Unzip the artifact, then unzip `Toki-windows-preview-4.0.0-preview.12-win-x64.zip`.
+4. Download the `toki-windows-preview-4.0.0-preview.13-win-x64` artifact.
+5. Unzip the artifact, then unzip `Toki-windows-preview-4.0.0-preview.13-win-x64.zip`.
 6. If an older Toki is running, choose **Quit Toki** from its tray menu first. Keep the new extracted files together, then run `Toki.exe`. The compact usage panel opens; the full dashboard stays closed.
 
 The build is unsigned. Windows SmartScreen may show **Windows protected your PC**. Click **More info**, then **Run anyway**. Do not turn off SmartScreen or Defender. If your organization blocks unsigned apps, ask IT or build from source.
@@ -76,6 +78,12 @@ Toki notifies you when a running Claude Code or Codex session stops on a permiss
 Detection is not instant. Toki checks every 15 seconds, and a session has to sit quiet for 10 seconds before it counts as blocked rather than busy, so expect up to about half a minute between an agent stopping and the alert arriving. Agents already waiting when Toki starts do not alert; the next episode does.
 
 Alerts need the provider CLI process to be running and the session file to have been written in the last 10 minutes, so an abandoned conversation stops alerting. A CLI installed through npm runs as `node`, which Toki cannot tell apart from other Node processes, so those installs do not alert.
+
+## Sign-in expiry alerts
+
+When Claude Code's stored sign-in expires, Toki records an Events row and sends one notification for that expiry. The alert names no account identifiers, and it follows your notification and Do Not Disturb settings. After you sign in again and refresh, the next expiry alerts again.
+
+Toki also refreshes quota and waiting agents as soon as Windows resumes from sleep, so a sleeping PC catches up without waiting for the next timer tick.
 
 ## Sessions and Events
 
@@ -134,6 +142,8 @@ Sign in to Claude Code and Codex in a terminal before you start.
 - **Session tracking.** Start tracking, refresh quotas, then end it. Check the elapsed time, quota changes and Events summary. DND should still leave low-quota events.
 - **Recent conversations.** Use Claude/Codex, wait 15 seconds, and confirm the conversation appears. Closed conversations can remain listed; this is expected.
 - **Waiting alerts.** Ask Claude Code to run a command that needs approval, then leave it. Within about half a minute Toki should notify once, name the conversation, and show **1 agent waiting** in the tray menu. Approve it and confirm the same episode does not alert again.
+- **Sign-in expiry.** Sign out of Claude Code, then refresh. Toki should show the sign-in expired error, record one Events row, and notify once. Sign back in and refresh; the next expiry should alert again.
+- **Festive logo.** Between 23 December and 2 January the compact panel logo wears a hat or lights. Turn off **Add festive decor to logo** in Settings and confirm the plain logo returns.
 - **Remote viewing.** Pair a phone, verify quotas, then stop and enable transcript sharing. Re-pair and confirm the selected conversation's transcript. There must be no working send/upload controls.
 - **Revoke and stop.** Revoke the phone and confirm its next request fails. Stop sharing and confirm the link stops working. Restart Toki and confirm sharing is off.
 - **Quit.** Quit from the tray and check that Toki and its Python companion exit.
@@ -152,24 +162,24 @@ dotnet run --project Windows/Toki.Core.Tests -c Release
 Build the portable package:
 
 ```powershell
-pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.12 -Runtime win-x64
+pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.13 -Runtime win-x64
 ```
 
-The script writes `artifacts/windows/Toki-windows-preview-4.0.0-preview.12-win-x64.zip` and `Toki-windows-preview-4.0.0-preview.12-win-x64.zip.sha256`.
+The script writes `artifacts/windows/Toki-windows-preview-4.0.0-preview.13-win-x64.zip` and `Toki-windows-preview-4.0.0-preview.13-win-x64.zip.sha256`.
 
 Packaging downloads the pinned Python runtime from python.org and verifies its SHA256. The tester needs no separate .NET or Python install. Running the UI directly from source does not include Python; use the packaged build for Remote Control. Trimming and ReadyToRun are off, so the same publish works from macOS with the .NET 10 SDK and `EnableWindowsTargeting`.
 
 ARM64 is optional and untested:
 
 ```powershell
-pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.12 -Runtime win-arm64
+pwsh ./scripts/package-windows.ps1 -OutputDirectory artifacts/windows -Version 4.0.0-preview.13 -Runtime win-arm64
 ```
 
 ## Continuous integration
 
 `.github/workflows/windows.yml` runs on pull requests to `main` and `release/**`, on pushes to `main` and `release/**` (including `release/v4.0.0`), and on manual dispatch. It runs the core tests, publishes the self-contained `win-x64` package, starts the packaged `Toki.exe` with `--smoke-test`, runs real HTTP pairing/transcript/revocation tests against the bundled Python runtime, and uploads UI smoke images with the zip and its SHA256 file.
 
-The artifact is versioned as `toki-windows-preview-4.0.0-preview.12-win-x64`. It is a preview build, not a stable release or a public installer.
+The artifact is versioned as `toki-windows-preview-4.0.0-preview.13-win-x64`. It is a preview build, not a stable release or a public installer.
 
 The smoke test checks tray-first startup, compact-panel placement, dashboard close-to-tray, outside-click dismissal, and supported native title-bar attributes in light and dark mode before exiting with code 0. It uses fixture quotas and loopback HTTP only, with no provider credentials or provider requests. It does not validate real provider calls. Real validation needs a signed-in tester on Windows.
 
@@ -178,7 +188,7 @@ The smoke test checks tray-first startup, compact-panel placement, dashboard clo
 Compare the zip hash with the `.sha256` file:
 
 ```powershell
-Get-FileHash .\Toki-windows-preview-4.0.0-preview.12-win-x64.zip -Algorithm SHA256
+Get-FileHash .\Toki-windows-preview-4.0.0-preview.13-win-x64.zip -Algorithm SHA256
 ```
 
 ## Limits

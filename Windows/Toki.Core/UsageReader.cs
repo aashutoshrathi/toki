@@ -34,7 +34,8 @@ public static class UsageReader {
                 ? ex.Message
                 : "Unexpected error reading " + name + " usage.";
             return new ProviderSnapshot(id, name, "Unavailable", Array.Empty<QuotaWindow>(), message, checkedAt) {
-                Setup = ex is ProviderException providerError ? providerError.Setup : ProviderSetup.None
+                Setup = ex is ProviderException providerError ? providerError.Setup : ProviderSetup.None,
+                SignInExpired = ex is SignInExpiredException
             };
         }
     }

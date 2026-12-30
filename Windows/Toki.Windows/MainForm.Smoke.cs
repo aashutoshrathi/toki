@@ -51,7 +51,10 @@ internal sealed partial class MainForm {
                     Windows = snapshot.Windows.ToArray()
                 }).ToArray(), _statusLabel.Text, false);
                 Require(previousBars.SequenceEqual(Descendants(_flyout).OfType<QuotaBar>()), "Unchanged tray data should preserve controls.");
+                _flyout.SetDecoration(LogoDecoration.Both);
+                _flyout.Refresh();
                 SaveSmokeImage(_flyout, "TOKI_SMOKE_FLYOUT_SCREENSHOT");
+                _flyout.SetDecoration(FestiveLogo.Visible(_settings.FestiveLogo, DateTimeOffset.Now));
                 ShowDashboard();
                 break;
             case 1:

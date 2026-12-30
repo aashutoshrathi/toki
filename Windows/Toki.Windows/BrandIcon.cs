@@ -1,7 +1,7 @@
 namespace Toki.Windows;
 
 internal static class BrandIcon {
-    internal static void AddHeading(TableLayoutPanel header, Image image, string logoName) {
+    internal static PictureBox AddHeading(TableLayoutPanel header, Image image, string logoName) {
         var title = Theme.CreateLabel("Toki", 17, Theme.Text, true);
         title.Anchor = AnchorStyles.Left;
         title.Margin = Padding.Empty;
@@ -20,6 +20,7 @@ internal static class BrandIcon {
         FitMark();
         header.Controls.Add(logo, 0, 0);
         header.Controls.Add(title, 1, 0);
+        return logo;
     }
 
     internal static Icon Load() {

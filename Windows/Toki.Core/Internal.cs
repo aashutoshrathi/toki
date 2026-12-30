@@ -8,6 +8,11 @@ internal class ProviderException : Exception {
     internal ProviderSetup Setup { get; }
 }
 
+/// <summary>Raised when the stored Claude Code sign-in has expired, so the UI can alert once.</summary>
+internal sealed class SignInExpiredException : ProviderException {
+    internal SignInExpiredException(string message) : base(message) { }
+}
+
 internal static class PathHelpers {
     internal static string ExpandPath(string path, string homeDirectory) {
         var expanded = Environment.ExpandEnvironmentVariables(path.Trim());

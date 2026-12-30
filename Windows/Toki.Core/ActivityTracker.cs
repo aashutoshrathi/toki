@@ -8,6 +8,7 @@ public sealed class ActivityTracker {
     private Dictionary<(string, string), QuotaWindow> _baseline = new();
     private readonly HashSet<(string, string)> _resetWindows = new();
     private readonly Dictionary<(string, string), double> _lastUsage = new();
+    private readonly HashSet<string> _signInExpired = new(StringComparer.OrdinalIgnoreCase);
     public DateTimeOffset? StartedAt { get; private set; }
     public IReadOnlyList<ActivityEvent> Events => _events.Reverse().ToArray();
 
@@ -18,8 +19,20 @@ public sealed class ActivityTracker {
         }
     }
 
-    public void Observe(IReadOnlyList<ProviderSnapshot> snapshots, DateTimeOffset now) {
+    /// <summary>
+    /// Folds a refresh into the event log and returns the snapshots whose sign-in just expired,
+    /// so the caller can alert once per expiry instead of on every refresh.
+    /// </summary>
+    public IReadOnlyList<ProviderSnapshot> Observe(IReadOnlyList<ProviderSnapshot> snapshots, DateTimeOffset now) {
+        var newlyExpired = new List<ProviderSnapshot>();
+        var expiredNow = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var snapshot in snapshots) {
+            if (snapshot.SignInExpired) {
+                expiredNow.Add(snapshot.Id);
+                if (!_signInExpired.Contains(snapshot.Id)) {
+                    newlyExpired.Add(snapshot);
+                }
+            }
             if (StartedAt is not null && snapshot.Error is null) {
                 foreach (var window in snapshot.Windows.Where(w => double.IsFinite(w.UsedPercent))) {
                     var key = (snapshot.Id, window.Label);
@@ -31,11 +44,17 @@ public sealed class ActivityTracker {
             }
             if (!_providerErrors.TryGetValue(snapshot.Id, out var previous) || previous != snapshot.Error) {
                 if (snapshot.Error is not null || _providerErrors.ContainsKey(snapshot.Id)) {
-                    Record("Provider", snapshot.Name + (snapshot.Error is null ? " recovered." : " is unavailable."), now);
+                    // An expired sign-in gets its own alert, so skip the generic unavailable row.
+                    if (!snapshot.SignInExpired) {
+                        Record("Provider", snapshot.Name + (snapshot.Error is null ? " recovered." : " is unavailable."), now);
+                    }
                 }
                 _providerErrors[snapshot.Id] = snapshot.Error;
             }
         }
+        _signInExpired.Clear();
+        _signInExpired.UnionWith(expiredNow);
+        return newlyExpired;
     }
 
     public void Start(IReadOnlyList<ProviderSnapshot> snapshots, DateTimeOffset now) {

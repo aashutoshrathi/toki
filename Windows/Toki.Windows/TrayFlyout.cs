@@ -6,6 +6,8 @@ internal sealed class TrayFlyout : Form {
     private readonly FlyoutProviderList _providers;
     private readonly Label _status;
     private readonly Button _refresh;
+    private readonly PictureBox _logo;
+    private LogoDecoration _decoration;
     private IReadOnlyList<ProviderSnapshot>? _renderedSnapshots;
     private Point? _anchor;
     private Rectangle _workingArea;
@@ -15,7 +17,8 @@ internal sealed class TrayFlyout : Form {
     internal event Action? SettingsRequested;
     internal event Action? RefreshRequested;
 
-    internal TrayFlyout(Icon icon, Image brandImage) {
+    internal TrayFlyout(Icon icon, Image brandImage, LogoDecoration decoration = LogoDecoration.None) {
+        _decoration = decoration;
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
         Font = new Font("Segoe UI", 9, FontStyle.Regular, GraphicsUnit.Point);
@@ -48,7 +51,8 @@ internal sealed class TrayFlyout : Form {
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        BrandIcon.AddHeading(header, brandImage, "FlyoutBrandLogo");
+        _logo = BrandIcon.AddHeading(header, brandImage, "FlyoutBrandLogo");
+        _logo.Paint += (_, e) => LogoDecorator.Paint(e.Graphics, _logo.ClientRectangle, _decoration);
         var dismiss = new ModernButton(dismissGlyph: true) {
             AccessibleName = "Close usage panel",
             Size = new Size(32, 32), FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false,
@@ -85,6 +89,14 @@ internal sealed class TrayFlyout : Form {
         }
         root.Controls.Add(actions, 0, 3);
         Controls.Add(root);
+    }
+
+    internal void SetDecoration(LogoDecoration decoration) {
+        if (_decoration == decoration) {
+            return;
+        }
+        _decoration = decoration;
+        _logo.Invalidate();
     }
 
     internal void SetUsage(IReadOnlyList<ProviderSnapshot> snapshots, string status, bool refreshing) {

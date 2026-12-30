@@ -26,16 +26,22 @@ internal static class ClaudeCredentialReader {
         }
         var attempts = new List<string>();
         var missingCredentials = true;
+        var signInExpired = false;
         foreach (var directory in CandidateDirectories(environment, homeDirectory)) {
             var path = Path.Combine(directory, CredentialsFileName);
             try {
                 return Read(path, now);
             } catch (ProviderException ex) {
                 missingCredentials &= ex is MissingCredentialsException;
+                signInExpired |= ex is SignInExpiredException;
                 attempts.Add($"{path} ({ex.Message})");
             }
         }
         var lookedIn = attempts.Count == 0 ? "the default Claude Code locations" : string.Join(", ", attempts);
+        if (signInExpired) {
+            throw new SignInExpiredException(
+                "Claude Code sign-in expired. Open Claude Code to sign in again, then refresh Toki. Toki looked in " + lookedIn + ".");
+        }
         throw new ProviderException(
             "Couldn't find your Claude Code sign-in. Open Claude Code and run /login, then refresh Toki. Toki looked in " + lookedIn + ".",
             missingCredentials ? ProviderSetup.ClaudeCode : ProviderSetup.None);
@@ -138,7 +144,7 @@ internal static class ClaudeCredentialReader {
             }
             var expiresAt = JsonHelpers.TryGetDateTimeOffsetFromMilliseconds(oauth, "expiresAt");
             if (expiresAt is not null && expiresAt.Value <= now.AddSeconds(60)) {
-                throw new ProviderException("Claude Code sign-in expired. Open Claude Code to sign in again, then refresh Toki.");
+                throw new SignInExpiredException("Claude Code sign-in expired. Open Claude Code to sign in again, then refresh Toki.");
             }
             return new ClaudeCredential(tokenElement.GetString()!, expiresAt, source, FindEmail(root, oauth));
         }
