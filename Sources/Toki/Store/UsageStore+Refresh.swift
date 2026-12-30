@@ -59,19 +59,8 @@ extension UsageStore {
             // A reset still running is also not safe to observe yet. Discard the whole result
             // rather than writing pre-reset data back over the optimistic state, and queue a
             // replacement so unrelated accounts are not left stale until the next timer tick.
-            let resetInFlight = manualResetPending.contains { manualResetCompletedAt[$0] == nil }
-            let resetStartedAfterFetch = manualResetPending.contains {
-                (manualResetAt[$0] ?? .distantPast) > startedAt
-            }
-            // A fetch that began before the reset finished cannot describe the post-reset
-            // account, even if it returns after completion.
-            let resetCompletedAfterFetch = manualResetPending.contains {
-                if let completed = manualResetCompletedAt[$0] { return startedAt < completed }
-                return false
-            }
-            if resetInFlight || resetStartedAfterFetch || resetCompletedAfterFetch {
+            if discardRefreshForManualResets(startedAt: startedAt) {
                 logDebug("Refresh result discarded - a manual reset is in flight")
-                refreshAfterCurrent = true
                 return
             }
             for key in response.apiCallKeys {
@@ -93,7 +82,6 @@ extension UsageStore {
             snapshots = sorted
             lastUpdated = Date()
             updateDerivedState(for: sorted)
-            autoRedeemResets(in: sorted, at: startedAt)
             // This refresh started after the reset completed. Release the guard only when the
             // account came back with a fresh, non-error reading; a cached 429 substitute or a
             // failed row must keep auto-redeem blocked.
@@ -104,10 +92,26 @@ extension UsageStore {
                     manualResetPending.remove(id)
                     manualResetAt.removeValue(forKey: id)
                     manualResetCompletedAt.removeValue(forKey: id)
+                    throttledManualResets.remove(id)
                 }
             }
+            autoRedeemResets(in: sorted, at: Date())
             refreshServiceStatus(for: sorted)
         }
+    }
+
+    func discardRefreshForManualResets(startedAt: Date) -> Bool {
+        let overlapping = manualResetPending.filter { id in
+            guard let completed = manualResetCompletedAt[id] else { return true }
+            return startedAt < completed || (manualResetAt[id] ?? .distantPast) > startedAt
+        }
+        // In-flight resets decide when they complete. A throttled preflight leaves the
+        // guard in place until the normal poll, so discarding an older fetch cannot
+        // immediately replay the GET that was throttled.
+        if overlapping.contains(where: { manualResetCompletedAt[$0] != nil && !throttledManualResets.contains($0) }) {
+            refreshAfterCurrent = true
+        }
+        return !overlapping.isEmpty
     }
 
     func fetchObservationalSnapshots(forceRefresh: Bool) async -> (snapshots: [AccountSnapshot], observedAt: Date?, freshness: String) {

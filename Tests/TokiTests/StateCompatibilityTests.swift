@@ -37,6 +37,7 @@ final class StateCompatibilityTests: XCTestCase {
         XCTAssertFalse(state.preferences.notchModeEnabled, "a missing field must fall back to its default")
         XCTAssertTrue(state.preferences.aiInsightEnabled, "a missing field must keep the insight visible")
         XCTAssertTrue(state.preferences.quotaRingsEnabled, "a missing field adopts the current default — rings are now on by default")
+        XCTAssertTrue(state.preferences.festiveLogoEnabled, "a missing field must keep the festive logo on")
         XCTAssertTrue(state.preferences.quotaDisplayWindows.isEmpty)
         XCTAssertEqual(state.preferences.autoResetWeeklyMinHoursRemaining, 12)
     }
@@ -80,6 +81,7 @@ final class StateCompatibilityTests: XCTestCase {
         preferences.historyRetentionDays = 21
         preferences.aiInsightEnabled = false
         preferences.quotaRingsEnabled = true
+        preferences.festiveLogoEnabled = false
         preferences.quotaDisplayWindows = ["claudeCode": "5h", "codex": "7d"]
         preferences.autoResetEnabled = true
         preferences.autoResetWeeklyPercentLeft = 15

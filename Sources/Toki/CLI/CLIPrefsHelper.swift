@@ -97,6 +97,9 @@ enum CLIPrefsHelper {
         case "quota_rings":
             guard let v = parseBool(rawValue) else { return invalid("`quota-rings` expects on|off or true|false.") }
             next.quotaRingsEnabled = v
+        case "festive_logo":
+            guard let v = parseBool(rawValue) else { return invalid("`festive-logo` expects on|off or true|false.") }
+            next.festiveLogoEnabled = v
         case "notch_mode":
             guard let v = parseBool(rawValue) else { return invalid("`notch-mode` expects on|off or true|false.") }
             next.notchModeEnabled = v

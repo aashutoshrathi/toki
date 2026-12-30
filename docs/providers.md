@@ -103,7 +103,7 @@ When the source records cost, Toki displays it alongside tokens. Without cost da
 
 ## OpenCode
 
-Auto-detected from its local database and surfaced as an account. Also the second provider (with Claude Code) where Toki can tell that a session is parked waiting on you. With an OpenCode Go subscription, the card also shows the plan's 5-hour, weekly and monthly allowances, read through the local OpenCode CLI.
+Auto-detected from its local database and surfaced as an account. Also the second provider (with Claude Code) where Toki can tell that a session is parked waiting on you. With an OpenCode Go subscription, the card also shows the plan's 5-hour, weekly and monthly allowances, read through the local OpenCode CLI while OpenCode's background server is running. Toki never starts that server: while it is stopped, the card keeps the last allowances read since Toki launched until each window resets.
 
 Usage recorded under OpenCode's `sarvam` provider appears under Sarvam Code instead of OpenCode. Other providers in the same session remain in OpenCode's usage totals.
 

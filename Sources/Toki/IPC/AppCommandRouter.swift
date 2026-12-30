@@ -507,7 +507,7 @@ final class AppCommandRouter {
                 case "settings":
                     let section = sectionRaw.flatMap { SettingsFocusSection(rawValue: $0.lowercased()) }
                     if let sectionRaw, section == nil {
-                        return .failure(requestID: id, code: "invalid_arguments", message: "Unknown settings section `\(sectionRaw)`. Use `remote` or `updates`.", exitCode: Int(CLIExitCode.invalidArguments.rawValue))
+                        return .failure(requestID: id, code: "invalid_arguments", message: "Unknown settings section `\(sectionRaw)`. Use `remote`, `resets`, or `updates`.", exitCode: Int(CLIExitCode.invalidArguments.rawValue))
                     }
                     destination = .settings(section)
                 case "changelog": destination = .changelog
@@ -1063,7 +1063,7 @@ final class AppCommandRouter {
         }
         switch await store.redeemResetCreditAsync(accountID: accountID, creditID: grantID, selectNext: selectNext) {
         case .failure(let err):
-            return .failure(requestID: requestID, code: err.code, message: err.message, exitCode: Int(err.exitCode.rawValue))
+            return .failure(requestID: requestID, code: err.code, message: err.message, exitCode: Int(err.exitCode.rawValue), details: err.details)
         case .success(let outcome):
             return .success(requestID: requestID, data: .object([
                 "account_id": .string(outcome.accountID),

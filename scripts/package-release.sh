@@ -118,16 +118,23 @@ package_variant() {
       "$ARM64_BIN_DIR/TokiWidgets" \
       "$X86_64_BIN_DIR/TokiWidgets" \
       -output "$widget_dir/Contents/MacOS/TokiWidgets"
+    lipo -create \
+      "$ARM64_BIN_DIR/TokiResetWake" \
+      "$X86_64_BIN_DIR/TokiResetWake" \
+      -output "$app_dir/Contents/MacOS/TokiResetWake"
   elif [[ "$variant" == "arm64" ]]; then
     cp "$ARM64_BIN_DIR/Toki" "$app_dir/Contents/MacOS/Toki"
     cp "$ARM64_BIN_DIR/TokiWidgets" "$widget_dir/Contents/MacOS/TokiWidgets"
+    cp "$ARM64_BIN_DIR/TokiResetWake" "$app_dir/Contents/MacOS/TokiResetWake"
   else
     cp "$X86_64_BIN_DIR/Toki" "$app_dir/Contents/MacOS/Toki"
     cp "$X86_64_BIN_DIR/TokiWidgets" "$widget_dir/Contents/MacOS/TokiWidgets"
+    cp "$X86_64_BIN_DIR/TokiResetWake" "$app_dir/Contents/MacOS/TokiResetWake"
   fi
 
   assert_archs "$app_dir/Contents/MacOS/Toki" "$expected_archs"
   assert_archs "$widget_dir/Contents/MacOS/TokiWidgets" "$expected_archs"
+  assert_archs "$app_dir/Contents/MacOS/TokiResetWake" "$expected_archs"
 
   # Strip symbols before signing (stripping invalidates the signature). Each slice carries
   # ~3MB of symbol tables unused at runtime.
@@ -213,6 +220,15 @@ PLIST
 
   echo "    Signing app bundle"
   if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+    codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
+      "$app_dir/Contents/MacOS/TokiResetWake"
+  else
+    codesign --force --sign - "$app_dir/Contents/MacOS/TokiResetWake"
+  fi
+  local helper_digest
+  helper_digest=$(/usr/bin/shasum -a 256 "$app_dir/Contents/MacOS/TokiResetWake")
+  /usr/bin/plutil -insert TokiResetWakeSHA256 -string "${helper_digest%% *}" "$app_dir/Contents/Info.plist"
+  if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
     echo "    Using Developer ID identity: $APPLE_SIGNING_IDENTITY"
     # Hardened runtime + a secure timestamp are required for notarization to accept the
     # binary; ad-hoc signing (the fallback below) can't be notarized at all.
@@ -287,6 +303,15 @@ for entity in plist.get("system-entities", []):
   codesign --verify --deep --strict "$mount_point/${APP_NAME}.app"
   assert_archs "$mount_point/${APP_NAME}.app/Contents/MacOS/Toki" "$expected_archs"
   assert_archs "$mount_point/${APP_NAME}.app/Contents/PlugIns/TokiWidgets.appex/Contents/MacOS/TokiWidgets" "$expected_archs"
+  assert_archs "$mount_point/${APP_NAME}.app/Contents/MacOS/TokiResetWake" "$expected_archs"
+  local mounted_contents="$mount_point/${APP_NAME}.app/Contents"
+  local receipt mounted_digest
+  receipt=$(/usr/bin/plutil -extract TokiResetWakeSHA256 raw "$mounted_contents/Info.plist")
+  mounted_digest=$(/usr/bin/shasum -a 256 "$mounted_contents/MacOS/TokiResetWake")
+  if [[ "$receipt" != "${mounted_digest%% *}" ]]; then
+    echo "    Wake helper does not match the signed receipt in $dmg_path" >&2
+    exit 1
+  fi
   cleanup_mount
   echo "    mounted, verified ($expected_archs), and detached cleanly: $dmg_path"
 }

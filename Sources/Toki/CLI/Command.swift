@@ -464,7 +464,7 @@ enum CLICommandRegistry {
         CLICommandSpec(
             path: ["open"],
             summary: "Open or focus the Toki menu-bar popover or setup window",
-            usage: "toki open [accounts|agents|analytics|events|settings|setup|changelog] [--section remote|updates]",
+            usage: "toki open [accounts|agents|analytics|events|settings|setup|changelog] [--section remote|resets|updates]",
             route: .uiAction,
             isMutation: true,
             valueFlags: ["section"],

@@ -330,7 +330,7 @@ enum CodexAppServerClient {
             do {
                 binary = try await resolvedBinary()
             } catch {
-                throw ResetNotAttempted(reason: error.localizedDescription)
+                throw ResetNotAttempted(reason: error.localizedDescription, underlyingError: error)
             }
         }
 
@@ -340,7 +340,7 @@ enum CodexAppServerClient {
                 try CodexAppServerProcessSession(account: account, binary: binary, path: path)
             })(account, binary)
         } catch {
-            throw ResetNotAttempted(reason: error.localizedDescription)
+            throw ResetNotAttempted(reason: error.localizedDescription, underlyingError: error)
         }
         defer { session.close() }
 
@@ -360,7 +360,7 @@ enum CodexAppServerClient {
         } catch let error as ResetNotAttempted {
             throw error
         } catch {
-            throw ResetNotAttempted(reason: error.localizedDescription)
+            throw ResetNotAttempted(reason: error.localizedDescription, underlyingError: error)
         }
 
         let live: CodexRateLimits
@@ -376,7 +376,7 @@ enum CodexAppServerClient {
         } catch let error as ResetNotAttempted {
             throw error
         } catch {
-            throw ResetNotAttempted(reason: error.localizedDescription)
+            throw ResetNotAttempted(reason: error.localizedDescription, underlyingError: error)
         }
 
         let sanitizedCreditID = Self.codexCreditID(creditID)

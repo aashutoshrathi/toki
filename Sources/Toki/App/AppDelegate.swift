@@ -121,6 +121,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, App
         popover.isShown
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let resetPower = store.resetPower, resetPower.needsWakeCleanup else { return .terminateNow }
+        Task {
+            await resetPower.stop()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         ipcServer?.stop()
         ipcServer = nil

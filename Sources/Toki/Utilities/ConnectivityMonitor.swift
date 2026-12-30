@@ -18,6 +18,9 @@ final class ConnectivityMonitor: @unchecked Sendable {
 }
 
 func isConnectivityFailure(_ error: Error) -> Bool {
+    if let wrapped = error as? ResetNotAttempted, let underlying = wrapped.underlyingError {
+        return isConnectivityFailure(underlying)
+    }
     let nsError = error as NSError
     if nsError.domain == NSURLErrorDomain {
         return nsError.code != URLError.cancelled.rawValue

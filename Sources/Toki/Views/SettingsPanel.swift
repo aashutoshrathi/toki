@@ -2,11 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-private enum SettingsAnchor: Hashable {
-    case remoteControl
-    case updates
-}
-
 // Top-level "where can my phone reach this Mac" choice, mapped onto the underlying host/app modes.
 private enum ReachMode: Hashable {
     case network
@@ -56,9 +51,7 @@ final class TailscaleStatusPollingController: ObservableObject {
 struct ConfigPage: View {
     @ObservedObject var store: UsageStore
     @ObservedObject var updateChecker: UpdateChecker
-    var focusSection: SettingsFocusSection? = nil
-    var focusToken: UUID = UUID()
-    var onClose: () -> Void
+    @ObservedObject var navigation: MenuNavigation
     @State private var isVisible = false
     @StateObject private var tailscalePolling = TailscaleStatusPollingController(
         timer: Timer.publish(every: 5, on: .main, in: .common)
@@ -74,7 +67,7 @@ struct ConfigPage: View {
                 Button {
                     tailscalePolling.stop()
                     isVisible = false
-                    onClose()
+                    navigation.showConfig = false
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 13, weight: .semibold))
@@ -92,8 +85,8 @@ struct ConfigPage: View {
             SettingsPanel(
                 store: store,
                 updateChecker: updateChecker,
-                focusSection: focusSection,
-                focusToken: focusToken,
+                focusSection: navigation.focusSettingsSection,
+                focusToken: navigation.settingsFocusToken,
                 isVisible: isVisible,
                 tailscalePolling: tailscalePolling
             )
@@ -136,6 +129,7 @@ struct SettingsPanel: View {
     @State private var launchAtLoginError: String?
     @State private var isEditingPrompt = false
     @State private var autoResetWeeklyHoursText = ""
+    @State private var resetWakeCommandMessage: String?
     @FocusState private var isEditingAutoResetWeeklyHours: Bool
 
     @ObservedObject private var remoteServer = RemoteControlServer.shared
@@ -173,7 +167,7 @@ struct SettingsPanel: View {
                     sectionHeader("Remote Control")
 
                     remoteControlCard
-                        .id(SettingsAnchor.remoteControl)
+                        .id(SettingsFocusSection.remote)
 
                     sectionHeader("Permissions")
 
@@ -295,6 +289,13 @@ struct SettingsPanel: View {
                 .padding(8)
                 .settingsCard()
 
+                sectionHeader("Resets")
+                    .id(SettingsFocusSection.resets)
+
+                resetSleepCard
+
+                autoResetCard
+
                 sectionHeader("Notifications")
 
                 HStack(spacing: 8) {
@@ -392,12 +393,8 @@ struct SettingsPanel: View {
                 .padding(8)
                 .settingsCard()
 
-                sectionHeader("Resets")
-
-                autoResetCard
-
                 sectionHeader("Updates")
-                    .id(SettingsAnchor.updates)
+                    .id(SettingsFocusSection.updates)
 
                 HStack(spacing: 8) {
                     cardLabel(
@@ -490,6 +487,26 @@ struct SettingsPanel: View {
                         DiagnosticsReporter.openLogFolder()
                     }
                 }
+
+                sectionHeader("Cosmetics")
+
+                HStack(spacing: 8) {
+                    cardLabel(
+                        icon: "gift",
+                        iconColor: .red,
+                        title: "Add festive decor to logo",
+                        subtitle: "Santa hat from 23 to 29 Dec, New Year lights from 29 Dec to 2 Jan."
+                    )
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: binding(\.festiveLogoEnabled))
+                        .accessibilityLabel("Add festive decor to logo")
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("FestiveLogoToggle")
+                }
+                .padding(8)
+                .settingsCard()
             }
             .font(.system(size: 12))
             .padding(8)
@@ -514,13 +531,8 @@ struct SettingsPanel: View {
 
     private func scrollToFocusedSection(proxy: ScrollViewProxy) {
         guard let focusSection else { return }
-        let anchor: SettingsAnchor
-        switch focusSection {
-        case .remote: anchor = .remoteControl
-        case .updates: anchor = .updates
-        }
         withAnimation(.easeOut(duration: 0.2)) {
-            proxy.scrollTo(anchor, anchor: .top)
+            proxy.scrollTo(focusSection, anchor: .top)
         }
     }
 
@@ -657,6 +669,12 @@ struct SettingsPanel: View {
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
 
+                    if store.preferences.autoResetWeeklyPercentLeft == nil {
+                        Text("Enter a percentage to enable the weekly rule.")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 34)
+                    }
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Weekly quota rule. Both conditions must match.")
@@ -688,25 +706,118 @@ struct SettingsPanel: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
-
-                Text("The expiry rule is sufficient on its own, even if the weekly rule does not match.")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 34)
-                    .padding(.trailing, 8)
-                    .padding(.bottom, 8)
-
-                if store.preferences.autoResetWeeklyPercentLeft == nil {
-                    Text("Enter a percentage to enable the weekly rule.")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.orange)
-                        .padding(.leading, 34)
-                        .padding(.bottom, 8)
-                }
             }
         }
         .settingsCard()
         .accessibilityIdentifier("AutoResetCard")
+    }
+
+    private var resetSleepCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Mac sleep for resets", systemImage: "moon")
+                .font(.system(size: 12, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+
+            VStack(spacing: 3) {
+                ForEach(ResetSleepMode.allCases, id: \.self, content: resetSleepOption)
+            }
+
+            Group {
+                if !store.preferences.autoResetEnabled {
+                    Text("Turn on auto-redeem below to use this setting.")
+                } else if store.preferences.autoResetSleepMode != .onWake {
+                    if store.preferences.autoResetMinutesBeforeExpiry == nil {
+                        Text("Enter how many minutes before expiry to redeem below.")
+                    } else if store.preferences.autoResetSleepMode == .scheduleWake {
+                        resetWakeSetup
+                    }
+                }
+                if ResetWakeInstaller.hasInstalledHelper {
+                    Button("Copy removal command") { copyResetWakeCommand(.remove) }
+                        .controlSize(.small)
+                    Text("Switch to Check after wake and run the removal command in Terminal before uninstalling Toki.")
+                }
+                if let resetWakeCommandMessage {
+                    Text(resetWakeCommandMessage)
+                }
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .padding(.leading, 8)
+        }
+        .padding(8)
+        .settingsCard()
+        .accessibilityIdentifier("ResetSleepCard")
+    }
+
+    private func resetSleepOption(_ mode: ResetSleepMode) -> some View {
+        let selected = store.preferences.autoResetSleepMode == mode
+        return Button {
+            guard !selected else { return }
+            var next = store.preferences
+            next.autoResetSleepMode = mode
+            store.updatePreferences(next)
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(mode.label)
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(mode.detail)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8)
+            .background {
+                RoundedRectangle(cornerRadius: 6).fill(selected ? Color.accentColor.opacity(0.12) : .clear)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointerOnHover()
+        .accessibilityLabel(mode.label)
+        .accessibilityHint(mode.detail)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var resetWakeSetup: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            switch store.resetWakeStatus {
+            case .scheduled(let date):
+                Text("Next wake \(date.formatted(date: .abbreviated, time: .shortened)).")
+            case .ready:
+                Text("Wake helper ready. No wake is currently scheduled.")
+            case .failed, .setupRequired, .none:
+                if store.resetWakeStatus == .failed {
+                    Text("macOS couldn’t schedule a wake. Check or reinstall the helper.")
+                }
+                HStack {
+                    Button("Copy setup command") { copyResetWakeCommand(.install) }
+                    Button("Check setup") {
+                        resetWakeCommandMessage = nil
+                        store.scheduleExpiringResetCheck(at: Date())
+                    }
+                }
+                .controlSize(.small)
+                Text("Run the copied command in Terminal, then click Check setup.")
+            }
+            Text("For reliable wake-ups, keep Toki running and leave the Mac plugged in with the lid open.")
+        }
+    }
+
+    private func copyResetWakeCommand(_ action: ResetWakeInstaller.Action) {
+        guard let command = ResetWakeInstaller.command(for: action) else {
+            resetWakeCommandMessage = "Open a verified Toki app bundle to copy a wake helper command."
+            return
+        }
+        copyToPasteboard(command)
+        resetWakeCommandMessage = action == .install ? "Setup command copied." : "Removal command copied."
     }
 
     // 100 would spend a reset the moment one is banked.

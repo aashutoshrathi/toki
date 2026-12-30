@@ -40,6 +40,7 @@ enum TokiTab: String, CaseIterable, Identifiable, Sendable {
 
 enum SettingsFocusSection: String, Sendable, Equatable {
     case remote
+    case resets
     case updates
 }
 

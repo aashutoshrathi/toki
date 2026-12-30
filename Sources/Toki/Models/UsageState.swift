@@ -11,6 +11,9 @@ struct UsageState: Codable {
     var autoRedeemedWindowEnds: [String: Date] = [:]
     var autoRedeemedExpiries: [String: Date] = [:]
     var autoRedeemedGrantIDs: [String: String] = [:]
+    // A second grant can become due before the first one disappears from usage.
+    // Keep each attempted ID guarded across refreshes and restarts.
+    var guardedResetGrants: [String: [String: Date]] = [:]
 
     enum CodingKeys: String, CodingKey {
         case accounts
@@ -23,6 +26,7 @@ struct UsageState: Codable {
         case autoRedeemedWindowEnds
         case autoRedeemedExpiries
         case autoRedeemedGrantIDs
+        case guardedResetGrants
     }
 
     init(
@@ -61,6 +65,12 @@ struct UsageState: Codable {
         autoRedeemedWindowEnds = try container.decodeIfPresent([String: Date].self, forKey: .autoRedeemedWindowEnds) ?? [:]
         autoRedeemedExpiries = try container.decodeIfPresent([String: Date].self, forKey: .autoRedeemedExpiries) ?? [:]
         autoRedeemedGrantIDs = try container.decodeIfPresent([String: String].self, forKey: .autoRedeemedGrantIDs) ?? [:]
+        guardedResetGrants = try container.decodeIfPresent([String: [String: Date]].self, forKey: .guardedResetGrants) ?? [:]
+        for (account, grant) in autoRedeemedGrantIDs {
+            if let expiry = autoRedeemedExpiries[account] {
+                guardedResetGrants[account, default: [:]][grant] = expiry
+            }
+        }
     }
 
     // Decodes history one entry at a time:
@@ -283,11 +293,13 @@ struct AppPreferences: Codable, Equatable {
     var autoResetWeeklyPercentLeft: Int?
     var autoResetWeeklyMinHoursRemaining = 12
     var autoResetMinutesBeforeExpiry: Int?
+    var autoResetSleepMode = ResetSleepMode.onWake
     /// Shows the recommendation/AI summary card at the top of the main panel.
     var aiInsightEnabled = true
     /// Shows the provider availability rings in the Accounts panel. The standalone macOS
     /// widget is independently opt-in through the system widget gallery.
     var quotaRingsEnabled = true
+    var festiveLogoEnabled = true
     /// Experimental: render the status readout at the display notch instead of the menu bar.
     /// Off by default - it relocates the whole app, so it is opt-in.
     var notchModeEnabled = false
@@ -325,8 +337,10 @@ struct AppPreferences: Codable, Equatable {
         case autoResetWeeklyPercentLeft
         case autoResetWeeklyMinHoursRemaining
         case autoResetMinutesBeforeExpiry
+        case autoResetSleepMode
         case aiInsightEnabled
         case quotaRingsEnabled
+        case festiveLogoEnabled
         case notchModeEnabled
         case notchPlacement
         case railModeEnabled
@@ -390,8 +404,10 @@ struct AppPreferences: Codable, Equatable {
         autoResetWeeklyPercentLeft = try container.decodeIfPresent(Int.self, forKey: .autoResetWeeklyPercentLeft)
         autoResetWeeklyMinHoursRemaining = try container.decodeIfPresent(Int.self, forKey: .autoResetWeeklyMinHoursRemaining) ?? defaults.autoResetWeeklyMinHoursRemaining
         autoResetMinutesBeforeExpiry = try container.decodeIfPresent(Int.self, forKey: .autoResetMinutesBeforeExpiry)
+        autoResetSleepMode = (try? container.decode(ResetSleepMode.self, forKey: .autoResetSleepMode)) ?? defaults.autoResetSleepMode
         aiInsightEnabled = try container.decodeIfPresent(Bool.self, forKey: .aiInsightEnabled) ?? defaults.aiInsightEnabled
         quotaRingsEnabled = try container.decodeIfPresent(Bool.self, forKey: .quotaRingsEnabled) ?? defaults.quotaRingsEnabled
+        festiveLogoEnabled = try container.decodeIfPresent(Bool.self, forKey: .festiveLogoEnabled) ?? defaults.festiveLogoEnabled
         notchModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .notchModeEnabled) ?? defaults.notchModeEnabled
         notchPlacement = try container.decodeIfPresent(NotchPlacement.self, forKey: .notchPlacement) ?? defaults.notchPlacement
         railModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .railModeEnabled) ?? defaults.railModeEnabled

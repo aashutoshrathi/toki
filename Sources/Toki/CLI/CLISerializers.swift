@@ -195,6 +195,7 @@ enum CLISerializers {
             "menu_bar_quota_windows": .object(prefs.menuBarQuotaWindows.mapValues { .string($0) }),
             "ai_insight": .bool(prefs.aiInsightEnabled),
             "quota_rings": .bool(prefs.quotaRingsEnabled),
+            "festive_logo": .bool(prefs.festiveLogoEnabled),
             "notch_mode": .bool(prefs.notchModeEnabled),
             "notch_placement": .string(prefs.notchPlacement.rawValue),
             "rail_mode": .bool(prefs.railModeEnabled)

@@ -16,11 +16,8 @@ struct MenuContentView: View {
                 ConfigPage(
                     store: store,
                     updateChecker: updateChecker,
-                    focusSection: navigation.focusSettingsSection,
-                    focusToken: navigation.settingsFocusToken
-                ) {
-                    navigation.showConfig = false
-                }
+                    navigation: navigation
+                )
             } else if navigation.showChangelog {
                 ChangelogPage { navigation.showChangelog = false }
             } else {
@@ -98,8 +95,24 @@ struct MenuContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    @ViewBuilder
     private var functionalBar: some View {
+        functionalBarSurface
+            .overlay(alignment: .leading) {
+                LogoDecorationOverlay(
+                    decorations: LogoDecoration.visible(
+                        isEnabled: store.preferences.festiveLogoEnabled,
+                        isDebugMode: store.debugMode,
+                        on: Date(),
+                        timeZone: .current
+                    ),
+                    isTwinkling: store.agentPopoverVisible,
+                    size: 28
+                )
+            }
+    }
+
+    @ViewBuilder
+    private var functionalBarSurface: some View {
         if #available(macOS 26, *) {
             GlassEffectContainer(spacing: 0) {
                 functionalBarContents

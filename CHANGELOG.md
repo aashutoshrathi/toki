@@ -1,5 +1,33 @@
 # Changelog
 
+## 3.4.12
+
+One Line: Toki can wake your Mac before a banked reset expires and flag Claude Code sign-in expiry.
+
+### What's new
+
+- **Auto-redeem catches up when your Mac wakes.** Toki refreshes Claude and Codex quota on wake so it can redeem a valid reset as soon as either enabled rule matches.
+- **Two sleep options for the expiry rule.** In Settings, find **Mac sleep for resets** under **Resets**, just above **Notifications**. Toki can prevent idle sleep during an expiry window or schedule macOS to wake shortly before it. Scheduled wake requires a one-time administrator setup. Keep Toki running and leave a laptop plugged in with its lid open for reliable wake.
+- **Claude Code sign-in expiry alerts.** Toki records expiry in Events and can notify you when Claude Code needs you to sign in again. Alerts follow your notification and Do Not Disturb settings.
+
+### Fixes
+
+- **Auto-redeem remembers each attempted credit.** When multiple resets are close to expiry, Toki keeps track of each grant across refreshes and restarts. A rate-limited Claude check pauses both automatic rules for that account.
+- **Claude reset checks distinguish a blocked request from an unknown result.** CLI JSON reports when the reset request was never sent and includes a numeric retry delay when Claude provides one. A rate-limited manual or CLI reset check no longer forces an immediate usage refresh. Thanks to [@alejandrosml](https://github.com/alejandrosml) in [#241](https://github.com/aashutoshrathi/toki/pull/241).
+
+## 3.4.11 - 2026-12-23
+
+One Line: macOS permission prompts for OpenCode commands no longer carry Toki's name.
+
+### What's new
+
+- **Toki dresses up for the holidays.** The logo in the popover wears a Santa hat from 23 to 29 December and New Year lights from 29 December to 2 January. The lights twinkle only while the popover is open, and stay still when **Reduce motion** is on. The menu-bar icon does not change. To keep the plain logo all year, turn off **Add festive decor to logo** in Settings > Cosmetics.
+
+### Fixes
+
+- **Toki no longer starts OpenCode's background server.** Checking OpenCode Go limits while that server was stopped started one that kept running, so macOS put Toki's name on later permission prompts for OpenCode commands, such as access to Apple Music, Photos or iCloud Drive. Toki now reads the limits only from a server that is already running. While the server is stopped, the card keeps the last limits read since Toki launched until each window resets.
+- If OpenCode prompts still show Toki's name after you update, an older version left an OpenCode terminal daemon running. End the `opencode-pty` process or restart your Mac to clear it.
+
 ## 3.4.10 - 2026-12-17
 
 One Line: Get a native notification the moment an agent starts waiting on you.

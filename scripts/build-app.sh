@@ -29,6 +29,7 @@ mkdir -p "$WIDGET_MACOS_DIR"
 mkdir -p "$WIDGET_RESOURCES_DIR"
 cp "$ROOT_DIR/.build/release/Toki" "$MACOS_DIR/Toki"
 cp "$ROOT_DIR/.build/release/TokiWidgets" "$WIDGET_MACOS_DIR/TokiWidgets"
+cp "$ROOT_DIR/.build/release/TokiResetWake" "$MACOS_DIR/TokiResetWake"
 # Strip symbols before signing (stripping invalidates the signature). The Swift
 # release binary carries ~3MB of symbol tables it never needs at runtime.
 strip "$MACOS_DIR/Toki"
@@ -113,6 +114,9 @@ PLIST
 codesign --force --sign - \
   --entitlements "$ROOT_DIR/Config/TokiWidgets.local.entitlements" \
   "$WIDGET_DIR"
+codesign --force --sign - "$MACOS_DIR/TokiResetWake"
+helper_digest=$(/usr/bin/shasum -a 256 "$MACOS_DIR/TokiResetWake")
+/usr/bin/plutil -insert TokiResetWakeSHA256 -string "${helper_digest%% *}" "$CONTENTS_DIR/Info.plist"
 codesign --force --sign - "$APP_DIR"
 
 echo "$APP_DIR"

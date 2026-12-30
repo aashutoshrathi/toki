@@ -5,6 +5,193 @@ final class AutoResetTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let weekEnd = Date(timeIntervalSince1970: 1_800_000_000 + 86_400)
 
+    func testSleepModesUseTheSameExpiryWindow() {
+        let expiry = now.addingTimeInterval(600)
+        let candidate = ResetExpiryCandidate(expiry: expiry, retryAt: nil)
+        let opensAt = now.addingTimeInterval(300)
+        let wakesAt = opensAt.addingTimeInterval(-30)
+
+        for mode in ResetSleepMode.allCases {
+            let before = ResetExpiryPlan(candidates: [candidate], inFlightExpiries: [], minutes: 5, mode: mode, now: now)
+            XCTAssertEqual(before.nextCheck, mode == .scheduleWake ? wakesAt : opensAt)
+            XCTAssertEqual(before.scheduledWake, mode == .scheduleWake ? wakesAt : nil)
+            XCTAssertNil(before.holdUntil)
+
+            let atWake = ResetExpiryPlan(candidates: [candidate], inFlightExpiries: [], minutes: 5, mode: mode, now: wakesAt)
+            XCTAssertEqual(atWake.nextCheck, opensAt)
+            XCTAssertNil(atWake.scheduledWake)
+            XCTAssertEqual(atWake.holdUntil, mode == .scheduleWake ? expiry : nil)
+
+            let inside = ResetExpiryPlan(candidates: [candidate], inFlightExpiries: [], minutes: 5, mode: mode, now: opensAt)
+            XCTAssertEqual(inside.holdUntil, mode == .onWake ? nil : expiry)
+        }
+    }
+
+    func testSleepPlanKeepsInFlightRedemptionAwakeAndSkipsRetriesAfterExpiry() {
+        let expiry = now.addingTimeInterval(120)
+        let retry = now.addingTimeInterval(60)
+        let pending = ResetExpiryCandidate(expiry: expiry, retryAt: retry)
+        let tooLate = ResetExpiryCandidate(expiry: retry, retryAt: retry)
+        let plan = ResetExpiryPlan(candidates: [pending, tooLate], inFlightExpiries: [], minutes: 5, mode: .keepAwake, now: now)
+        XCTAssertEqual(plan.nextCheck, retry)
+        XCTAssertEqual(plan.holdUntil, expiry)
+
+        let redeeming = ResetExpiryPlan(candidates: [], inFlightExpiries: [expiry], minutes: 5, mode: .keepAwake, now: now)
+        XCTAssertEqual(redeeming.holdUntil, expiry)
+
+        let done = ResetExpiryPlan(candidates: [pending, tooLate], inFlightExpiries: [expiry], minutes: 5, mode: .keepAwake, now: expiry)
+        XCTAssertNil(done.nextCheck)
+        XCTAssertNil(done.holdUntil)
+    }
+
+    func testWakeTooSoonForHelperStillHasLocalCheck() {
+        let wake = now.addingTimeInterval(2)
+        let candidate = ResetExpiryCandidate(expiry: wake.addingTimeInterval(330), retryAt: nil)
+        let plan = ResetExpiryPlan(candidates: [candidate], inFlightExpiries: [], minutes: 5, mode: .scheduleWake, now: now)
+        XCTAssertEqual(plan.nextCheck, wake)
+        XCTAssertEqual(plan.scheduledWake, wake)
+        XCTAssertFalse(ResetPowerController.canScheduleWake(at: wake, now: now))
+    }
+
+    func testSleepPlanningSkipsConsumedAndNonRedeemableGrants() {
+        let firstExpiry = now.addingTimeInterval(300)
+        let secondExpiry = now.addingTimeInterval(600)
+        var account = snapshot(weeklyLeft: 80, credits: 4, expiry: firstExpiry)
+        account.resetCreditGrants = [
+            ResetGrantItem(id: "spent", redemptionID: "spent", label: nil, kind: .standard, count: 1, expiry: firstExpiry),
+            ResetGrantItem(id: "unknown", redemptionID: nil, label: nil, kind: .standard, count: 1, expiry: firstExpiry),
+            ResetGrantItem(id: "empty", redemptionID: "empty", label: nil, kind: .standard, count: 0, expiry: firstExpiry),
+            ResetGrantItem(id: "next", redemptionID: "next", label: nil, kind: .standard, count: 1, expiry: secondExpiry)
+        ]
+        let credits = unredeemedExpiringResetCredits(in: account, lastExpiry: firstExpiry, lastGrantID: "spent", now: now)
+        XCTAssertEqual(credits.map(\.expiry), [secondExpiry])
+    }
+
+    func testExpiryBackoffOnOneGrantDoesNotBlockAnother() throws {
+        let nearExpiry = now.addingTimeInterval(120)
+        let laterExpiry = now.addingTimeInterval(240)
+        var account = snapshot(weeklyLeft: 80, credits: 2, expiry: nearExpiry)
+        account.resetCreditGrants = [
+            ResetGrantItem(id: "backoff", redemptionID: "backoff", label: nil, kind: .standard, count: 1, expiry: nearExpiry),
+            ResetGrantItem(id: "ready", redemptionID: "ready", label: nil, kind: .standard, count: 1, expiry: laterExpiry)
+        ]
+        let result = try XCTUnwrap(autoRedeemClaim(
+            for: account, preferences: claimPreferences(minutes: 5), lastRedeemedWindowEnd: nil, lastRedeemedExpiry: nil,
+            blockedTriggers: [], blockedExpiryCredits: [.grant("backoff")], now: now
+        ))
+        XCTAssertEqual(result.creditID, "ready")
+    }
+
+    @MainActor
+    func testMultipleUnconfirmedGrantsStayGuardedAcrossRefreshAndRestart() throws {
+        let expiry = now.addingTimeInterval(180)
+        var account = snapshot(weeklyLeft: 2, credits: 2, expiry: expiry)
+        account.resetCreditGrants = ["first", "second"].map { id in
+            ResetGrantItem(id: id, redemptionID: id, label: nil, kind: .standard, count: 1, expiry: expiry)
+        }
+        let store = UsageStore(startsAutomatically: false)
+        store.setAutoRedeemGuard(expiry, for: .expiry, accountID: account.id, grantID: "first")
+        store.setAutoRedeemGuard(expiry, for: .expiry, accountID: account.id, grantID: "second")
+        let restored = UsageStore(startsAutomatically: false)
+        restored.usageState = try JSONDecoder.toki.decode(UsageState.self, from: JSONEncoder.toki.encode(store.usageState))
+        let blocked = restored.blockedExpiryCredits(accountID: account.id, at: now)
+        XCTAssertEqual(blocked, [.grant("first"), .grant("second")])
+        XCTAssertNil(autoRedeemClaim(
+            for: account, preferences: claimPreferences(weekly: 10, minutes: 5),
+            lastRedeemedWindowEnd: nil, lastRedeemedExpiry: expiry, lastRedeemedGrantID: "second",
+            blockedTriggers: [], blockedExpiryCredits: blocked, now: now
+        ))
+        restored.setAutoRedeemGuard(nil, for: .expiry, accountID: account.id, grantID: "second")
+        XCTAssertEqual(restored.blockedExpiryCredits(accountID: account.id, at: now), [.grant("first")])
+        XCTAssertTrue(restored.blockedExpiryCredits(accountID: "other", at: now).isEmpty)
+        XCTAssertTrue(restored.blockedExpiryCredits(accountID: account.id, at: expiry).isEmpty)
+    }
+
+    @MainActor
+    func testThrottledAccountDelaysTheNextExpiryCheckForAllGrants() throws {
+        let store = UsageStore(startsAutomatically: false)
+        let start = Date()
+        let account = snapshot(weeklyLeft: 80, expiry: start.addingTimeInterval(180))
+        store.config = AppConfig(refreshMinutes: nil, accountLabels: nil, accounts: [
+            AccountConfig(id: account.id, name: account.name, provider: account.provider)
+        ], aiInstructions: nil)
+        store.preferences = claimPreferences(minutes: 5)
+        store.snapshots = [account]
+        let error = ClaudeCodeUsageClient.preflightFailure(HTTPStatusError(statusCode: 429, body: "", retryAfterSeconds: 120))
+        store.finishManualReset(accountID: account.id, result: .failure(error))
+        store.manualResetPending.remove(account.id)
+        store.scheduleExpiringResetCheck(at: start)
+        defer { store.expiringResetTimer?.invalidate() }
+        let check = try XCTUnwrap(store.expiringResetTimer?.fireDate)
+        XCTAssertEqual(check.timeIntervalSince(start), 120, accuracy: 1)
+    }
+
+    func testCachedPreflightRetryCanRunAsNetworkComesBack() {
+        let expiry = retryClaim(trigger: .expiry, guardDate: now.addingTimeInterval(240))
+        XCTAssertEqual(autoRedeemRetries(afterReleasing: expiry, expiryRuleMatches: false, retrySoon: true, now: now)[.expiry], now.addingTimeInterval(15))
+
+        let nearExpiry = retryClaim(trigger: .expiry, guardDate: now.addingTimeInterval(10))
+        XCTAssertEqual(autoRedeemRetries(afterReleasing: nearExpiry, expiryRuleMatches: false, retrySoon: true, now: now)[.expiry], now.addingTimeInterval(5))
+    }
+
+    func testConnectivityFailureUnwrapsResetNotAttemptedUnderlyingError() {
+        let timedOut = URLError(.timedOut)
+        let wrappedTimeout = ResetNotAttempted(reason: timedOut.localizedDescription, underlyingError: timedOut)
+        XCTAssertTrue(isConnectivityFailure(wrappedTimeout))
+
+        let cancelled = URLError(.cancelled)
+        let wrappedCancelled = ResetNotAttempted(reason: cancelled.localizedDescription, underlyingError: cancelled)
+        XCTAssertFalse(isConnectivityFailure(wrappedCancelled))
+
+        let rateLimited = HTTPStatusError(statusCode: 429, body: "Too many requests")
+        let wrapped429 = ResetNotAttempted(reason: rateLimited.localizedDescription, underlyingError: rateLimited)
+        XCTAssertFalse(isConnectivityFailure(wrapped429))
+    }
+
+    func testDisabledWakeCleanupRetriesWhileAWakeRemainsApplied() {
+        XCTAssertFalse(ResetPowerController.shouldSkipDisabledCleanup(
+            schedulingEnabled: true,
+            appliedWake: nil,
+            attemptedDisabledCleanup: true
+        ))
+        XCTAssertFalse(ResetPowerController.shouldSkipDisabledCleanup(
+            schedulingEnabled: false,
+            appliedWake: now.addingTimeInterval(600),
+            attemptedDisabledCleanup: true
+        ))
+        XCTAssertFalse(ResetPowerController.shouldSkipDisabledCleanup(
+            schedulingEnabled: false,
+            appliedWake: nil,
+            attemptedDisabledCleanup: false
+        ))
+        XCTAssertTrue(ResetPowerController.shouldSkipDisabledCleanup(
+            schedulingEnabled: false,
+            appliedWake: nil,
+            attemptedDisabledCleanup: true
+        ))
+    }
+
+    @MainActor
+    func testWakeQueuesFreshRefreshIfOneIsAlreadyRunning() {
+        let store = UsageStore(startsAutomatically: false)
+        store.isRefreshing = true
+        store.refreshResetsAfterWake()
+        XCTAssertFalse(store.refreshAfterCurrent)
+
+        store.preferences.autoResetEnabled = true
+        store.refreshResetsAfterWake()
+        XCTAssertTrue(store.refreshAfterCurrent)
+    }
+
+    func testOlderPreferencesDefaultToCheckingOnWake() throws {
+        let old = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"autoResetEnabled":true}"#.utf8))
+        XCTAssertEqual(old.autoResetSleepMode, .onWake)
+
+        var next = old
+        next.autoResetSleepMode = .scheduleWake
+        XCTAssertEqual(try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(next)).autoResetSleepMode, .scheduleWake)
+    }
+
     private func snapshot(
         provider: Provider = .codex,
         weeklyLeft: Int,
