@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 3.4.11" src="https://img.shields.io/badge/version-3.4.11-2f80ed">
+  <img alt="Version 3.4.12" src="https://img.shields.io/badge/version-3.4.12-2f80ed">
   <img alt="Downloads" src="https://img.shields.io/github/downloads/aashutoshrathi/toki/total">
   <img alt="Stars" src="https://img.shields.io/github/stars/aashutoshrathi/toki">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111">
@@ -42,6 +42,15 @@ If you move between Claude Code, Codex, Grok Build, and half a dozen others duri
 **Analytics that go back further than the install.** Spend and token counts across today, this week, this month, and all time, plus a thirty-day heatmap filterable by provider. Both are read from each tool's own session history, so they cover work you did before Toki existed. Reported currencies are preserved.
 
 Also: on-device Apple Intelligence summaries on macOS 26+, low-quota notifications with cooldowns and DND, desktop widgets, provider-colored quota rings, and an experimental notch mode.
+
+## 3.4.12 - Wake before a reset expires, Claude sign-in expiry alerts
+
+- **Scheduled wake for expiring resets:** Toki can prevent idle sleep during an expiry window or schedule macOS to wake shortly before a banked reset expires, so auto-redeem can catch it in time. Scheduled wake needs a one-time administrator setup, and a laptop should stay plugged in with its lid open for reliable wake.
+- **Auto-redeem catches up on wake:** quota refreshes when your Mac wakes, and each attempted credit is remembered across refreshes and restarts.
+- **Claude Code sign-in expiry alerts:** Toki records expiry in Events and can notify you when Claude Code needs you to sign in again, following your notification and Do Not Disturb settings.
+- **Clearer Claude reset errors:** reset checks now distinguish a request that was never sent from an unknown result, with a retry delay when Claude provides one. Thanks to [@alejandrosml](https://github.com/alejandrosml) in [#241](https://github.com/aashutoshrathi/toki/pull/241).
+
+See the [full 3.4.12 changelog](CHANGELOG.md#3412) for details.
 
 ## 3.4.11 - OpenCode prompts no longer carry Toki's name
 
